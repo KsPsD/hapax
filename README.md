@@ -88,17 +88,19 @@ $B/hapax-eval compare --qrels $Q --base $R/miracl-ko-dev-ws.run --run $R/miracl-
 
 ```mermaid
 flowchart LR
-    D[("MIRACL-ko<br/>리비전·sha256 고정")] --> F
+    D[("MIRACL-ko<br/>리비전·sha256 고정")]
     subgraph bench ["hapax-bench"]
-        F[fetch] --> I["index<br/>ws · M"] --> S[search]
+        F["fetch"] --> I["index<br/>ws · M"] --> S["search"]
     end
-    subgraph eval ["hapax-eval"]
+    subgraph evaluation ["hapax-eval"]
         E["eval<br/>nDCG · Recall · MRR"]
         C["compare<br/>Δ · CI · Holm p"]
     end
-    S -- TREC run --> E
-    S -- TREC run --> C
-    C --> V{{승격 판정}}
+    V{{"승격 판정"}}
+    D --> F
+    S -- "TREC run" --> E
+    S -- "TREC run" --> C
+    C --> V
 ```
 
 | 경로 | 내용 |
