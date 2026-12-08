@@ -429,3 +429,44 @@ fn numbers_do_not_depend_on_run_names() {
         assert_eq!((x.ci_low, x.ci_high, x.p), (y.ci_low, y.ci_high, y.p));
     }
 }
+
+/// 참값은 같지만 계산 경로가 다른 nDCG. 등급 3 문서가 8위인 run 과 등급 1 문서가 2위·8위인 기준은
+/// 3/log2 9 = 1/log2 3 + 1/log2 9 (log2 9 = 2·log2 3) 라 DCG 가 같은데, f64 로는 1e-17 쯤 갈린다.
+/// 이런 질의 둘이면 참 차이가 [0, 0] 이라 p = 1 이다. `compare` 가 지표 반올림 몫(nDCG@10 의 14ε)을 넘기지 않으면
+/// 부호가 갈리는 두 조합이 빠져 0.5 가 된다.
+#[test]
+fn ndcg_rounding_ties_are_kept_through_compare() {
+    let q =
+        Qrels::parse("q1 0 g3 3\nq1 0 a 1\nq1 0 b 1\nq2 0 g3 3\nq2 0 a 1\nq2 0 b 1\n".as_bytes())
+            .unwrap();
+    let rankings = |docs: &[&str]| {
+        let docs: Vec<String> = docs.iter().map(|d| d.to_string()).collect();
+        Run::from_rankings(BTreeMap::from([
+            ("q1".to_string(), docs.clone()),
+            ("q2".to_string(), docs),
+        ]))
+        .unwrap()
+    };
+    let fill = ["n1", "n2", "n3", "n4", "n5", "n6"];
+    let base = rankings(&["n0", "a", fill[0], fill[1], fill[2], fill[3], fill[4], "b"]);
+    let run = rankings(&[
+        "n0", fill[0], fill[1], fill[2], fill[3], fill[4], fill[5], "g3",
+    ]);
+    let metrics = [PRIMARY];
+    let base = Evaluation::new(&q, &base, &metrics);
+    let run = Evaluation::new(&q, &run, &metrics);
+    let (b, r) = (base.column(PRIMARY).unwrap(), run.column(PRIMARY).unwrap());
+    assert!(
+        (r[0] - b[0]).abs() < 1e-15 && r[0] != b[0],
+        "계산 경로가 달라 갈려야 한다"
+    );
+    let report = compare(
+        "base",
+        &base,
+        &[("run".into(), run)],
+        &metrics,
+        &CompareConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(find(&report, "run", PRIMARY).p, 1.0);
+}
