@@ -6,7 +6,7 @@
 
 ## 상태
 
-4주 계획의 1주 차(평가 장치)를 하고 있다. 평가기 `hapax-eval` 과 MIRACL-ko 기준선 재현을 마쳤다([결과](results/w1-miracl-baselines.md)). 엔진 코드는 2주 차부터 들어온다.
+4주 계획의 1주 차(평가 장치)를 하고 있다. 평가기 `hapax-eval` 을 만들었고, MIRACL-ko 에서 tantivy 기준선 두 팔(어절·형태소)을 새 코드로 다시 내 설계 단계 탐색값과 ±0.005 안에서 맞췄다([결과](results/w1-miracl-baselines.md)). 외부 값(Pyserini Nori BM25)보다 0.03 낮은 몫은 2주 차에 BM25 매개변수와 분석기로 가른다. 엔진 코드는 2주 차부터 들어온다.
 
 | 주 | 만드는 것 | 완료 판정 |
 |---|---|---|
@@ -57,6 +57,8 @@ cargo run -p hapax-bench --release -- search --arm m --split dev    # TREC run
 ```
 
 - 데이터·색인·run 은 저장소 밖 캐시(`--cache` → `$HAPAX_CACHE` → `$XDG_CACHE_HOME/hapax` → `~/.cache/hapax`)에 둔다. 받기는 `curl` 을 쓴다.
+- 색인은 쓰기 스레드 하나·세그먼트 하나로 만들어 빌드마다 같다(점수와 동점 순서까지). `--threads` 는 형태소 분석 스레드 수다.
+- 색인 폴더에 만든 조건(팔, 분석기 탐침 지문, 말뭉치 sha256 지문)을 적고 `search` 가 지금 코드와 대조한다. lindera·사전·tantivy 판이 분석을 바꿨는데 색인을 다시 만들지 않았으면 오류로 멈춘다.
 - M 팔의 형태소 사전(mecab-ko-dic 2.1.1)은 lindera 가 빌드 때 받아 바이너리에 넣는다(sha256 고정). 그래서 첫 빌드에 네트워크가 필요하다.
 - 두 팔의 정의·결과·재현 절차는 [results/w1-miracl-baselines.md](results/w1-miracl-baselines.md) 에 있다.
 

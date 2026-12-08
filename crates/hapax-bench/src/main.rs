@@ -40,13 +40,14 @@ struct Cli {
 enum Command {
     /// 매니페스트(datasets/miracl-ko.tsv)대로 받고 크기·sha256 을 대조한다
     Fetch,
-    /// 기준선 색인을 새로 만든다
+    /// 기준선 색인을 새로 만든다(쓰기는 한 스레드·세그먼트 하나라 빌드마다 같다)
     Index {
         #[arg(long, value_enum)]
         arm: Arm,
+        /// 형태소 분석 스레드 수(M 팔)
         #[arg(long, default_value_t = 4)]
         threads: usize,
-        /// M 팔에서 구두점·기호(SF·SY) 토큰을 남긴다(기본은 Nori 처럼 버린다)
+        /// M 팔에서 구두점·기호로 시작하는 토큰을 남긴다(기본은 Nori 처럼 버린다)
         #[arg(long)]
         keep_punct: bool,
     },
@@ -56,6 +57,7 @@ enum Command {
         arm: Arm,
         #[arg(long, value_enum)]
         split: Split,
+        /// 질의당 결과 수(1 이상)
         #[arg(long, default_value_t = 100)]
         k: usize,
         /// run 파일(기본: $CACHE/runs/miracl-ko-<split>-<arm>.run)
@@ -85,6 +87,15 @@ fn morph_for(arm: Arm, keep_punct: bool) -> Result<Option<Morph>> {
     })
 }
 
+/// 지금 코드·매니페스트로 계산한 색인 조건.
+fn condition(arm: Arm, keep_punct: bool, morph: Option<&Morph>) -> Result<baseline::Condition> {
+    Ok(baseline::Condition {
+        variant: variant(arm, keep_punct),
+        analyzer: baseline::analyzer_fingerprint(arm, morph)?,
+        corpus: miracl::corpus_fingerprint()?,
+    })
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let cache = match cli.cache {
@@ -111,8 +122,9 @@ fn main() -> Result<()> {
                 start.elapsed().as_secs_f64()
             );
             let morph = morph_for(arm, keep_punct)?;
-            let dir = data.join(format!("index-{}", variant(arm, keep_punct)));
-            let stats = baseline::build(&dir, arm, &passages, morph.as_ref(), threads)?;
+            let condition = condition(arm, keep_punct, morph.as_ref())?;
+            let dir = data.join(format!("index-{}", condition.variant));
+            let stats = baseline::build(&dir, arm, &passages, morph.as_ref(), threads, &condition)?;
             println!("{}", serde_json::to_string(&stats)?);
         }
         Command::Search {
@@ -126,7 +138,9 @@ fn main() -> Result<()> {
             let dir = data.join(format!("index-{name}"));
             let topics = miracl::read_topics(&data, split)?;
             let morph = morph_for(arm, keep_punct)?;
-            let (results, stats) = baseline::search(&dir, arm, morph.as_ref(), &topics, k)?;
+            let condition = condition(arm, keep_punct, morph.as_ref())?;
+            let (results, stats) =
+                baseline::search(&dir, arm, morph.as_ref(), &topics, k, &condition)?;
             let out = out.unwrap_or_else(|| {
                 cache
                     .join("runs")
