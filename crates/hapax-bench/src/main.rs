@@ -6,18 +6,32 @@
 //! hapax-bench search --arm m --split dev             # run → $CACHE/runs/miracl-ko-dev-m.run
 //! hapax-eval eval --qrels $CACHE/miracl-ko/qrels/dev.tsv --run $CACHE/runs/miracl-ko-dev-m.run
 //! ```
+//!
+//! 비공개 노트 말뭉치 평가(출력은 모두 비공개 — `data/private/` 아래나 저장소 밖에만 쓴다):
+//!
+//! ```sh
+//! hapax-bench seeds --sessions <세션 기록 폴더> --root <말뭉치 경로 조각> --out seeds.jsonl
+//! hapax-bench notes-index --corpus corpus.json --arm m
+//! hapax-bench notes-search --corpus corpus.json --arm m --topics topics.tsv --out m.run
+//! hapax-bench pool --corpus corpus.json --topics topics.tsv --run ws.run --run m.run --out-dir packets
+//! ```
 
 mod baseline;
 mod miracl;
+mod notes;
+mod pool;
+mod seeds;
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::Result;
+use std::collections::HashMap;
+
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
-use hapax_eval::trec::write_ranking;
+use hapax_eval::trec::{Run, write_ranking};
 
 use baseline::{Arm, Morph};
 use miracl::Split;
@@ -69,6 +83,100 @@ enum Command {
         #[arg(long, value_enum)]
         split: Split,
     },
+    /// 세션 기록(Claude Code jsonl)에서 말뭉치를 검색한 호출을 뽑는다 — 실제 정보 요구의 씨앗
+    Seeds {
+        /// 세션 기록 폴더(프로젝트 폴더들의 부모)
+        #[arg(long)]
+        sessions: PathBuf,
+        /// 말뭉치를 가리키는 경로 조각(검색 명령·Read 경로에서 찾는다)
+        #[arg(long)]
+        root: String,
+        /// 프로젝트 폴더 이름에 이 조각이 있는 것만 쓴다(여러 번, 생략하면 전부, `=이름` 은 정확히 일치)
+        #[arg(long = "project")]
+        projects: Vec<String>,
+        /// 프로젝트 폴더 이름에 이 조각이 있으면 건너뛴다(여러 번 줄 수 있다)
+        #[arg(long = "exclude-project")]
+        exclude_projects: Vec<String>,
+        /// 말뭉치 설정. 주면 그 제외 규칙(폴더·단어)으로 씨앗도 거른다
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+        /// 검색 뒤 몇 번의 도구 호출 안에서 연 파일을 모을지
+        #[arg(long, default_value_t = 30)]
+        lookahead: usize,
+        /// JSONL 출력(비공개)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 노트 말뭉치(설정 JSON)를 기준선으로 색인한다 → $CACHE/notes/<이름>/
+    NotesIndex {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long, value_enum)]
+        arm: Arm,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+    /// 노트 말뭉치 색인으로 질의 TSV(qid 탭 질의)를 돌려 TREC run 을 쓴다
+    NotesSearch {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long, value_enum)]
+        arm: Arm,
+        #[arg(long)]
+        topics: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        k: usize,
+        /// run 출력(비공개)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 판정 풀(run 들의 상위 depth 합집합 + 추가 문서, 질의마다 섞음)과 질의별 판정 묶음을 만든다
+    Pool {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long)]
+        topics: PathBuf,
+        #[arg(long = "run", required = true)]
+        runs: Vec<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        depth: usize,
+        /// 더 넣을 문서 TSV(qid 탭 말뭉치 루트 기준 경로)
+        #[arg(long)]
+        extra: Option<PathBuf>,
+        /// 판정자에게 보일 정보 요구 TSV(qid 탭 설명)
+        #[arg(long)]
+        needs: Option<PathBuf>,
+        /// 문서 본문을 앞에서 몇 자까지 보일지
+        #[arg(long, default_value_t = 6000)]
+        max_chars: usize,
+        #[arg(long, default_value_t = 20_261_208)]
+        seed: u64,
+        /// 출력 폴더(비공개): pool.tsv 와 질의별 <qid>.md
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+}
+
+/// 비공개 출력이 저장소 안 공개 경로에 떨어지는 것을 막는다(실수 방지용이지 보안 경계는 아니다).
+/// 현재 폴더가 git 작업 트리 루트일 때, 그 안이면 `data/private/` 아래만 허용한다.
+fn ensure_private(path: &Path) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let inside_repo = cwd.join(".git").exists() && absolute.starts_with(&cwd);
+    ensure!(
+        !inside_repo || absolute.starts_with(cwd.join("data").join("private")),
+        "{} 는 저장소 안 공개 경로다 — 비공개 출력은 data/private/ 아래나 저장소 밖에 둔다",
+        path.display()
+    );
+    Ok(())
+}
+
+fn notes_dir(cache: &Path, config: &notes::CorpusConfig) -> PathBuf {
+    cache.join("notes").join(&config.name)
 }
 
 fn variant(arm: Arm, keep_punct: bool) -> String {
@@ -160,6 +268,156 @@ fn main() -> Result<()> {
                     empty
                 );
             }
+        }
+        Command::Seeds {
+            sessions,
+            root,
+            projects,
+            exclude_projects,
+            corpus,
+            lookahead,
+            out,
+        } => {
+            ensure_private(&out)?;
+            let mut filter = seeds::Filter {
+                projects,
+                exclude_projects,
+                ..Default::default()
+            };
+            if let Some(corpus) = corpus {
+                let config = notes::CorpusConfig::from_path(&corpus)?;
+                filter.drop_if_contains = config.exclude_if_contains;
+                filter.exclude_dirs = config.exclude_dirs;
+            }
+            let seeds = seeds::extract(&sessions, &root, &filter, lookahead)?;
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut file = BufWriter::new(File::create(&out)?);
+            for seed in &seeds {
+                serde_json::to_writer(&mut file, seed)?;
+                writeln!(file)?;
+            }
+            file.flush()?;
+            let sessions_with_seeds = seeds
+                .iter()
+                .map(|s| (&s.project, &s.session))
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            eprintln!(
+                "씨앗 {}개(세션 {}개) → {}",
+                seeds.len(),
+                sessions_with_seeds,
+                out.display()
+            );
+        }
+        Command::NotesIndex {
+            corpus,
+            arm,
+            threads,
+        } => {
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let notes = notes::read(&config)?;
+            let base = notes_dir(&cache, &config);
+            let morph = morph_for(arm, false)?;
+            let stats = baseline::build(
+                &base.join(format!("index-{}", arm.name())),
+                arm,
+                &notes.passages,
+                morph.as_ref(),
+                threads,
+            )?;
+            let mut table = String::new();
+            for (docid, path) in &notes.paths {
+                table.push_str(docid);
+                table.push('\t');
+                table.push_str(path);
+                table.push('\n');
+            }
+            fs::write(base.join("docs.tsv"), table)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "notes": notes.passages.len(),
+                    "excluded_by_dir": notes.excluded_by_dir,
+                    "excluded_by_content": notes.excluded_by_content,
+                    "redacted_lines": notes.redacted_lines,
+                    "build": stats,
+                })
+            );
+        }
+        Command::NotesSearch {
+            corpus,
+            arm,
+            topics,
+            k,
+            out,
+        } => {
+            ensure_private(&out)?;
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let dir = notes_dir(&cache, &config).join(format!("index-{}", arm.name()));
+            let topics = pool::read_pairs(&topics)?;
+            let morph = morph_for(arm, false)?;
+            let (results, stats) = baseline::search(&dir, arm, morph.as_ref(), &topics, k)?;
+            write_run(&out, &format!("tantivy-{}", arm.name()), &results)?;
+            println!("{}", serde_json::to_string(&stats)?);
+        }
+        Command::Pool {
+            corpus,
+            topics,
+            runs,
+            depth,
+            extra,
+            needs,
+            max_chars,
+            seed,
+            out_dir,
+        } => {
+            ensure_private(&out_dir)?;
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let notes = notes::read(&config)?;
+            let docs: HashMap<String, pool::Doc<'_>> = notes
+                .paths
+                .iter()
+                .zip(&notes.passages)
+                .map(|((docid, path), passage)| {
+                    (
+                        docid.clone(),
+                        pool::Doc {
+                            path,
+                            text: &passage.text,
+                        },
+                    )
+                })
+                .collect();
+            let topics = pool::read_pairs(&topics)?;
+            let qids: Vec<String> = topics.iter().map(|(qid, _)| qid.clone()).collect();
+            let runs = runs
+                .iter()
+                .map(|path| Run::from_path(path))
+                .collect::<Result<Vec<_>>>()?;
+            let mut extra_docs = Vec::new();
+            let mut extra_missing = 0usize;
+            if let Some(path) = extra {
+                for (qid, relative) in pool::read_pairs(&path)? {
+                    let docid = notes::docid(&relative);
+                    if docs.contains_key(&docid) {
+                        extra_docs.push((qid, docid));
+                    } else {
+                        extra_missing += 1;
+                    }
+                }
+            }
+            let needs: HashMap<String, String> = match needs {
+                Some(path) => pool::read_pairs(&path)?.into_iter().collect(),
+                None => HashMap::new(),
+            };
+            let (built, stats) = pool::build(&runs, &qids, depth, &extra_docs, seed);
+            pool::write(&out_dir, &built, &topics, &needs, &docs, max_chars)?;
+            println!(
+                "{}",
+                serde_json::json!({ "pool": stats, "extra_missing": extra_missing })
+            );
         }
     }
     Ok(())
