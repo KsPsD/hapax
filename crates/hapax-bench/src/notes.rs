@@ -1,14 +1,20 @@
 //! 마크다운 노트 폴더를 기준선 색인용 말뭉치로 읽는다(비공개 평가용).
 //!
 //! 무엇을 뺄지는 저장소 밖 설정 파일(JSON)이 정한다 — 목록 자체가 사적 정보라서다.
-//! docid 는 노트 상대 경로의 FNV-1a 64 해시(`n` + 16진수)이고, 경로 대응표는 색인 폴더의 `docs.tsv` 에 둔다.
+//! docid 는 노트 상대 경로의 FNV-1a 64 해시(`n` + 16진수)다.
+//!
+//! 노트 폴더는 계속 바뀐다. 그래서 평가는 한 번 뜬 사본([`write_snapshot`], `snapshot.jsonl`)만 읽는다.
+//! 색인·검색·판정 풀이 같은 본문을 봐야 판정이 run 과 맞는다. 색인 조건의 말뭉치 지문은 이 사본의 sha256 이다.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::io::{BufRead, BufReader, BufWriter, Write};
+
 use anyhow::{Context, Result, ensure};
 use hapax_eval::stats::{FNV_OFFSET, fnv1a64};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::miracl::Passage;
 
@@ -201,6 +207,78 @@ pub fn read(config: &CorpusConfig) -> Result<Notes> {
     Ok(notes)
 }
 
+/// 사본 파일 이름(`$CACHE/notes/<이름>/` 안).
+pub const SNAPSHOT_FILE: &str = "snapshot.jsonl";
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    docid: String,
+    path: String,
+    text: String,
+}
+
+/// 얼린 말뭉치.
+pub struct Snapshot {
+    pub passages: Vec<Passage>,
+    /// (docid, 상대 경로), passages 와 같은 순서.
+    pub paths: Vec<(String, String)>,
+    /// 사본 파일의 sha256.
+    pub fingerprint: String,
+}
+
+/// 읽은 노트를 `dir/snapshot.jsonl` 로 얼리고 그 sha256 을 돌려준다. 임시 파일에 쓴 뒤 이름을 바꾼다.
+pub fn write_snapshot(dir: &Path, notes: &Notes) -> Result<String> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(SNAPSHOT_FILE);
+    let partial = dir.join(format!("{SNAPSHOT_FILE}.partial"));
+    let mut out = BufWriter::new(fs::File::create(&partial)?);
+    for ((docid, relative), passage) in notes.paths.iter().zip(&notes.passages) {
+        let entry = Entry {
+            docid: docid.clone(),
+            path: relative.clone(),
+            text: passage.text.clone(),
+        };
+        serde_json::to_writer(&mut out, &entry)?;
+        out.write_all(b"\n")?;
+    }
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    fs::rename(&partial, &path)?;
+    fingerprint(&path)
+}
+
+/// 사본 파일의 sha256(16진수).
+pub fn fingerprint(path: &Path) -> Result<String> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("{} 가 없다 — notes-snapshot 을 먼저 돌려라", path.display()))?;
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+pub fn read_snapshot(dir: &Path) -> Result<Snapshot> {
+    let path = dir.join(SNAPSHOT_FILE);
+    let fingerprint = fingerprint(&path)?;
+    let mut snapshot = Snapshot {
+        passages: Vec::new(),
+        paths: Vec::new(),
+        fingerprint,
+    };
+    for line in BufReader::new(fs::File::open(&path)?).lines() {
+        let entry: Entry = serde_json::from_str(&line?)
+            .with_context(|| format!("{} 의 줄을 읽지 못했다", path.display()))?;
+        ensure!(
+            entry.docid == docid(&entry.path),
+            "{} 의 docid {} 가 경로와 맞지 않는다",
+            path.display(),
+            entry.docid
+        );
+        snapshot.paths.push((entry.docid.clone(), entry.path));
+        snapshot.passages.push(Passage {
+            docid: entry.docid,
+            text: entry.text,
+        });
+    }
+    Ok(snapshot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +295,30 @@ mod tests {
         assert!(!looks_secret(
             "커밋 1a695b5c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a 를 보라"
         ));
+    }
+
+    #[test]
+    fn snapshot_round_trips_and_fingerprints_content() {
+        let dir = std::env::temp_dir().join(format!("hapax-snapshot-{}", std::process::id()));
+        let notes = |text: &str| Notes {
+            passages: vec![Passage {
+                docid: docid("a/b.md"),
+                text: text.to_owned(),
+            }],
+            paths: vec![(docid("a/b.md"), "a/b.md".to_owned())],
+            excluded_by_dir: 0,
+            excluded_by_content: 0,
+            redacted_lines: 0,
+        };
+        let first = write_snapshot(&dir, &notes("b\n첫 줄\t탭과 \"따옴표\"")).unwrap();
+        let read = read_snapshot(&dir).unwrap();
+        assert_eq!(read.fingerprint, first);
+        assert_eq!(read.paths, vec![(docid("a/b.md"), "a/b.md".to_owned())]);
+        assert_eq!(read.passages[0].text, "b\n첫 줄\t탭과 \"따옴표\"");
+        let second = write_snapshot(&dir, &notes("b\n바뀐 줄")).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(read_snapshot(&dir).unwrap().fingerprint, second);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

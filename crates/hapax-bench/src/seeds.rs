@@ -181,7 +181,10 @@ fn project_matches(project: &str, pattern: &str) -> bool {
 impl Filter {
     fn takes_project(&self, project: &str) -> bool {
         (self.projects.is_empty() || self.projects.iter().any(|p| project_matches(project, p)))
-            && !self.exclude_projects.iter().any(|p| project_matches(project, p))
+            && !self
+                .exclude_projects
+                .iter()
+                .any(|p| project_matches(project, p))
     }
 
     fn mentions_excluded(&self, text: &str) -> bool {
@@ -192,7 +195,9 @@ impl Filter {
     }
 
     fn excluded_file(&self, path: &str) -> bool {
-        self.exclude_dirs.iter().any(|dir| path.starts_with(dir.as_str()))
+        self.exclude_dirs
+            .iter()
+            .any(|dir| path.starts_with(dir.as_str()))
     }
 }
 

@@ -11,6 +11,7 @@
 //!
 //! ```sh
 //! hapax-bench seeds --sessions <세션 기록 폴더> --root <말뭉치 경로 조각> --out seeds.jsonl
+//! hapax-bench notes-snapshot --corpus corpus.json   # 노트 폴더를 사본 하나로 얼린다
 //! hapax-bench notes-index --corpus corpus.json --arm m
 //! hapax-bench notes-search --corpus corpus.json --arm m --topics topics.tsv --out m.run
 //! hapax-bench pool --corpus corpus.json --topics topics.tsv --run ws.run --run m.run --out-dir packets
@@ -109,7 +110,13 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// 노트 말뭉치(설정 JSON)를 기준선으로 색인한다 → $CACHE/notes/<이름>/
+    /// 노트 말뭉치(설정 JSON)를 읽어 사본 하나로 얼린다 → $CACHE/notes/<이름>/snapshot.jsonl.
+    /// 색인·검색·판정 풀은 이 사본만 읽는다
+    NotesSnapshot {
+        #[arg(long)]
+        corpus: PathBuf,
+    },
+    /// 얼린 노트 사본을 기준선으로 색인한다 → $CACHE/notes/<이름>/index-<팔>/
     NotesIndex {
         #[arg(long)]
         corpus: PathBuf,
@@ -201,6 +208,15 @@ fn condition(arm: Arm, keep_punct: bool, morph: Option<&Morph>) -> Result<baseli
         variant: variant(arm, keep_punct),
         analyzer: baseline::analyzer_fingerprint(arm, morph)?,
         corpus: miracl::corpus_fingerprint()?,
+    })
+}
+
+/// 노트 사본 색인의 조건. 말뭉치 지문은 사본 파일의 sha256 이다.
+fn notes_condition(arm: Arm, morph: Option<&Morph>, snapshot: &str) -> Result<baseline::Condition> {
+    Ok(baseline::Condition {
+        variant: variant(arm, false),
+        analyzer: baseline::analyzer_fingerprint(arm, morph)?,
+        corpus: format!("notes:{snapshot}"),
     })
 }
 
@@ -325,30 +341,10 @@ fn main() -> Result<()> {
                 out.display()
             );
         }
-        Command::NotesIndex {
-            corpus,
-            arm,
-            threads,
-        } => {
+        Command::NotesSnapshot { corpus } => {
             let config = notes::CorpusConfig::from_path(&corpus)?;
             let notes = notes::read(&config)?;
-            let base = notes_dir(&cache, &config);
-            let morph = morph_for(arm, false)?;
-            let stats = baseline::build(
-                &base.join(format!("index-{}", arm.name())),
-                arm,
-                &notes.passages,
-                morph.as_ref(),
-                threads,
-            )?;
-            let mut table = String::new();
-            for (docid, path) in &notes.paths {
-                table.push_str(docid);
-                table.push('\t');
-                table.push_str(path);
-                table.push('\n');
-            }
-            fs::write(base.join("docs.tsv"), table)?;
+            let fingerprint = notes::write_snapshot(&notes_dir(&cache, &config), &notes)?;
             println!(
                 "{}",
                 serde_json::json!({
@@ -356,9 +352,29 @@ fn main() -> Result<()> {
                     "excluded_by_dir": notes.excluded_by_dir,
                     "excluded_by_content": notes.excluded_by_content,
                     "redacted_lines": notes.redacted_lines,
-                    "build": stats,
+                    "snapshot": fingerprint,
                 })
             );
+        }
+        Command::NotesIndex {
+            corpus,
+            arm,
+            threads,
+        } => {
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let base = notes_dir(&cache, &config);
+            let snapshot = notes::read_snapshot(&base)?;
+            let morph = morph_for(arm, false)?;
+            let condition = notes_condition(arm, morph.as_ref(), &snapshot.fingerprint)?;
+            let stats = baseline::build(
+                &base.join(format!("index-{}", arm.name())),
+                arm,
+                &snapshot.passages,
+                morph.as_ref(),
+                threads,
+                &condition,
+            )?;
+            println!("{}", serde_json::to_string(&stats)?);
         }
         Command::NotesSearch {
             corpus,
@@ -369,10 +385,19 @@ fn main() -> Result<()> {
         } => {
             ensure_private(&out)?;
             let config = notes::CorpusConfig::from_path(&corpus)?;
-            let dir = notes_dir(&cache, &config).join(format!("index-{}", arm.name()));
+            let base = notes_dir(&cache, &config);
+            let fingerprint = notes::fingerprint(&base.join(notes::SNAPSHOT_FILE))?;
             let topics = pool::read_pairs(&topics)?;
             let morph = morph_for(arm, false)?;
-            let (results, stats) = baseline::search(&dir, arm, morph.as_ref(), &topics, k)?;
+            let condition = notes_condition(arm, morph.as_ref(), &fingerprint)?;
+            let (results, stats) = baseline::search(
+                &base.join(format!("index-{}", arm.name())),
+                arm,
+                morph.as_ref(),
+                &topics,
+                k,
+                &condition,
+            )?;
             write_run(&out, &format!("tantivy-{}", arm.name()), &results)?;
             println!("{}", serde_json::to_string(&stats)?);
         }
@@ -389,7 +414,7 @@ fn main() -> Result<()> {
         } => {
             ensure_private(&out_dir)?;
             let config = notes::CorpusConfig::from_path(&corpus)?;
-            let notes = notes::read(&config)?;
+            let notes = notes::read_snapshot(&notes_dir(&cache, &config))?;
             let docs: HashMap<String, pool::Doc<'_>> = notes
                 .paths
                 .iter()
