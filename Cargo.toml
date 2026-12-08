@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hapax-eval"]
+members = ["crates/hapax-eval", "crates/hapax-bench"]
 
 [workspace.package]
 edition = "2024"

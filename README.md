@@ -6,7 +6,7 @@
 
 ## 상태
 
-설계를 마치고 4주 계획의 1주 차(평가 장치)를 하고 있다. 엔진 코드는 2주 차부터 들어온다.
+4주 계획의 1주 차(평가 장치)를 하고 있다. 평가기 `hapax-eval` 과 MIRACL-ko 기준선 재현을 마쳤다([결과](results/w1-miracl-baselines.md)). 엔진 코드는 2주 차부터 들어온다.
 
 | 주 | 만드는 것 | 완료 판정 |
 |---|---|---|
@@ -45,6 +45,20 @@ trec_eval 과 다른 점과 같은 점:
 - run 은 여섯 필드(`qid Q0 docid rank score tag`)만 받고, rank 순서 그대로 평가한다(rank 가 같으면 파일 순서). trec_eval 은 점수로 다시 정렬하고 동점을 docid 역순으로 푸는데, 동점을 어떻게 푸는지도 시스템 출력의 일부라 hapax 는 그러지 않는다. rank 가 겹치거나, rank 는 다른데 score 가 같거나(trec_eval 이 docid 로 다시 정렬하는 곳), rank 순서와 score 순서가 어긋나는 질의는 개수를 알린다.
 - run 에 없는 질의는 모든 지표 0점으로 평균에 넣는다(trec_eval `-c` 와 같다). 정답이 하나도 없는 질의는 평가에서 빼고 개수를 알린다.
 - 한 질의 안 docid 중복, 같은 판정의 등급 충돌은 오류로 멈춘다. 파일 첫 줄의 UTF-8 BOM 은 벗긴다.
+
+## hapax-bench
+
+공개 벤치마크를 받고 tantivy 기준선으로 TREC run 을 만든다.
+
+```sh
+cargo run -p hapax-bench --release -- fetch                         # MIRACL-ko 받기, 크기·sha256 대조
+cargo run -p hapax-bench --release -- index --arm m                 # 기준선 색인(ws | m)
+cargo run -p hapax-bench --release -- search --arm m --split dev    # TREC run
+```
+
+- 데이터·색인·run 은 저장소 밖 캐시(`--cache` → `$HAPAX_CACHE` → `$XDG_CACHE_HOME/hapax` → `~/.cache/hapax`)에 둔다. 받기는 `curl` 을 쓴다.
+- M 팔의 형태소 사전(mecab-ko-dic 2.1.1)은 lindera 가 빌드 때 받아 바이너리에 넣는다(sha256 고정). 그래서 첫 빌드에 네트워크가 필요하다.
+- 두 팔의 정의·결과·재현 절차는 [results/w1-miracl-baselines.md](results/w1-miracl-baselines.md) 에 있다.
 
 ## 증명
 

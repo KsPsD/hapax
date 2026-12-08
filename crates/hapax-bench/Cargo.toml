@@ -1,0 +1,20 @@
+[package]
+name = "hapax-bench"
+version = "0.1.0"
+description = "공개 벤치마크(MIRACL-ko)를 받아 검증하고, tantivy 기준선으로 TREC run 을 만든다"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hapax-eval = { path = "../hapax-eval" }
+flate2 = "1"
+lindera = { version = "7.3", features = ["embed-ko-dic"] }
+rayon = "1"
+sha2 = "0.10"
+tantivy = "0.27"
