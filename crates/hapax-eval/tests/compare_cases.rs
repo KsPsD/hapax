@@ -326,7 +326,8 @@ fn monte_carlo_p_beyond_64_queries_matches_independent_implementation() {
     let diffs: Vec<f64> = (0..70)
         .map(|i| (((i * 37) % 11) as f64 - 5.0) / 20.0)
         .collect();
-    let p = stats::randomization_p(&diffs, 1_000, &mut SplitMix64::new(5));
+    let error = Metric::Ndcg(10).rounding_error();
+    let p = stats::randomization_p(&diffs, error, 1_000, &mut SplitMix64::new(5));
     assert_eq!(p, 831.0 / 1001.0);
 }
 

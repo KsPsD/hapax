@@ -42,6 +42,20 @@ impl Metric {
         }
     }
 
+    /// 지표 값 하나의 반올림 오차 상한(절대값). 값은 모두 [0, 1] 이다. u = 2⁻⁵³, ε = 2u.
+    ///
+    /// - nDCG@k: 항마다 log2(1 ulp 이내)와 나눗셈이 상대 오차 3u 쯤을 내고, 음이 아닌 k 항의 차례 합이
+    ///   γ_{k−1} 을 더해 DCG·IDCG 의 상대 오차가 각각 (k + 2)·u 이하다. 둘의 나눗셈까지 (2k + 5)·u 이고,
+    ///   값이 1 이하라 절대 오차도 같다. (k + 4)·ε 가 이를 덮는다.
+    /// - Recall·MRR·judged: 정확한 정수끼리 나눗셈 한 번이라 u 이하. Success: 0 또는 1 이라 정확하다.
+    pub fn rounding_error(self) -> f64 {
+        match self {
+            Self::Ndcg(k) => (k as f64 + 4.0) * f64::EPSILON,
+            Self::Recall(_) | Self::Mrr(_) | Self::Judged(_) => f64::EPSILON,
+            Self::Success(_) => 0.0,
+        }
+    }
+
     /// 순위 목록 하나의 지표 값.
     pub fn compute(self, ranking: &[String], judgments: &Judgments) -> f64 {
         let k = self.cutoff();

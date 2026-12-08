@@ -11,16 +11,24 @@ pub const Z_80: f64 = 0.841_621_233_572_914_3;
 /// 부호 뒤집기 검정에서 2^n 가지를 모두 세는 최대 질의 수.
 pub const EXACT_MAX: usize = 16;
 
-/// 부호 조합의 합이 관측 합과 수학적으로 같은데(동점) 반올림 때문에 조금 작게 계산돼 빠지는 것을 막는 허용 오차.
+/// 부호 조합의 합이 관측 합과 같다고(동점) 볼 폭. 두 몫을 더한다. m 은 0 이 아닌 차이의 수, u = 2⁻⁵³, ε = 2u.
 ///
-/// 관측 합과 각 조합의 합은 같은 순서로 차례로 더한다. 차례 합의 반올림 오차는
-/// |fl(Σx_i) − Σx_i| ≤ γ_{n−1}·Σ|x_i|, γ_k = k·u/(1 − k·u), u = 2⁻⁵³ 이다(Higham, *Accuracy and Stability
-/// of Numerical Algorithms* 2판 §4.2). 두 합의 오차를 더해도 2·γ_{n−1}·Σ|d_i| 를 넘지 않으므로
-/// 2·(n+1)·ε·Σ|d_i|(ε = 2u)면 n ≤ 10⁷ 에서 넉넉히 덮는다. 이 폭보다 가까운 서로 다른 합은 f64 로 가를 수 없다.
-/// 허용 오차가 Σ|d_i| 에 비례하므로 차이 전체를 양의 상수로 늘리거나 줄여도 p 는 그대로다.
-fn tie_tolerance(diffs: &[f64]) -> f64 {
+/// 1. 합의 반올림. 관측 합과 각 조합의 합은 같은 순서로 차례로 더한다. 차례 합의 오차는
+///    |fl(Σx_i) − Σx_i| ≤ γ_{m−1}·Σ|x_i|, γ_k = k·u/(1 − k·u) 이다(Higham, *Accuracy and Stability of Numerical
+///    Algorithms* 2판 §4.2). 0 을 더하는 것은 반올림이 없으므로 m 만 센다. 두 합과 차이 자체의 뺄셈 반올림(u·|d_i|)을
+///    합쳐도 2·(m+1)·ε·Σ|d_i| 가 m ≤ 10⁷ 에서 넉넉히 덮는다.
+/// 2. 지표 값에 이미 든 반올림. d_i = r_i − b_i 의 두 지표 값이 각각 절대 오차 `value_error`
+///    ([`Metric::rounding_error`](crate::Metric::rounding_error)) 이하면 d_i 는 그 두 배까지 틀리고, 두 합의 차는
+///    4·m·value_error 까지 흔들린다. 참값으로는 같은 차이(예: 18/28 − 17/28 과 1/28)가 f64 로 1e-16 쯤 갈라져
+///    동점을 놓치는 것을 막는다. 0 으로 계산된 차이는 두 지표 값이 같게 계산된 것이라 참값도 0 이라고 본다.
+///
+/// 이 폭 안의 차이는 반올림 잡음으로 보고 동점으로 센다. 전제(지표 값 오차 상한)가 맞으면 반올림에서 생긴 동점은 놓치지
+/// 않는다(p 가 작아지는 쪽 오류가 없다). 폭보다 작은 실제 차이는 동점이 되어 p 가 보수적으로 커진다 — nDCG@10 의
+/// 질의 1000개 비교에서 폭은 약 2e-10 이다.
+fn tie_tolerance(diffs: &[f64], value_error: f64) -> f64 {
+    let nonzero = diffs.iter().filter(|d| **d != 0.0).count() as f64;
     let scale: f64 = diffs.iter().map(|d| d.abs()).sum();
-    2.0 * (diffs.len() + 1) as f64 * f64::EPSILON * scale
+    2.0 * (nonzero + 1.0) * f64::EPSILON * scale + 4.0 * nonzero * value_error
 }
 
 /// 산술 평균. 비어 있으면 NaN.
@@ -133,13 +141,19 @@ pub fn bootstrap_ci(
 ///
 /// 질의가 [`EXACT_MAX`] 개 이하면 2^n 가지 부호 조합을 모두 센다. 넘으면 조합을 `resamples` 번
 /// 뽑아 (1 + 극단 수) / (1 + resamples) 를 낸다(0 이 나오지 않는 보수적 추정).
-pub fn randomization_p(diffs: &[f64], resamples: usize, rng: &mut SplitMix64) -> f64 {
+/// `value_error` 는 차이를 낸 지표 값 하나의 반올림 오차 상한이다(동점 판정 폭, `tie_tolerance` 참고).
+pub fn randomization_p(
+    diffs: &[f64],
+    value_error: f64,
+    resamples: usize,
+    rng: &mut SplitMix64,
+) -> f64 {
     let n = diffs.len();
     if n == 0 {
         return f64::NAN;
     }
     let observed = diffs.iter().sum::<f64>().abs();
-    let tolerance = tie_tolerance(diffs);
+    let tolerance = tie_tolerance(diffs, value_error);
     let extreme = |sum: f64| sum.abs() >= observed - tolerance;
     if n <= EXACT_MAX {
         let total = 1u64 << n;
@@ -194,6 +208,7 @@ pub fn holm(p_values: &[f64]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Metric;
 
     #[test]
     fn splitmix64_known_answer() {
@@ -225,7 +240,7 @@ mod tests {
     #[test]
     fn monte_carlo_p_is_never_zero_and_large_shift_is_small() {
         let diffs = vec![0.3; 40];
-        let p = randomization_p(&diffs, 2_000, &mut SplitMix64::new(1));
+        let p = randomization_p(&diffs, 0.0, 2_000, &mut SplitMix64::new(1));
         assert!(p > 0.0);
         assert!(p < 0.01, "p = {p}");
     }
@@ -233,11 +248,44 @@ mod tests {
     #[test]
     fn exact_p_is_scale_invariant() {
         // 리뷰 r1c: 차이가 1e-10 크기여도 같은 부호 8개면 정확한 양측 p = 2/256.
+        // 합의 반올림 몫은 Σ|d| 에 비례해 크기와 무관하다. 지표 값 몫(nDCG@10, 약 3e-15)은 이 크기들에 영향이 없다.
         for scale in [1.0, 1e-3, 2.937_995_402_518_822_6e-10, 1e6] {
             let diffs = [scale; 8];
-            let p = randomization_p(&diffs, 0, &mut SplitMix64::new(0));
+            let error = Metric::Ndcg(10).rounding_error();
+            let p = randomization_p(&diffs, error, 0, &mut SplitMix64::new(0));
             assert_eq!(p, 2.0 / 256.0, "scale {scale}");
         }
+    }
+
+    /// 지표 값 반올림에서 생긴 동점. Recall@28 차이 [18/28 − 17/28, 0 − 1/28, 1/28 − 0] 의 참값은
+    /// [+1/28, −1/28, +1/28] 이라 8조합 모두 |합| ≥ 관측 → p = 1. f64 로는 첫 차이가 1/28 보다 1e-16 크다.
+    #[test]
+    fn metric_rounding_ties_are_kept() {
+        let recall = |j: f64| j / 28.0;
+        let diffs = [
+            recall(18.0) - recall(17.0),
+            recall(0.0) - recall(1.0),
+            recall(1.0) - recall(0.0),
+        ];
+        assert_ne!(diffs[0], diffs[2]);
+        let error = Metric::Recall(28).rounding_error();
+        assert_eq!(
+            randomization_p(&diffs, error, 1, &mut SplitMix64::new(0)),
+            1.0
+        );
+    }
+
+    /// 결과가 같은 질의(차이 0)를 아무리 붙여도 동점 폭이 넓어지지 않는다.
+    /// [1×5, s×3, 0×4992] 은 0 이 아닌 여덟 부호가 모두 같을 때만 극단이다. 시드 0·1만 회에서 독립 구현은
+    /// 그런 시행 75회 → p = 76/10001 (상대 폭을 n 으로 키우던 판은 0.0653 으로 부풀렸다).
+    #[test]
+    fn zero_diffs_do_not_widen_the_tie_band() {
+        let s = 1.226_463_375_303_410_4e-12;
+        let mut diffs = vec![1.0, 1.0, 1.0, 1.0, 1.0, s, s, s];
+        diffs.resize(5000, 0.0);
+        let error = Metric::Ndcg(10).rounding_error();
+        let p = randomization_p(&diffs, error, 10_000, &mut SplitMix64::new(0));
+        assert_eq!(p, 76.0 / 10_001.0);
     }
 
     /// 크기가 크게 다른 차이가 섞여도 작은 차이를 뒤집은 조합을 동점으로 세지 않는다.
@@ -246,7 +294,8 @@ mod tests {
     fn exact_p_separates_mixed_magnitudes() {
         let s = 1.226_463_375_303_410_4e-12;
         let diffs = [1.0, 1.0, 1.0, 1.0, 1.0, s, s, s];
-        let p = randomization_p(&diffs, 1, &mut SplitMix64::new(0));
+        let error = Metric::Ndcg(10).rounding_error();
+        let p = randomization_p(&diffs, error, 1, &mut SplitMix64::new(0));
         assert_eq!(p, 2.0 / 256.0);
     }
 
