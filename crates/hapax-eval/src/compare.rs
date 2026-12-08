@@ -169,7 +169,12 @@ pub fn compare(
             let mut p_rng = SplitMix64::new(seeds.next_u64());
             let (ci_low, ci_high) =
                 stats::bootstrap_ci(&diffs, config.bootstrap, config.level, &mut ci_rng);
-            let p = stats::randomization_p(&diffs, config.permutations, &mut p_rng);
+            let p = stats::randomization_p(
+                &diffs,
+                metric.rounding_error(),
+                config.permutations,
+                &mut p_rng,
+            );
             let sd_diff = stats::sample_sd(&diffs);
             comparisons.push(Comparison {
                 run: name.clone(),
