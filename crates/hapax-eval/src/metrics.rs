@@ -155,6 +155,8 @@ pub struct Evaluation {
     pub missing_from_run: Vec<String>,
     /// run 에만 있고 qrels 에 없는 질의.
     pub run_only: Vec<String>,
+    /// 평가에 쓴 qrels 의 지문([`Qrels::fingerprint`]). 다른 qrels 로 만든 평가끼리의 비교를 막는다.
+    pub qrels_fingerprint: u64,
 }
 
 impl Evaluation {
@@ -189,6 +191,7 @@ impl Evaluation {
             skipped_no_relevant,
             missing_from_run,
             run_only,
+            qrels_fingerprint: qrels.fingerprint(),
         }
     }
 

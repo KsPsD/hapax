@@ -1,10 +1,14 @@
 //! TREC 형식 정답(qrels)과 실행 결과(run).
 //!
 //! qrels 한 줄은 `qid iter docid grade` 다. grade > 0 이면 정답이고, 이득(gain)은 grade 를 그대로 쓴다.
-//! run 한 줄은 `qid Q0 docid rank score [tag]` 다. 질의 안의 순서는 rank 오름차순이고, rank 가 같으면 파일 순서다.
+//! run 한 줄은 `qid Q0 docid rank score tag` 여섯 필드다. 질의 안의 순서는 rank 오름차순이고,
+//! rank 가 같으면 파일 순서다.
 //!
 //! trec_eval 은 rank 를 버리고 score 로 다시 정렬하며 동점은 docid 역순으로 푼다.
 //! hapax 는 시스템이 낸 순서를 그대로 평가한다 — 동점을 어떻게 푸는지도 순위의 일부다.
+//! 그래서 rank 순서와 score 순서가 어긋나거나 rank 가 겹치는 질의는 세어서 알린다.
+//!
+//! 파일 첫 줄의 UTF-8 BOM 은 벗긴다(첫 qid 가 다른 질의로 갈라지는 것을 막는다).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -13,12 +17,21 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
+use crate::stats::{FNV_OFFSET, fnv1a64};
+
 /// 한 질의의 판정: docid → 등급.
 pub type Judgments = HashMap<String, i32>;
 
 /// 정답(등급 > 0) 문서 수.
 pub fn num_relevant(judgments: &Judgments) -> usize {
     judgments.values().filter(|&&grade| grade > 0).count()
+}
+
+fn strip_bom(line: String, line_no: usize) -> String {
+    match line.strip_prefix('\u{FEFF}') {
+        Some(rest) if line_no == 1 => rest.to_owned(),
+        _ => line,
+    }
 }
 
 /// 질의별 판정 모음. 질의는 qid 순으로 돈다.
@@ -34,6 +47,7 @@ impl Qrels {
         for (index, line) in reader.lines().enumerate() {
             let line_no = index + 1;
             let line = line.with_context(|| format!("qrels {line_no}행을 읽지 못했다"))?;
+            let line = strip_bom(line, line_no);
             let fields: Vec<&str> = line.split_whitespace().collect();
             if fields.is_empty() {
                 continue;
@@ -83,32 +97,61 @@ impl Qrels {
     pub fn is_empty(&self) -> bool {
         self.queries.is_empty()
     }
+
+    /// 판정 내용(등급 0 포함)의 지문. 줄 순서·중복과 무관하다. 다른 qrels 로 만든 평가끼리
+    /// 비교하는 것을 막는 데 쓴다(FNV-1a 64, 암호용 아님).
+    pub fn fingerprint(&self) -> u64 {
+        let mut hash = FNV_OFFSET;
+        for (qid, judgments) in &self.queries {
+            hash = fnv1a64(hash, qid.as_bytes());
+            hash = fnv1a64(hash, &[0x1F]);
+            let mut pairs: Vec<(&String, &i32)> = judgments.iter().collect();
+            pairs.sort_unstable();
+            for (docid, grade) in pairs {
+                hash = fnv1a64(hash, docid.as_bytes());
+                hash = fnv1a64(hash, &[0x1F]);
+                hash = fnv1a64(hash, &grade.to_le_bytes());
+                hash = fnv1a64(hash, &[0x1E]);
+            }
+            hash = fnv1a64(hash, &[0x1D]);
+        }
+        hash
+    }
+}
+
+/// run 을 읽으며 센 경고. 평가는 그대로 하되 사람에게 알린다.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RunWarnings {
+    /// 같은 rank 가 두 번 이상 나온 질의 수(그 사이 순서는 파일 순서로 정했다).
+    pub queries_with_tied_ranks: usize,
+    /// rank 순서로 늘어놓았을 때 score 가 커지는 곳이 있는 질의 수.
+    pub queries_with_score_inversions: usize,
 }
 
 /// 질의별 순위 목록.
 #[derive(Debug, Default, Clone)]
 pub struct Run {
     rankings: BTreeMap<String, Vec<String>>,
+    warnings: RunWarnings,
 }
 
 impl Run {
     /// 한 질의에 같은 docid 가 두 번 나오면 오류다(어느 쪽 순위로 셀지 정할 수 없다).
+    /// 여섯 필드가 아닌 줄도 오류다 — tag 를 빼면 공백 섞인 docid 가 다른 뜻으로 읽힐 수 있다.
     pub fn parse(reader: impl BufRead) -> Result<Self> {
-        let mut entries: BTreeMap<String, Vec<(u64, usize, String)>> = BTreeMap::new();
+        let mut entries: BTreeMap<String, Vec<(u64, usize, f64, String)>> = BTreeMap::new();
         for (index, line) in reader.lines().enumerate() {
             let line_no = index + 1;
             let line = line.with_context(|| format!("run {line_no}행을 읽지 못했다"))?;
+            let line = strip_bom(line, line_no);
             let fields: Vec<&str> = line.split_whitespace().collect();
             if fields.is_empty() {
                 continue;
             }
-            let (qid, docid, rank, score) = match fields[..] {
-                [qid, _q0, docid, rank, score] | [qid, _q0, docid, rank, score, _] => {
-                    (qid, docid, rank, score)
-                }
-                _ => bail!(
-                    "run {line_no}행: `qid Q0 docid rank score [tag]` 형식이 아니다: {line:?}"
-                ),
+            let [qid, _q0, docid, rank, score, _tag] = fields[..] else {
+                bail!(
+                    "run {line_no}행: `qid Q0 docid rank score tag` 여섯 필드가 아니다: {line:?}"
+                );
             };
             let rank: u64 = rank.parse().with_context(|| {
                 format!("run {line_no}행: rank {rank:?} 가 음이 아닌 정수가 아니다")
@@ -119,19 +162,31 @@ impl Run {
             if !score.is_finite() {
                 bail!("run {line_no}행: score 가 유한한 수가 아니다: {score}");
             }
-            entries
-                .entry(qid.to_owned())
-                .or_default()
-                .push((rank, line_no, docid.to_owned()));
+            entries.entry(qid.to_owned()).or_default().push((
+                rank,
+                line_no,
+                score,
+                docid.to_owned(),
+            ));
         }
-        let rankings = entries
-            .into_iter()
-            .map(|(qid, mut list)| {
-                list.sort_unstable_by_key(|&(rank, line_no, _)| (rank, line_no));
-                (qid, list.into_iter().map(|(_, _, docid)| docid).collect())
-            })
-            .collect();
-        Self::from_rankings(rankings)
+        let mut warnings = RunWarnings::default();
+        let mut rankings = BTreeMap::new();
+        for (qid, mut list) in entries {
+            list.sort_unstable_by_key(|&(rank, line_no, _, _)| (rank, line_no));
+            if list.windows(2).any(|w| w[0].0 == w[1].0) {
+                warnings.queries_with_tied_ranks += 1;
+            }
+            if list.windows(2).any(|w| w[1].2 > w[0].2) {
+                warnings.queries_with_score_inversions += 1;
+            }
+            rankings.insert(
+                qid,
+                list.into_iter().map(|(_, _, _, docid)| docid).collect(),
+            );
+        }
+        let mut run = Self::from_rankings(rankings)?;
+        run.warnings = warnings;
+        Ok(run)
     }
 
     pub fn from_path(path: &Path) -> Result<Self> {
@@ -150,7 +205,10 @@ impl Run {
                 }
             }
         }
-        Ok(Self { rankings })
+        Ok(Self {
+            rankings,
+            warnings: RunWarnings::default(),
+        })
     }
 
     /// 질의의 순위 목록. run 에 없는 질의면 빈 목록이다.
@@ -164,25 +222,29 @@ impl Run {
     pub fn qids(&self) -> impl Iterator<Item = &str> {
         self.rankings.keys().map(String::as_str)
     }
+
+    pub fn warnings(&self) -> &RunWarnings {
+        &self.warnings
+    }
 }
 
 /// 한 질의의 결과를 TREC run 줄로 쓴다. rank 는 1부터 매긴다.
-/// qid·docid·tag 에 공백이 있으면 형식이 깨지므로 거부한다.
+/// qid·docid·tag 가 비었거나 공백을 담으면 형식이 깨지므로 거부한다.
 pub fn write_ranking<'a>(
     out: &mut impl Write,
     qid: &str,
     hits: impl IntoIterator<Item = (&'a str, f64)>,
     tag: &str,
 ) -> io::Result<()> {
-    let has_space = |s: &str| s.is_empty() || s.chars().any(char::is_whitespace);
-    if has_space(qid) || has_space(tag) {
+    let malformed = |s: &str| s.is_empty() || s.chars().any(char::is_whitespace);
+    if malformed(qid) || malformed(tag) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("qid {qid:?} 나 tag {tag:?} 가 비었거나 공백을 담고 있다"),
         ));
     }
     for (index, (docid, score)) in hits.into_iter().enumerate() {
-        if has_space(docid) {
+        if malformed(docid) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("docid {docid:?} 가 비었거나 공백을 담고 있다"),

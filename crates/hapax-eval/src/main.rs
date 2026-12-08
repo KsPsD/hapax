@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use hapax_eval::compare::{GUARD, PRIMARY};
 use hapax_eval::{CompareConfig, Evaluation, Metric, Qrels, Report, Run, compare};
@@ -26,7 +27,7 @@ enum Command {
         /// TREC qrels (`qid iter docid grade`)
         #[arg(long)]
         qrels: PathBuf,
-        /// TREC run (`qid Q0 docid rank score tag`). 여러 번 줄 수 있다. 이름은 파일 이름에서 확장자를 뗀 것
+        /// TREC run (`qid Q0 docid rank score tag`). 여러 번 줄 수 있다. 이름은 파일 이름에서 확장자를 뗀 것이고 겹치면 안 된다
         #[arg(long = "run", required = true)]
         runs: Vec<PathBuf>,
         /// 지표(ndcg@10, recall@20, mrr@10, success@20, judged@10 …). 생략하면 기본 6개
@@ -46,7 +47,7 @@ enum Command {
         /// 기준 run
         #[arg(long)]
         base: PathBuf,
-        /// 비교할 run. 여러 번 줄 수 있다
+        /// 비교할 run. 여러 번 줄 수 있다. 이름(파일 이름에서 확장자를 뗀 것)이 기준·서로와 겹치면 안 된다
         #[arg(long = "run", required = true)]
         runs: Vec<PathBuf>,
         /// 비교할 지표. 생략하면 nDCG@10·Recall@20(승격 규칙의 두 지표)
@@ -60,12 +61,18 @@ enum Command {
         permutations: usize,
         #[arg(long, default_value_t = 20_261_208)]
         seed: u64,
-        /// Recall@20 비열등 한계
+        /// Recall@20 비열등 한계, [0, 1)
         #[arg(long, default_value_t = 0.02)]
         margin: f64,
         #[arg(long)]
         json: bool,
     },
+}
+
+/// 지표 목록의 중복을 지운다(처음 나온 순서 유지).
+fn unique(metrics: Vec<Metric>) -> Vec<Metric> {
+    let mut seen = HashSet::new();
+    metrics.into_iter().filter(|m| seen.insert(*m)).collect()
 }
 
 fn main() -> Result<()> {
@@ -80,7 +87,7 @@ fn main() -> Result<()> {
             let metrics = if metrics.is_empty() {
                 Metric::DEFAULTS.to_vec()
             } else {
-                metrics
+                unique(metrics)
             };
             let qrels = Qrels::from_path(&qrels)?;
             let evaluations = evaluate_all(&qrels, &runs, &metrics)?;
@@ -108,13 +115,8 @@ fn main() -> Result<()> {
             let metrics = if metrics.is_empty() {
                 vec![PRIMARY, GUARD]
             } else {
-                metrics
+                unique(metrics)
             };
-            let qrels = Qrels::from_path(&qrels)?;
-            let (base_name, base_eval) = evaluate_all(&qrels, &[base], &metrics)?
-                .pop()
-                .expect("기준 run 하나");
-            let evaluations = evaluate_all(&qrels, &runs, &metrics)?;
             let config = CompareConfig {
                 bootstrap,
                 permutations,
@@ -122,6 +124,12 @@ fn main() -> Result<()> {
                 margin,
                 ..CompareConfig::default()
             };
+            config.validate()?;
+            let qrels = Qrels::from_path(&qrels)?;
+            let mut all = vec![base];
+            all.extend(runs);
+            let mut evaluations = evaluate_all(&qrels, &all, &metrics)?;
+            let (base_name, base_eval) = evaluations.remove(0);
             let report = compare(&base_name, &base_eval, &evaluations, &metrics, &config)?;
             let mut out = io::stdout().lock();
             if json {
@@ -142,16 +150,31 @@ fn run_name(path: &Path) -> String {
     )
 }
 
+/// run 들을 평가한다. 이름이 겹치거나 평가 질의가 0개면 오류다.
 fn evaluate_all(
     qrels: &Qrels,
     runs: &[PathBuf],
     metrics: &[Metric],
 ) -> Result<Vec<(String, Evaluation)>> {
+    let mut names = HashSet::new();
+    for path in runs {
+        let name = run_name(path);
+        ensure!(
+            names.insert(name.clone()),
+            "run 이름 {name:?} 가 겹친다({}) — 파일 이름을 다르게 해라",
+            path.display()
+        );
+    }
     runs.iter()
         .map(|path| {
             let run = Run::from_path(path)?;
             let evaluation = Evaluation::new(qrels, &run, metrics);
             let name = run_name(path);
+            ensure!(
+                !evaluation.qids.is_empty(),
+                "[{name}] 평가 질의가 0개다 — qrels 에 정답(등급 > 0)이 있는지 확인해라"
+            );
+            let warnings = run.warnings();
             for (count, what) in [
                 (
                     evaluation.skipped_no_relevant.len(),
@@ -162,6 +185,14 @@ fn evaluate_all(
                     "run 에 없는 질의를 0점으로 셌다",
                 ),
                 (evaluation.run_only.len(), "qrels 에 없는 질의를 무시했다"),
+                (
+                    warnings.queries_with_tied_ranks,
+                    "질의에 같은 rank 가 있어 파일 순서로 풀었다",
+                ),
+                (
+                    warnings.queries_with_score_inversions,
+                    "질의에서 rank 순서와 score 순서가 어긋난다(rank 순서로 평가했다)",
+                ),
             ] {
                 if count > 0 {
                     eprintln!("[{name}] {count}개 — {what}");
@@ -247,6 +278,7 @@ fn print_eval_json(out: &mut impl Write, evaluations: &[(String, Evaluation)]) -
                 "skipped_no_relevant": evaluation.skipped_no_relevant.len(),
                 "missing_from_run": evaluation.missing_from_run.len(),
                 "run_only": evaluation.run_only.len(),
+                "qrels_fingerprint": format!("{:016x}", evaluation.qrels_fingerprint),
             })
         })
         .collect();
@@ -257,9 +289,10 @@ fn print_eval_json(out: &mut impl Write, evaluations: &[(String, Evaluation)]) -
 
 fn print_compare_table(out: &mut impl Write, report: &Report) -> Result<()> {
     let n = report.comparisons.first().map_or(0, |c| c.n);
+    let level = report.config.level * 100.0;
     writeln!(
         out,
-        "기준 {} · 질의 {n} · bootstrap {} · 시드 {}",
+        "기준 {} · 질의 {n} · bootstrap {} · 시드 {} · Holm 은 지표마다 run 묶음(m 열)",
         report.base, report.config.bootstrap, report.config.seed
     )?;
     let width = report
@@ -271,14 +304,24 @@ fn print_compare_table(out: &mut impl Write, report: &Report) -> Result<()> {
         .max(3);
     writeln!(
         out,
-        "{:<width$}  {:<10}  {:>7}  {:>7}  {:>8}  {:>19}  {:>7}  {:>7}  {:>6}  {:>6}",
-        "run", "metric", "base", "run", "delta", "95% CI", "p", "p_holm", "sd_d", "mde"
+        "{:<width$}  {:<10}  {:>7}  {:>7}  {:>8}  {:>19}  {:>7}  {:>7}  {:>2}  {:>6}  {:>6}",
+        "run",
+        "metric",
+        "base",
+        "run",
+        "delta",
+        format!("{level}% CI"),
+        "p",
+        "p_holm",
+        "m",
+        "sd_d",
+        "mde"
     )?;
     for c in &report.comparisons {
         let ci = format!("[{}, {}]", fmt_signed(c.ci_low), fmt_signed(c.ci_high));
         writeln!(
             out,
-            "{:<width$}  {:<10}  {:>7}  {:>7}  {:>8}  {:>19}  {:>7}  {:>7}  {:>6}  {:>6}",
+            "{:<width$}  {:<10}  {:>7}  {:>7}  {:>8}  {:>19}  {:>7}  {:>7}  {:>2}  {:>6}  {:>6}",
             c.run,
             c.metric.to_string(),
             fmt_value(c.base_mean),
@@ -287,6 +330,7 @@ fn print_compare_table(out: &mut impl Write, report: &Report) -> Result<()> {
             ci,
             fmt_value(c.p),
             fmt_value(c.p_holm),
+            c.holm_family,
             fmt_value(c.sd_diff),
             fmt_value(c.mde),
         )?;
@@ -299,6 +343,9 @@ fn print_compare_table(out: &mut impl Write, report: &Report) -> Result<()> {
             verdict.run,
             verdict.reasons.join(", ")
         )?;
+    }
+    if let Some(note) = &report.verdict_note {
+        writeln!(out, "{note}")?;
     }
     Ok(())
 }

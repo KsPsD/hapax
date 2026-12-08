@@ -183,3 +183,60 @@ fn case10_paired_statistics() {
     assert_eq!(first, again, "같은 시드면 같은 구간");
     assert!(first.0 < stats::mean(&spread) && stats::mean(&spread) < first.1);
 }
+
+/// 사례 11 — 정답이 k 보다 많다(정답 12개, 결과는 그중 10개).
+/// 이상 DCG 는 상위 10개만 세므로 nDCG@10 = 1, Recall 분모는 전체 정답 12 → Recall@10 = Recall@20 = 10/12.
+#[test]
+fn case11_more_relevant_than_cutoff() {
+    let qrels_text: String = (1..=12).map(|i| format!("q1 0 d{i} 1\n")).collect();
+    let run_text: String = (1..=10)
+        .map(|i| format!("q1 Q0 d{i} {i} {} t\n", 100 - i))
+        .collect();
+    let e = evaluate(&qrels_text, &run_text, &ALL);
+    assert_close(value(&e, "ndcg@10", 0), 1.0);
+    assert_close(value(&e, "recall@10", 0), 10.0 / 12.0);
+    assert_close(value(&e, "recall@20", 0), 10.0 / 12.0);
+}
+
+/// 사례 12 — 음수 등급은 정답이 아니고 이득 0 이다. 판정 d1=−1, d2=1 · 결과 [d1, d2]
+/// DCG = 0 + 1/log2 3, IDCG = 1 → nDCG@10 = 0.6309, MRR@10 = 1/2, judged@10 = 2/10.
+#[test]
+fn case12_negative_grade_is_zero_gain() {
+    let e = evaluate(
+        "q1 0 d1 -1\nq1 0 d2 1\n",
+        "q1 Q0 d1 1 2.0 t\nq1 Q0 d2 2 1.0 t\n",
+        &ALL,
+    );
+    assert_close(value(&e, "ndcg@10", 0), 1.0 / 3f64.log2());
+    assert_close(value(&e, "mrr@10", 0), 0.5);
+    assert_close(value(&e, "judged@10", 0), 0.2);
+    assert_close(value(&e, "recall@20", 0), 1.0);
+}
+
+/// 사례 13 — 첫 줄 BOM 은 벗기고, run 은 여섯 필드만 받고, rank 동점·score 역전은 센다.
+#[test]
+fn case13_input_hygiene() {
+    let e = evaluate(
+        "\u{FEFF}q1 0 d1 1\n",
+        "\u{FEFF}q1 Q0 d1 1 1.0 t\n",
+        &["ndcg@10"],
+    );
+    assert_eq!(e.qids, ["q1"]);
+    assert_close(value(&e, "ndcg@10", 0), 1.0);
+    // tag 가 없는 다섯 필드 줄은 거부한다(tag 생략을 허용하면 필드 수로 뜻을 가를 수 없다).
+    assert!(Run::parse("q1 Q0 d1 1 1.0\n".as_bytes()).is_err());
+    let r = run("q1 Q0 a 1 1.0 t\nq1 Q0 b 1 2.0 t\nq2 Q0 c 1 3.0 t\nq2 Q0 d 2 2.0 t\n");
+    assert_eq!(r.warnings().queries_with_tied_ranks, 1);
+    assert_eq!(r.warnings().queries_with_score_inversions, 1);
+    assert_eq!(r.ranking("q1"), ["a", "b"]);
+}
+
+/// 사례 14 — qrels 지문은 줄 순서·같은 등급 중복과 무관하고, 등급 하나만 달라도 바뀐다.
+#[test]
+fn case14_qrels_fingerprint() {
+    let a = qrels("q1 0 d1 1\nq1 0 d2 0\nq2 0 d3 2\n");
+    let b = qrels("q2 0 d3 2\nq1 0 d2 0\nq1 0 d1 1\nq1 0 d1 1\n");
+    let c = qrels("q1 0 d1 1\nq1 0 d2 1\nq2 0 d3 2\n");
+    assert_eq!(a.fingerprint(), b.fingerprint());
+    assert_ne!(a.fingerprint(), c.fingerprint());
+}

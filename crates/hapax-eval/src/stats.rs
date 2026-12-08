@@ -1,6 +1,7 @@
 //! 쌍대 비교 통계. 입력은 질의별 차이 d_i = (비교 run 값) − (기준 run 값) 이다.
 //!
-//! 난수는 시드를 받는 SplitMix64 하나만 쓴다. 같은 입력·시드면 어느 플랫폼에서나 같은 숫자가 나온다.
+//! 난수는 시드를 받는 SplitMix64 하나만 쓴다. 난수열은 플랫폼과 무관하다. 지표 값은 `f64::log2` 를 거치므로
+//! 비트 단위 재현은 같은 플랫폼·툴체인에서만 보장한다(소수 4자리 출력은 플랫폼과 무관한 크기다).
 
 /// 표준정규 분위수 z_{0.975} (양측 5%).
 pub const Z_975: f64 = 1.959_963_984_540_054;
@@ -10,9 +11,10 @@ pub const Z_80: f64 = 0.841_621_233_572_914_3;
 /// 부호 뒤집기 검정에서 2^n 가지를 모두 세는 최대 질의 수.
 pub const EXACT_MAX: usize = 16;
 
-/// 부호 뒤집기 합을 관측값과 비교할 때 쓰는 허용 오차. 지표 값은 [0, 1] 이라 부동소수 오차보다 충분히 크고
-/// 서로 다른 부호 조합의 합 차이보다 충분히 작다.
-const TIE_EPS: f64 = 1e-9;
+/// 부호 조합의 합을 관측값과 비교할 때 쓰는 상대 허용 오차(Σ|d_i| 에 곱한다).
+/// 합의 반올림 오차(≈ n·2⁻⁵³·Σ|d_i|)보다 크고, 서로 다른 조합의 합 차이(≥ 2·min|d_i|)보다 작다.
+/// 차이 전체를 양의 상수로 늘리거나 줄여도 p 가 그대로다.
+const TIE_RELATIVE: f64 = 1e-12;
 
 /// 산술 평균. 비어 있으면 NaN.
 pub fn mean(xs: &[f64]) -> f64 {
@@ -71,6 +73,18 @@ impl SplitMix64 {
     }
 }
 
+/// FNV-1a 64비트. 시드 파생과 qrels 지문에 쓴다(암호용이 아니다).
+pub fn fnv1a64(mut state: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        state ^= u64::from(byte);
+        state = state.wrapping_mul(0x0100_0000_01B3);
+    }
+    state
+}
+
+/// FNV-1a 의 초기값.
+pub const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
+
 /// 정렬된 표본의 q 분위수. 선형 보간(Hyndman–Fan 7형, numpy 기본값).
 pub fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     let n = sorted.len();
@@ -118,7 +132,8 @@ pub fn randomization_p(diffs: &[f64], resamples: usize, rng: &mut SplitMix64) ->
         return f64::NAN;
     }
     let observed = diffs.iter().sum::<f64>().abs();
-    let extreme = |sum: f64| sum.abs() >= observed - TIE_EPS;
+    let tolerance = TIE_RELATIVE * diffs.iter().map(|d| d.abs()).sum::<f64>();
+    let extreme = |sum: f64| sum.abs() >= observed - tolerance;
     if n <= EXACT_MAX {
         let total = 1u64 << n;
         let count = (0..total)
@@ -152,13 +167,16 @@ pub fn randomization_p(diffs: &[f64], resamples: usize, rng: &mut SplitMix64) ->
 }
 
 /// Holm 단계 하향 보정. 입력 순서대로 보정 p 를 돌려준다(최대 1).
+/// NaN(검정 불가)은 NaN 으로 두고 묶음 크기 m 에 세지 않는다.
 pub fn holm(p_values: &[f64]) -> Vec<f64> {
-    let m = p_values.len();
-    let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by(|&a, &b| p_values[a].total_cmp(&p_values[b]));
-    let mut adjusted = vec![f64::NAN; m];
+    let mut valid: Vec<usize> = (0..p_values.len())
+        .filter(|&i| !p_values[i].is_nan())
+        .collect();
+    valid.sort_by(|&a, &b| p_values[a].total_cmp(&p_values[b]));
+    let m = valid.len();
+    let mut adjusted = vec![f64::NAN; p_values.len()];
     let mut running = 0.0f64;
-    for (rank, &index) in order.iter().enumerate() {
+    for (rank, &index) in valid.iter().enumerate() {
         let scaled = ((m - rank) as f64 * p_values[index]).min(1.0);
         running = running.max(scaled);
         adjusted[index] = running;
@@ -183,8 +201,7 @@ mod tests {
         let mut rng = SplitMix64::new(7);
         let mut seen = [false; 5];
         for _ in 0..1_000 {
-            let x = rng.below(5) as usize;
-            seen[x] = true;
+            seen[rng.below(5) as usize] = true;
         }
         assert!(seen.iter().all(|&s| s));
     }
@@ -201,9 +218,33 @@ mod tests {
     #[test]
     fn monte_carlo_p_is_never_zero_and_large_shift_is_small() {
         let diffs = vec![0.3; 40];
-        let mut rng = SplitMix64::new(1);
-        let p = randomization_p(&diffs, 2_000, &mut rng);
+        let p = randomization_p(&diffs, 2_000, &mut SplitMix64::new(1));
         assert!(p > 0.0);
         assert!(p < 0.01, "p = {p}");
+    }
+
+    #[test]
+    fn exact_p_is_scale_invariant() {
+        // 리뷰 r1c: 차이가 1e-10 크기여도 같은 부호 8개면 정확한 양측 p = 2/256.
+        for scale in [1.0, 1e-3, 2.937_995_402_518_822_6e-10, 1e6] {
+            let diffs = [scale; 8];
+            let p = randomization_p(&diffs, 0, &mut SplitMix64::new(0));
+            assert_eq!(p, 2.0 / 256.0, "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn holm_keeps_nan_out_of_the_family() {
+        let adjusted = holm(&[0.01, f64::NAN, 0.04]);
+        assert!((adjusted[0] - 0.02).abs() < 1e-15);
+        assert!(adjusted[1].is_nan());
+        assert!((adjusted[2] - 0.04).abs() < 1e-15);
+    }
+
+    #[test]
+    fn fnv1a64_known_answer() {
+        // FNV-1a 64 공식 시험값: "" → 초기값, "a" → 0xaf63dc4c8601ec8c.
+        assert_eq!(fnv1a64(FNV_OFFSET, b""), FNV_OFFSET);
+        assert_eq!(fnv1a64(FNV_OFFSET, b"a"), 0xAF63_DC4C_8601_EC8C);
     }
 }
