@@ -92,6 +92,15 @@ pub fn fetch(dir: &Path) -> Result<()> {
         eprintln!("받는 중 {} ({} bytes)", entry.path, entry.bytes);
         let status = Command::new("curl")
             .args(["--fail", "--location", "--silent", "--show-error"])
+            // 연결 30초, 그 뒤 60초 동안 초당 10 KB 를 못 넘으면 끊고 다시 시도한다.
+            .args([
+                "--connect-timeout",
+                "30",
+                "--speed-limit",
+                "10240",
+                "--speed-time",
+                "60",
+            ])
             .args(["--retry", "3", "--output"])
             .arg(&part)
             .arg(entry.url)
@@ -132,6 +141,18 @@ fn matches_manifest(path: &Path, entry: &Entry) -> Result<bool> {
     let mut hasher = Sha256::new();
     io::copy(&mut File::open(path)?, &mut hasher)?;
     Ok(format!("{:x}", hasher.finalize()) == entry.sha256)
+}
+
+/// 말뭉치 파일 sha256(매니페스트 순서)의 지문. 색인 조건에 넣는다.
+pub fn corpus_fingerprint() -> Result<String> {
+    let mut hasher = Sha256::new();
+    for entry in manifest()?.iter().filter(|e| e.path.starts_with("corpus/")) {
+        hasher.update(entry.path.as_bytes());
+        hasher.update([0]);
+        hasher.update(entry.sha256.as_bytes());
+        hasher.update([0]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// 패시지 하나. 본문은 "제목\n본문" 으로 한 필드에 넣는다.

@@ -170,7 +170,8 @@ fn case10_paired_statistics() {
         0.161_749_597_983_519_9,
     );
     let mut rng = SplitMix64::new(42);
-    assert_close(stats::randomization_p(&d, 0, &mut rng), 0.25);
+    let error = Metric::Ndcg(10).rounding_error();
+    assert_close(stats::randomization_p(&d, error, 0, &mut rng), 0.25);
 
     let constant = [0.05; 5];
     let (low, high) = stats::bootstrap_ci(&constant, 1_000, 0.95, &mut SplitMix64::new(1));
@@ -259,5 +260,9 @@ fn case14_qrels_fingerprint() {
         (left.get("q").unwrap().len(), right.get("q").unwrap().len()),
         (2, 2)
     );
+    assert_ne!(left.fingerprint(), right.fingerprint());
+    // 구분자도 길이도 없이 이어 붙이면: 등급 1 의 바이트 01 00 00 00 이 ID 안에 들어가 같은 바이트열이 된다.
+    let left = qrels("q 0 a 1\nq 0 b\u{1}\u{0}\u{0}\u{0}c 1\n");
+    let right = qrels("q 0 a\u{1}\u{0}\u{0}\u{0}b 1\nq 0 c 1\n");
     assert_ne!(left.fingerprint(), right.fingerprint());
 }

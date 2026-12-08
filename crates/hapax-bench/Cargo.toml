@@ -18,3 +18,4 @@ lindera = { version = "7.3", features = ["embed-ko-dic"] }
 rayon = "1"
 sha2 = "0.10"
 tantivy = "0.27"
+unicode-general-category = "1.1"
