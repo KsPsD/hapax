@@ -4,7 +4,9 @@
 //! 그리고 Recall@20 이 비열등(개선 신뢰구간 하한 > −margin)이어야 한다.
 //! Holm 보정은 지표마다, 기준과 비교한 run 들을 한 묶음으로 한다(묶음 크기는 결과에 적는다).
 //!
-//! 난수 시드는 (설정 시드, run 이름, 지표)에서 파생한다. 인자 순서를 바꿔도 같은 숫자가 나오고,
+//! 난수는 공통 난수(common random numbers)다: 모든 (run, 지표) 비교가 설정 시드 하나에서 같은 재표집과 같은
+//! 부호 패턴을 쓴다. 그래서 숫자는 질의별 차이와 설정에만 달려 있고, 인자 순서나 파일 이름을 바꿔도 같다.
+//! 각 신뢰구간·p 는 따로 보면 그대로 타당하고, Holm 은 비교 사이의 독립을 가정하지 않는다.
 //! 신뢰구간과 p 는 서로 다른 하위 시드를 써서 bootstrap 횟수를 바꿔도 p 는 그대로다.
 
 use std::collections::HashSet;
@@ -13,7 +15,7 @@ use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 
 use crate::metrics::{Evaluation, Metric};
-use crate::stats::{self, FNV_OFFSET, SplitMix64, fnv1a64};
+use crate::stats::{self, SplitMix64};
 
 /// 승격 규칙의 주지표.
 pub const PRIMARY: Metric = Metric::Ndcg(10);
@@ -113,15 +115,6 @@ pub struct Report {
     pub verdict_note: Option<String>,
 }
 
-/// (설정 시드, run 이름, 지표)에서 비교 하나의 시드를 만든다.
-fn comparison_seed(seed: u64, run: &str, metric: Metric) -> u64 {
-    let mut hash = fnv1a64(FNV_OFFSET, &seed.to_le_bytes());
-    hash = fnv1a64(hash, run.as_bytes());
-    hash = fnv1a64(hash, &[0]);
-    hash = fnv1a64(hash, metric.to_string().as_bytes());
-    SplitMix64::new(hash).next_u64()
-}
-
 /// 기준 평가와 run 평가들을 질의 단위로 짝지어 비교한다.
 ///
 /// 오류로 멈추는 경우: 설정 값이 범위 밖, run 이름 중복(기준 포함), 지표 중복,
@@ -171,7 +164,7 @@ pub fn compare(
                 .zip(base_values)
                 .map(|(r, b)| r - b)
                 .collect();
-            let mut seeds = SplitMix64::new(comparison_seed(config.seed, name, metric));
+            let mut seeds = SplitMix64::new(config.seed);
             let mut ci_rng = SplitMix64::new(seeds.next_u64());
             let mut p_rng = SplitMix64::new(seeds.next_u64());
             let (ci_low, ci_high) =

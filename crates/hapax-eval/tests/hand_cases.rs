@@ -223,12 +223,18 @@ fn case13_input_hygiene() {
     );
     assert_eq!(e.qids, ["q1"]);
     assert_close(value(&e, "ndcg@10", 0), 1.0);
-    // tag 가 없는 다섯 필드 줄은 거부한다(tag 생략을 허용하면 필드 수로 뜻을 가를 수 없다).
+    // tag 를 뺀 다섯 필드 줄과, tag 있는 줄의 공백 섞인 docid(일곱 토큰)는 거부한다.
     assert!(Run::parse("q1 Q0 d1 1 1.0\n".as_bytes()).is_err());
+    assert!(Run::parse("q1 Q0 d 1 1 1.0 t\n".as_bytes()).is_err());
     let r = run("q1 Q0 a 1 1.0 t\nq1 Q0 b 1 2.0 t\nq2 Q0 c 1 3.0 t\nq2 Q0 d 2 2.0 t\n");
     assert_eq!(r.warnings().queries_with_tied_ranks, 1);
     assert_eq!(r.warnings().queries_with_score_inversions, 1);
+    assert_eq!(r.warnings().queries_with_score_ties, 0);
     assert_eq!(r.ranking("q1"), ["a", "b"]);
+    // rank 는 다른데 score 가 같다: trec_eval 은 docid 로 다시 정렬하는 곳이라 따로 센다.
+    let ties = run("q1 Q0 a 1 5 t\nq1 Q0 b 2 5 t\nq2 Q0 c 1 2 t\nq2 Q0 d 2 1 t\n");
+    assert_eq!(ties.warnings().queries_with_score_ties, 1);
+    assert_eq!(ties.warnings().queries_with_score_inversions, 0);
 }
 
 /// 사례 14 — qrels 지문은 줄 순서·같은 등급 중복과 무관하고, 등급 하나만 달라도 바뀐다.
@@ -239,4 +245,19 @@ fn case14_qrels_fingerprint() {
     let c = qrels("q1 0 d1 1\nq1 0 d2 1\nq2 0 d3 2\n");
     assert_eq!(a.fingerprint(), b.fingerprint());
     assert_ne!(a.fingerprint(), c.fingerprint());
+    // ID 에 제어문자가 있어도 다른 판정 집합은 다른 지문이다. 구분자 직렬화에서는
+    // {a=1, b=1} 과 {"a␟\u{1}\0\0\0␞b"=1} 이 같은 바이트열이 됐다(공백이 아니라 한 ID 로 읽힌다).
+    let two = qrels("q 0 a 1\nq 0 b 1\n");
+    let one = qrels("q 0 a\u{1f}\u{1}\u{0}\u{0}\u{0}\u{1e}b 1\n");
+    assert_eq!(one.get("q").unwrap().len(), 1);
+    assert_ne!(two.fingerprint(), one.fingerprint());
+    // 판정 개수가 같아도: {a, "b␟\u{1}\0\0\0c"} 와 {"a␟\u{1}\0\0\0b", c} 는 ID 를 구분자로 끝내는
+    // 직렬화에서 같은 바이트열이다. ID 마다 길이를 앞에 붙여야 갈린다.
+    let left = qrels("q 0 a 1\nq 0 b\u{1f}\u{1}\u{0}\u{0}\u{0}c 1\n");
+    let right = qrels("q 0 a\u{1f}\u{1}\u{0}\u{0}\u{0}b 1\nq 0 c 1\n");
+    assert_eq!(
+        (left.get("q").unwrap().len(), right.get("q").unwrap().len()),
+        (2, 2)
+    );
+    assert_ne!(left.fingerprint(), right.fingerprint());
 }

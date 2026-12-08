@@ -193,6 +193,10 @@ fn evaluate_all(
                     warnings.queries_with_score_inversions,
                     "질의에서 rank 순서와 score 순서가 어긋난다(rank 순서로 평가했다)",
                 ),
+                (
+                    warnings.queries_with_score_ties,
+                    "질의에 score 동점이 있다(rank 순서로 평가했다. trec_eval 은 docid 로 다시 정렬한다)",
+                ),
             ] {
                 if count > 0 {
                     eprintln!("[{name}] {count}개 — {what}");

@@ -11,10 +11,17 @@ pub const Z_80: f64 = 0.841_621_233_572_914_3;
 /// 부호 뒤집기 검정에서 2^n 가지를 모두 세는 최대 질의 수.
 pub const EXACT_MAX: usize = 16;
 
-/// 부호 조합의 합을 관측값과 비교할 때 쓰는 상대 허용 오차(Σ|d_i| 에 곱한다).
-/// 합의 반올림 오차(≈ n·2⁻⁵³·Σ|d_i|)보다 크고, 서로 다른 조합의 합 차이(≥ 2·min|d_i|)보다 작다.
-/// 차이 전체를 양의 상수로 늘리거나 줄여도 p 가 그대로다.
-const TIE_RELATIVE: f64 = 1e-12;
+/// 부호 조합의 합이 관측 합과 수학적으로 같은데(동점) 반올림 때문에 조금 작게 계산돼 빠지는 것을 막는 허용 오차.
+///
+/// 관측 합과 각 조합의 합은 같은 순서로 차례로 더한다. 차례 합의 반올림 오차는
+/// |fl(Σx_i) − Σx_i| ≤ γ_{n−1}·Σ|x_i|, γ_k = k·u/(1 − k·u), u = 2⁻⁵³ 이다(Higham, *Accuracy and Stability
+/// of Numerical Algorithms* 2판 §4.2). 두 합의 오차를 더해도 2·γ_{n−1}·Σ|d_i| 를 넘지 않으므로
+/// 2·(n+1)·ε·Σ|d_i|(ε = 2u)면 n ≤ 10⁷ 에서 넉넉히 덮는다. 이 폭보다 가까운 서로 다른 합은 f64 로 가를 수 없다.
+/// 허용 오차가 Σ|d_i| 에 비례하므로 차이 전체를 양의 상수로 늘리거나 줄여도 p 는 그대로다.
+fn tie_tolerance(diffs: &[f64]) -> f64 {
+    let scale: f64 = diffs.iter().map(|d| d.abs()).sum();
+    2.0 * (diffs.len() + 1) as f64 * f64::EPSILON * scale
+}
 
 /// 산술 평균. 비어 있으면 NaN.
 pub fn mean(xs: &[f64]) -> f64 {
@@ -132,7 +139,7 @@ pub fn randomization_p(diffs: &[f64], resamples: usize, rng: &mut SplitMix64) ->
         return f64::NAN;
     }
     let observed = diffs.iter().sum::<f64>().abs();
-    let tolerance = TIE_RELATIVE * diffs.iter().map(|d| d.abs()).sum::<f64>();
+    let tolerance = tie_tolerance(diffs);
     let extreme = |sum: f64| sum.abs() >= observed - tolerance;
     if n <= EXACT_MAX {
         let total = 1u64 << n;
@@ -231,6 +238,16 @@ mod tests {
             let p = randomization_p(&diffs, 0, &mut SplitMix64::new(0));
             assert_eq!(p, 2.0 / 256.0, "scale {scale}");
         }
+    }
+
+    /// 크기가 크게 다른 차이가 섞여도 작은 차이를 뒤집은 조합을 동점으로 세지 않는다.
+    /// [1×5, s×3] 은 모두 양수라 전수 p = 2/256 이다(상대 허용 오차 1e-12 일 때는 0.0547 로 부풀었다).
+    #[test]
+    fn exact_p_separates_mixed_magnitudes() {
+        let s = 1.226_463_375_303_410_4e-12;
+        let diffs = [1.0, 1.0, 1.0, 1.0, 1.0, s, s, s];
+        let p = randomization_p(&diffs, 1, &mut SplitMix64::new(0));
+        assert_eq!(p, 2.0 / 256.0);
     }
 
     #[test]

@@ -100,20 +100,26 @@ impl Qrels {
 
     /// 판정 내용(등급 0 포함)의 지문. 줄 순서·중복과 무관하다. 다른 qrels 로 만든 평가끼리
     /// 비교하는 것을 막는 데 쓴다(FNV-1a 64, 암호용 아님).
+    ///
+    /// 해시에 넣는 바이트열은 개수·길이를 앞에 붙인 정규 직렬화라, 판정 집합이 다르면 바이트열도 반드시 다르다
+    /// (ID 에 어떤 바이트가 들어 있어도). 남는 충돌은 64비트 해시 자체의 확률적 충돌뿐이다.
     pub fn fingerprint(&self) -> u64 {
-        let mut hash = FNV_OFFSET;
+        fn length(hash: u64, len: usize) -> u64 {
+            fnv1a64(hash, &(len as u64).to_le_bytes())
+        }
+        fn bytes(hash: u64, data: &[u8]) -> u64 {
+            fnv1a64(length(hash, data.len()), data)
+        }
+        let mut hash = length(FNV_OFFSET, self.queries.len());
         for (qid, judgments) in &self.queries {
-            hash = fnv1a64(hash, qid.as_bytes());
-            hash = fnv1a64(hash, &[0x1F]);
+            hash = bytes(hash, qid.as_bytes());
+            hash = length(hash, judgments.len());
             let mut pairs: Vec<(&String, &i32)> = judgments.iter().collect();
             pairs.sort_unstable();
             for (docid, grade) in pairs {
-                hash = fnv1a64(hash, docid.as_bytes());
-                hash = fnv1a64(hash, &[0x1F]);
+                hash = bytes(hash, docid.as_bytes());
                 hash = fnv1a64(hash, &grade.to_le_bytes());
-                hash = fnv1a64(hash, &[0x1E]);
             }
-            hash = fnv1a64(hash, &[0x1D]);
         }
         hash
     }
@@ -126,6 +132,9 @@ pub struct RunWarnings {
     pub queries_with_tied_ranks: usize,
     /// rank 순서로 늘어놓았을 때 score 가 커지는 곳이 있는 질의 수.
     pub queries_with_score_inversions: usize,
+    /// rank 는 다른데 이웃한 score 가 같은 곳이 있는 질의 수. trec_eval 은 이런 동점을 docid 로 다시 정렬하므로
+    /// 두 평가기의 숫자가 갈릴 수 있는 곳이다.
+    pub queries_with_score_ties: usize,
 }
 
 /// 질의별 순위 목록.
@@ -137,7 +146,8 @@ pub struct Run {
 
 impl Run {
     /// 한 질의에 같은 docid 가 두 번 나오면 오류다(어느 쪽 순위로 셀지 정할 수 없다).
-    /// 여섯 필드가 아닌 줄도 오류다 — tag 를 빼면 공백 섞인 docid 가 다른 뜻으로 읽힐 수 있다.
+    /// 여섯 필드가 아닌 줄도 오류다 — tag 를 뺀 다섯 필드 줄과, tag 있는 줄의 공백 섞인 docid(일곱 토큰 이상)를 거부한다.
+    /// 공백으로 나누는 형식이라 tag 없는 줄의 공백 docid 가 마침 여섯 토큰이 되는 경우는 원리상 가를 수 없다.
     pub fn parse(reader: impl BufRead) -> Result<Self> {
         let mut entries: BTreeMap<String, Vec<(u64, usize, f64, String)>> = BTreeMap::new();
         for (index, line) in reader.lines().enumerate() {
@@ -178,6 +188,12 @@ impl Run {
             }
             if list.windows(2).any(|w| w[1].2 > w[0].2) {
                 warnings.queries_with_score_inversions += 1;
+            }
+            if list
+                .windows(2)
+                .any(|w| w[0].0 != w[1].0 && w[1].2 == w[0].2)
+            {
+                warnings.queries_with_score_ties += 1;
             }
             rankings.insert(
                 qid,

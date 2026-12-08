@@ -12,8 +12,12 @@ const METRICS: [Metric; 2] = [PRIMARY, GUARD];
 
 /// 질의 q000..: 정답은 질의마다 `per_query` 개(r{q}_0 ..).
 fn qrels(per_query: usize) -> Qrels {
+    qrels_n(N, per_query)
+}
+
+fn qrels_n(n: usize, per_query: usize) -> Qrels {
     let mut text = String::new();
-    for q in 0..N {
+    for q in 0..n {
         for j in 0..per_query {
             text.push_str(&format!("q{q:03} 0 r{q}_{j} 1\n"));
         }
@@ -23,8 +27,12 @@ fn qrels(per_query: usize) -> Qrels {
 
 /// 질의마다 `layout(q)` 가 준 순위 목록. "r0" 은 첫 정답, "r1" 은 둘째, 나머지는 오답.
 fn run(layout: impl Fn(usize) -> Vec<&'static str>) -> Run {
+    run_n(N, layout)
+}
+
+fn run_n(n: usize, layout: impl Fn(usize) -> Vec<&'static str>) -> Run {
     let mut rankings = BTreeMap::new();
-    for q in 0..N {
+    for q in 0..n {
         let docs = layout(q)
             .iter()
             .enumerate()
@@ -320,4 +328,103 @@ fn monte_carlo_p_beyond_64_queries_matches_independent_implementation() {
         .collect();
     let p = stats::randomization_p(&diffs, 1_000, &mut SplitMix64::new(5));
     assert_eq!(p, 831.0 / 1001.0);
+}
+
+/// 질의 8개에서 모든 차이가 같은 양수면 전수 p = 2/256 = 0.0078125.
+/// 같은 run 6개면 Holm p = 6·p = 0.046875 < 0.05 로 승격, 8개면 0.0625 로 보류 — CI 하한 > 0 이고 보정 전 p < α 여도.
+#[test]
+fn holm_correction_decides_promotion_at_the_boundary() {
+    let q = qrels_n(8, 1);
+    let base = Evaluation::new(&q, &run_n(8, |_| second()), &METRICS);
+    let better = || Evaluation::new(&q, &run_n(8, |_| vec!["r0"]), &METRICS);
+    for (copies, promote) in [(6, true), (8, false)] {
+        let runs: Vec<(String, Evaluation)> =
+            (0..copies).map(|i| (format!("r{i}"), better())).collect();
+        let report = compare("base", &base, &runs, &METRICS, &CompareConfig::default()).unwrap();
+        for c in report.comparisons.iter().filter(|c| c.metric == PRIMARY) {
+            assert_eq!(c.p, 2.0 / 256.0);
+            assert_eq!(c.holm_family, copies);
+            assert!((c.p_holm - copies as f64 * 2.0 / 256.0).abs() < 1e-15);
+            assert!(c.ci_low > 0.0);
+        }
+        for verdict in &report.verdicts {
+            assert_eq!(verdict.promote, promote, "{copies}개: {verdict:?}");
+        }
+    }
+}
+
+/// 질의마다 Recall@20 이 정확히 0.5 떨어진다(정답 둘 중 하나만 남는다). nDCG@10 은 오른다.
+/// CI 하한이 정확히 −margin 이면 보류(엄격 부등호), margin 이 그보다 크면 승격.
+#[test]
+fn recall_guard_is_strict_and_uses_the_margin() {
+    let q = qrels(2);
+    let base = eval(
+        &q,
+        &run(|_| {
+            let mut layout = vec!["x"; 20];
+            layout[9] = "r0";
+            layout[19] = "r1";
+            layout
+        }),
+    );
+    let sharp = || ("sharp".to_owned(), eval(&q, &run(|_| vec!["r0"])));
+    for (margin, promote) in [(0.5, false), (0.6, true)] {
+        let config = CompareConfig {
+            margin,
+            ..CompareConfig::default()
+        };
+        let report = compare("base", &base, &[sharp()], &METRICS, &config).unwrap();
+        let recall = find(&report, "sharp", GUARD);
+        assert_eq!((recall.ci_low, recall.ci_high), (-0.5, -0.5));
+        assert!(find(&report, "sharp", PRIMARY).ci_low > 0.0);
+        assert_eq!(report.verdicts[0].promote, promote, "margin {margin}");
+    }
+}
+
+/// 판정은 각 run 자신의 숫자로 낸다 — 좋은 run 과 나쁜 run 을 같이 넣고 순서도 바꿔 본다.
+#[test]
+fn verdicts_pair_with_their_own_runs() {
+    let q = qrels(1);
+    let base = eval(&q, &run(|_| second()));
+    let good = || ("good".to_owned(), eval(&q, &run(|_| vec!["r0"])));
+    let bad = || ("bad".to_owned(), eval(&q, &run(|_| vec!["x", "y", "r0"])));
+    let config = CompareConfig::default();
+    for runs in [vec![good(), bad()], vec![bad(), good()]] {
+        let report = compare("base", &base, &runs, &METRICS, &config).unwrap();
+        for verdict in &report.verdicts {
+            assert_eq!(verdict.promote, verdict.run == "good", "{verdict:?}");
+        }
+        assert_eq!(report.verdicts.len(), 2);
+    }
+}
+
+/// 공통 난수: 같은 run 을 다른 이름으로 두 번 넣어도 숫자가 같다.
+#[test]
+fn numbers_do_not_depend_on_run_names() {
+    let q = qrels(1);
+    let base = eval(&q, &run(|_| second()));
+    let mixed = || {
+        eval(
+            &q,
+            &run(|q| {
+                if q.is_multiple_of(3) {
+                    vec!["r0"]
+                } else {
+                    vec!["x", "y", "r0"]
+                }
+            }),
+        )
+    };
+    let report = compare(
+        "base",
+        &base,
+        &[("one".into(), mixed()), ("two".into(), mixed())],
+        &METRICS,
+        &CompareConfig::default(),
+    )
+    .unwrap();
+    for metric in METRICS {
+        let (x, y) = (find(&report, "one", metric), find(&report, "two", metric));
+        assert_eq!((x.ci_low, x.ci_high, x.p), (y.ci_low, y.ci_high, y.p));
+    }
 }
