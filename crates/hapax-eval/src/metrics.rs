@@ -48,7 +48,7 @@ impl Metric {
     ///   γ_{k−1} 을 더해 DCG·IDCG 의 상대 오차가 각각 (k + 2)·u 이하다. 둘의 나눗셈까지 (2k + 5)·u 이고,
     ///   값이 1 이하라 절대 오차도 같다. (k + 4)·ε 가 이를 덮는다. Rust 는 `f64::log2` 의 정밀도를 보장하지 않으므로
     ///   1 ulp 는 플랫폼 libm 에 거는 전제다. aarch64 linux(glibc)에서 k = 10·20·100 의 실측 최대 오차는 이 상한의
-    ///   1/4 이하였다.
+    ///   0.3배 이하였다.
     /// - Recall·MRR·judged: 정확한 정수끼리 나눗셈 한 번이라 u 이하. Success: 0 또는 1 이라 정확하다.
     pub fn rounding_error(self) -> f64 {
         match self {
