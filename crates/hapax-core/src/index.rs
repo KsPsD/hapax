@@ -16,7 +16,7 @@
 //!   0   [8]  magic "HAPAXIDX"
 //!   8   [32] checksum = sha256(파일[0..8] ‖ 파일[40..]) — 이 칸만 빼고 파일 전체를 덮는다
 //!   40  u32  형식 판(1)
-//!   44  u8   arm(0 ws, 1 m) · [3] 0
+//!   44  u8   arm(0 ws, 1 m, 2 g, 3 m-mixed — 새 arm 은 번호만 더한다. 모르는 번호는 열지 않는다) · [3] 0
 //!   48  [32] 분석 fingerprint(분석기 규칙·의존성 판·탐침 출력의 sha256)
 //!   80  [32] 말뭉치 fingerprint. 기본은 입력 열의 sha256(문서마다 u64 id 길이 ‖ id ‖ u64 글 길이 ‖ 글)이고,
 //!            [`Builder::with_corpus_fingerprint`] 로 바깥 값을 줄 수 있다(정의는 준 쪽이 진다)

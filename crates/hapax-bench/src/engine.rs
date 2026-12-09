@@ -48,7 +48,7 @@ fn expected_input() -> Result<&'static str> {
 }
 
 /// 색인이 지금 분석기·지금 말뭉치에서 나온 것인지 본다.
-fn check_index(index: &Index, analyzer: &Analyzer) -> Result<()> {
+pub(crate) fn check_index(index: &Index, analyzer: &Analyzer) -> Result<()> {
     index::ensure_header(index.header(), analyzer.arm(), &analyzer.fingerprint()?)?;
     let corpus = hex(&index.header().corpus);
     let expected = expected_input()?;
@@ -126,6 +126,8 @@ pub struct SearchArgs {
     pub out: Option<PathBuf>,
     /// 실험: 채점 길이를 tantivy 처럼 1바이트로 양자화한다
     pub tantivy_lengths: bool,
+    /// 질의별 지연(ms, 둘째 바퀴)을 쓸 파일(qid 탭 ms). RRF 지연을 구성 팔의 합으로 낼 때 쓴다
+    pub latencies: Option<PathBuf>,
 }
 
 /// `core-search`: 질의를 돌려 TREC run 을 쓴다. 지연은 단일 스레드에서 질의 분석 + 검색 + 외부 id 회수를
@@ -174,6 +176,14 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
                 results.push((qid.clone(), hits));
             }
         }
+    }
+    if let Some(path) = &args.latencies {
+        let rows: Vec<(&str, f64)> = results
+            .iter()
+            .map(|(qid, _)| qid.as_str())
+            .zip(latencies.iter().copied())
+            .collect();
+        crate::arms::write_latencies(path, &rows)?;
     }
     latencies.sort_unstable_by(f64::total_cmp);
     let postings_mean = postings.iter().sum::<f64>() / postings.len().max(1) as f64;

@@ -15,6 +15,10 @@ hapax-bench core-index  --arm m [--threads 4]       # → $CACHE/miracl-ko/core-
 hapax-bench core-search --arm m --split dev --k1 0.9 --b 0.4 [--k 100] [--out x.run]
 hapax-bench core-oracle-check --arm m --split train --split dev --queries 0 \
             --k1 1.2 --b 0.75 --k1 0.9 --b 0.4      # 엔진 top-100 = oracle top-100 (docid·점수 비트)
+hapax-bench core-tune --arm g [--split train] [--k1 … --b …]   # 격자 점마다 지표, 고른 (k1, b)
+hapax-bench core-search --arm g --split dev --k1 0.9 --b 0.4 --latencies g.lat.tsv   # 질의별 지연도 쓴다
+hapax-bench core-fuse --run g.run --run m.run [--latencies g.lat.tsv --latencies m.lat.tsv] [--allow-ragged] --out rrf.run
+hapax-bench core-query-terms --arm m-mixed --split dev --out terms.tsv   # 질의 분석 결과(qid 탭 단어 …)
 ```
 
 모든 명령은 `--cache <폴더>` 를 받는다.
@@ -38,6 +42,9 @@ hapax-bench core-oracle-check --arm m --split train --split dev --queries 0 \
   - `core-index` 는 입력 열이 고정값과 다르면 쓰기 전에 멈춘다(쓰던 색인은 그대로 남는다).
 - `core-search` 의 지연은 단일 스레드에서 질의 분석·검색·외부 id 회수를 합친 시간이다. 한 바퀴 데운 뒤 두 번째 바퀴를 잰다(베이스라인 `search` 와 같다). 색인 열기(체크섬 확인 포함)는 `open_secs` 로 따로 낸다.
   - `--tantivy-lengths` 는 실험용이다. 채점 길이를 tantivy 의 1바이트 fieldnorm 으로 양자화해, 베이스라인과의 차이 가운데 그 몫만 떼어 잰다.
+- 엔진 명령(`core-*`·`notes-core-*`)의 `--arm` 은 `ws`·`m`·`g`·`m-mixed` 다. `g`·`m-mixed` 는 W3 비교 팔이라([hapax-core 분석](../hapax-core/README.md#분석)) tantivy 기준선(`index`·`search`)과 `hapax` CLI 에는 없다.
+- `core-tune` 은 색인 하나를 열어 격자의 (k1, b)마다 분할의 모든 질의를 돌리고 nDCG@10·Recall@20·Recall@100·MRR@10 을 낸다. 격자 기본값은 k1 ∈ {0.6, 0.9, 1.2, 1.5} × b ∈ {0.3, 0.4, 0.5, 0.6, 0.75}, 분할 기본값은 train 이다. nDCG@10 이 가장 큰 점을 고르고, 같으면 (0.9, 0.4)에 가까운 점(1/100 단위 정수 거리), 그래도 같으면 k1·b 가 작은 점이다. run 파일은 쓰지 않는다. 고른 점의 run 은 `core-search` 로 만든다.
+- `core-fuse` 는 run 들을 RRF(`hapax_core::fusion`, k 60, 팔별 상위 100)로 합친다. 동점은 docid 오름차순이다. run 들의 질의(qid) 집합이 다르면 멈춘다. 결과가 없는 질의는 run 에 줄이 없으므로(MIRACL ws: dev 1·train 7 질의) 그런 run 을 합칠 때만 `--allow-ragged` 를 준다. `--latencies` 를 run 과 같은 순서로 하나씩 주면 질의마다 (구성 팔 지연의 합 + 합치는 시간)의 p50·p95 를 낸다. 팔을 한 스레드에서 차례로 돈 지연이다. 합치는 시간은 한 바퀴 데운 뒤 잰다.
 - `core-oracle-check` 는 말뭉치를 다시 분석해 질의 단어의 tf·df·dl 을 센 oracle 과, 색인 파일을 읽는 엔진의 top-k 를 (docid, 점수 비트)까지 대조한다. df 와 (N, Σ dl) 도 맞춘다. 다르면 첫 어긋남을 보이고 실패한다. `--queries 0` 은 고른 분할의 질의 전부다. `--k1`·`--b` 는 같은 수만큼 짝지어 주거나 둘 다 뺀다(빼면 (1.2, 0.75)). 하나만 주면 오류다.
 
 ## 캐시
@@ -55,7 +62,7 @@ hapax-bench core-oracle-check --arm m --split train --split dev --queries 0 \
 │   ├── corpus/  topics/  qrels/    # fetch 가 받은 원본(sha256 대조)
 │   ├── index-ws/                   # index 가 만든 색인
 │   ├── index-m/
-│   └── core-ws.idx  core-m.idx     # core-index 가 만든 hapax 엔진 색인(파일 하나)
+│   └── core-<팔>.idx               # core-index 가 만든 hapax 엔진 색인(파일 하나, ws·m·g·m-mixed)
 └── runs/miracl-ko-<split>-<arm>.run
 ```
 
@@ -71,7 +78,10 @@ hapax-bench seeds --sessions <세션 기록 폴더> --root <노트 경로 조각
 hapax-bench notes-snapshot --corpus corpus.json                     # 노트를 snapshot 하나로 얼린다
 hapax-bench notes-index    --corpus corpus.json --arm m
 hapax-bench notes-search   --corpus corpus.json --arm m --topics topics.tsv --out m.run
-hapax-bench notes-analyze  --arm m --topics topics.tsv --out m.tokens.tsv       # 질의 토큰 열(qid 탭 토큰 공백 구분)
+hapax-bench notes-analyze  --arm m-mixed --topics topics.tsv --out m-mixed.tokens.tsv   # 질의 토큰 열(qid 탭 토큰 공백 구분, ws·m·g·m-mixed)
+hapax-bench notes-core-index  --corpus corpus.json --arm g          # hapax 엔진 팔(ws·m·g·m-mixed)
+hapax-bench notes-core-search --corpus corpus.json --arm g --k1 0.9 --b 0.4 --topics topics.tsv --out g.run
+hapax-bench notes-fuse --corpus corpus.json --run g.run --run m.run [--allow-ragged] --out rrf-g-m.run   # RRF run
 hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.run \
                   [--extra extra.tsv] [--needs needs.tsv] [--excerpt v2] --out-dir packets   # 판정 풀·묶음
 hapax-bench judge --packets packets --model opus --out judgments/opus [--qid q1]   # LLM 판정 → qrels
@@ -100,10 +110,15 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
       - `v1`: 문서 순서로 바로 앞 발췌와 겹치지 않는 앞 3군데를 고르고, 못 찾으면 "그 뒤에는 질의 낱말이 없다"고 적는다. 파일럿 공식 묶음을 바이트 그대로 다시 만들 때만 쓴다.
     - 규칙은 `pool.json` 의 `excerpt` 에 남는다(이 칸이 없는 `pool.json` 이나 `pool.json` 이 없는 묶음은 `v1`). 판정은 `v1` 이 아닌 묶음이면 규칙 이름을 묶음 지문에 함께 해시한다. 긴 노트가 없는 묶음은 두 규칙의 바이트가 같아도, v1 묶음과 v2 묶음의 판정이 한 폴더에 섞이지 않는다. `v1` 묶음의 지문은 v2 전과 같다.
     - 한계: 이 방식은 `ws` 가 맞추는 표면형 자리를 찾는다. 어절에 조사가 붙어 있으면 본문의 어간만 있는 자리를 못 찾고, `m` 만 맞추는 다른 활용형 자리도 못 찾는다. 줄인 창은 앞뒤 400자보다 맥락이 짧다. 파일럿에서 긴 노트 규칙을 받은 쌍은 294쌍 중 10쌍이었다.
-  - run 은 지금 snapshot 에서 나온 것이어야 한다. `notes-search` 가 run 옆에 쓰는 `<run>.cond.json`(snapshot fingerprint·검색 조건)으로 확인한다. 이 파일은 run 의 내용과는 묶여 있지 않아서, run 만 바꿔치기하면 잡지 못한다. 그래서 `pool.json` 에 run 마다 sha256 을 적어 둔다.
+  - run 은 지금 snapshot 에서 나온 것이어야 한다. `notes-search` 가 run 옆에 쓰는 `<run>.cond.json`(snapshot fingerprint·검색 조건)으로 확인한다. 이 파일은 run 의 내용과는 묶여 있지 않아서, run 만 바꿔치기하면 잡지 못한다. 그래서 `pool.json` 에 run 마다 sha256 을 적어 둔다(아래 hapax 엔진 run 의 조건 파일은 run sha256 을 담아 바꿔치기도 잡는다).
   - `pool.json` 에는 묶음 조건(snapshot·`depth`·`seed`·`max_chars`·`excerpt`)과 질의 파일·정보 요구 파일의 sha256(`topics_sha256`·`needs_sha256`, 정보 요구를 주지 않았으면 null)이 남는다.
   - `--like <앞 묶음 폴더>` 는 그 폴더 `pool.json` 의 snapshot·`seed`·`max_chars`·`excerpt`·`topics_sha256`·`needs_sha256` 가운데 하나라도 지금 값과 다르면 묶음을 쓰기 전에 멈춘다. 그 칸이 없는 옛 `pool.json` 도 멈춘다. 같으면 앞 묶음의 `pool.json`·`pool.tsv` sha256 을 이 묶음 `pool.json` 의 `like` 에 남긴다. 셋째 판정 묶음은 이것으로 처음 묶음과 같은 조건임을 보이고, `hapax-eval median --judged` 가 그 기록을 본다.
   - 추가 문서(`--extra`)의 둘째 칸은 노트 상대 경로(`ab-score` 의 `unjudged.tsv`)나 docid(`hapax-eval disagree` 의 출력)다. `--depth 0` 이면 run 상위는 넣지 않고 추가 문서만 담는다. 추가 문서가 없는 질의는 `<qid>.md` 를 쓰지 않는다(`pool.json` 의 `pool.queries` 는 그런 질의까지 센 질의 수다). 출력 폴더가 이미 있으면 같은 이름의 파일만 덮어쓰고 다른 파일은 지우지 않는다. 판정은 `pool.tsv` 의 질의만 읽어 남은 옛 `<qid>.md` 를 판정하지는 않지만, 묶음마다 새 폴더를 쓴다.
+  - **hapax 엔진 run**(W3, 판정 풀에 모든 팔을 한 번에 넣으려고): `notes-core-index` 는 snapshot 을 hapax 엔진으로 색인한다(`$CACHE/notes/<이름>/core-<팔>.idx`, 헤더의 말뭉치 fingerprint = snapshot sha256). `notes-core-search` 는 색인이 지금 분석기·지금 snapshot 에서 나온 것인지 헤더로 확인한 뒤 run(tag `hapax-<variant>`)과 `<run>.cond.json` 을 쓴다. 조건 파일에는 `condition`(variant `core-<팔>-k1_<k1>-b_<b>`·분석 fingerprint·`notes:<snapshot sha256>`), 팔·k1·b·k, 쓴 run 바이트의 `run_sha256`, 질의 파일의 `topics_sha256` 과 질의 수 `queries` 가 들어간다.
+    - `notes-fuse` 는 `notes-core-search` run 만 합친다. 구성 run 마다 다음을 확인하고 어긋나면 멈춘다: 지금 snapshot 에서 나왔다, run 바이트의 sha256 이 조건 파일의 `run_sha256` 이다(그 칸이 없는 옛 조건 파일도 멈춘다), tag 열이 `hapax-<variant>` 다, 조건 파일의 `k` ≥ RRF 깊이(`--depth`, 기본 100)다, 같은 조건을 두 번 넣지 않았다. 구성 run 들의 `topics_sha256`·`queries` 가 다르면 멈춘다(`--allow-ragged` 면 합친다). run 줄의 qid 집합이 아니라 질의 파일을 견주는 까닭은, 결과가 없는 질의는 run 에 줄이 없어 같은 질의 파일로 만든 팔끼리도 줄 집합이 다를 수 있어서다.
+    - RRF run 의 조건 파일은 합친 run 의 `run_sha256`·질의 정보(`--allow-ragged` 로 섞었으면 null 과 `ragged: true`)와 구성 run 의 파일 이름·sha256·조건·k·질의 정보를 담는다.
+    - `pool` 은 조건 파일에 `run_sha256` 이 있으면 run 바이트와 견주고, 다르면 멈춘다(그 칸이 없는 옛 조건 파일 — `notes-search` 의 tantivy run 등 — 은 전처럼 받는다). RRF run 의 `components[]` 마다, 같은 호출에 넘긴 run 가운데 파일 이름이나 조건이 같은 run 이 있으면 그중 하나는 sha256 이 같아야 한다. 구성 run 을 다시 만든 뒤 옛 RRF run 과 한 풀에 넣는 것을 막는다. 그런 run 이 없으면 대조하지 않는다.
+    - `pool` 은 run 이 쓴 질의 파일도 견준다. 조건 파일의 `topics_sha256` 이 문자열이면 `--topics` 파일 바이트의 sha256 과 같아야 하고, RRF run 은 `components[].topics_sha256` 마다도 같아야 한다. 질의 글만 고친 파일은 qid 가 같아서, 이것을 보지 않으면 run 은 옛 글로 찾고 판정자는 새 글을 본다. `--allow-ragged` 로 합친 RRF run(`topics_sha256` null)은 구성 run 하나가 반드시 어긋나므로 풀에 넣지 않는다. 그 칸이 없는 옛 조건 파일은 전처럼 받는다.
   - 질의·정보 요구 파일에 같은 qid 가 두 번 있거나, 추가 문서의 qid 가 질의에 없거나, 추가 문서가 snapshot 에 없으면 오류다.
 - **판정**은 묶음마다 새 context 의 `claude -p` 를 부른다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고(`--safe-mode --setting-sources ""`), effort 를 `--effort high` 로 못 박고, 도구 없이 부른다. 환경은 비우고 `ab-run` 과 같은 허용 목록(아래)만 넘기며 자동 업데이트를 끈다. 판 확인(`claude --version`)도 같은 환경으로 부른다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)다. 답의 문서 집합이 풀과 다르면 다시 부른다.
   - effort 를 못 박아도 생각하는 양은 묶음과 모델마다 다르다. 파일럿에서 같은 4묶음을 `high` 로 판정할 때 Fable 의 생각 토큰은 Opus 의 2.2배였다. 그래서 "같은 플래그"는 "같은 판정 과정"이 아니다. 질의마다 생각 토큰을 남긴다(그 칸이 없는 옛 판정은 요약이 원래 출력에서 읽는다).

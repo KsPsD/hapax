@@ -28,12 +28,20 @@ pub use hapax_core::analysis::{Arm, Morph};
 
 use crate::miracl::Passage;
 
-/// arm 의 tantivy 토크나이저 이름.
-fn tokenizer(arm: Arm) -> &'static str {
+/// arm 의 tantivy 토크나이저 이름. tantivy 기준선은 ws·m 두 팔뿐이다(G·M-mixed 는 hapax 엔진 팔).
+fn tokenizer(arm: Arm) -> Result<&'static str> {
     match arm {
-        Arm::Ws => "default",
-        Arm::M => "hapax_m",
+        Arm::Ws => Ok("default"),
+        Arm::M => Ok("hapax_m"),
+        Arm::G | Arm::MMixed => Err(not_baseline(arm)),
     }
+}
+
+fn not_baseline(arm: Arm) -> anyhow::Error {
+    anyhow::anyhow!(
+        "tantivy 기준선은 ws·m 만 있다 — {} 는 hapax 엔진 팔이다(core-*·notes-core-* 명령)",
+        arm.name()
+    )
 }
 
 /// M 팔의 tantivy 분석기: 형태소 분석기가 공백으로 이어 낸 단어를 자르고 소문자로 바꾼다.
@@ -45,22 +53,20 @@ fn m_text_analyzer() -> TextAnalyzer {
 }
 
 fn register(index: &Index) {
-    index
-        .tokenizers()
-        .register(tokenizer(Arm::M), m_text_analyzer());
+    index.tokenizers().register("hapax_m", m_text_analyzer());
 }
 
-fn schema(arm: Arm) -> Schema {
+fn schema(arm: Arm) -> Result<Schema> {
     let mut builder = Schema::builder();
     builder.add_u64_field("ord", FAST);
     let indexing = TextFieldIndexing::default()
-        .set_tokenizer(tokenizer(arm))
+        .set_tokenizer(tokenizer(arm)?)
         .set_index_option(IndexRecordOption::WithFreqs);
     builder.add_text_field(
         "body",
         TextOptions::default().set_indexing_options(indexing),
     );
-    builder.build()
+    Ok(builder.build())
 }
 
 /// 색인을 만든 조건. `search` 가 지금 조건과 대조해, 분석기나 말뭉치가 바뀐 뒤 낡은 색인으로 run 을 내지 않게 한다.
@@ -105,6 +111,7 @@ fn recipe(arm: Arm, morph: Option<&Morph>) -> Result<String> {
         Arm::Ws => "ws;tokenizer=tantivy:default".to_owned(),
         // M 의 규칙 서술은 형태소 분석기가 낸다(엔진의 분석 fingerprint 도 같은 글을 쓴다).
         Arm::M => morph.context("M 팔에는 형태소 분석기가 필요하다")?.recipe(),
+        Arm::G | Arm::MMixed => return Err(not_baseline(arm)),
     })
 }
 
@@ -116,7 +123,7 @@ pub fn analyzer_fingerprint(arm: Arm, morph: Option<&Morph>) -> Result<String> {
     let parts = [
         format!("revision={ANALYSIS_REVISION}"),
         recipe(arm, morph)?,
-        serde_json::to_string(&schema(arm))?,
+        serde_json::to_string(&schema(arm)?)?,
         env!("HAPAX_ANALYSIS_DEPS").to_owned(),
     ];
     let mut hash = FNV_OFFSET;
@@ -160,6 +167,8 @@ pub fn build(
     threads: usize,
     condition: &Condition,
 ) -> Result<BuildStats> {
+    // 기준선이 아닌 팔이면 이전 색인을 지우기 전에 멈춘다.
+    tokenizer(arm)?;
     if dir.exists() {
         fs::remove_dir_all(dir)?;
     }
@@ -180,10 +189,11 @@ pub fn build(
                     .collect::<Result<_>>()
             })?)
         }
+        Arm::G | Arm::MMixed => return Err(not_baseline(arm)),
     };
     let analyze_secs = start.elapsed().as_secs_f64();
 
-    let schema = schema(arm);
+    let schema = schema(arm)?;
     let ord = schema.get_field("ord")?;
     let body = schema.get_field("body")?;
     let index = Index::create_in_dir(dir, schema)?;
@@ -266,12 +276,13 @@ impl<'a> LineAnalyzer<'a> {
     pub fn new(arm: Arm, morph: Option<&'a Morph>) -> Result<Self> {
         let analyzer = match arm {
             Arm::Ws => tantivy::tokenizer::TokenizerManager::default()
-                .get(tokenizer(arm))
+                .get(tokenizer(arm)?)
                 .context("tantivy 기본 분석기")?,
             Arm::M => {
                 ensure!(morph.is_some(), "M 팔에는 형태소 분석기가 필요하다");
                 m_text_analyzer()
             }
+            Arm::G | Arm::MMixed => return Err(not_baseline(arm)),
         };
         Ok(Self {
             arm,
@@ -292,6 +303,7 @@ impl<'a> LineAnalyzer<'a> {
                     .analyze(text)?;
                 (analyzed.as_str(), false)
             }
+            Arm::G | Arm::MMixed => return Err(not_baseline(self.arm)),
         };
         let mut stream = self.analyzer.token_stream(input);
         let mut out = Vec::new();
@@ -313,12 +325,14 @@ pub fn query_terms(arm: Arm, morph: Option<&Morph>, query: &str) -> Result<Vec<S
         Arm::M => morph
             .context("M 팔에는 형태소 분석기가 필요하다")?
             .analyze(query)?,
+        Arm::G | Arm::MMixed => return Err(not_baseline(arm)),
     };
     let mut analyzer = match arm {
         Arm::Ws => tantivy::tokenizer::TokenizerManager::default()
-            .get(tokenizer(arm))
+            .get(tokenizer(arm)?)
             .context("tantivy 기본 분석기")?,
         Arm::M => m_text_analyzer(),
+        Arm::G | Arm::MMixed => return Err(not_baseline(arm)),
     };
     let mut terms = Vec::new();
     let mut stream = analyzer.token_stream(&text);
@@ -519,10 +533,11 @@ mod tests {
             Arm::Ws => (
                 text.to_owned(),
                 tantivy::tokenizer::TokenizerManager::default()
-                    .get(tokenizer(Arm::Ws))
+                    .get(tokenizer(Arm::Ws).unwrap())
                     .unwrap(),
             ),
             Arm::M => (morph.unwrap().analyze(text).unwrap(), m_text_analyzer()),
+            Arm::G | Arm::MMixed => panic!("tantivy 기준선 팔이 아니다"),
         };
         let mut stream = analyzer.token_stream(&input);
         let mut out = Vec::new();
@@ -549,6 +564,7 @@ mod tests {
         let cell = match arm {
             Arm::Ws => &WS,
             Arm::M => &M,
+            Arm::G | Arm::MMixed => panic!("tantivy 기준선 팔이 아니다"),
         };
         cell.get_or_init(|| hapax_core::analysis::Analyzer::new(arm).unwrap())
     }

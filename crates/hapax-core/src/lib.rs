@@ -1,11 +1,13 @@
 //! hapax 검색 엔진 핵심.
 //!
 //! - [`corpus`]: 마크다운 노트 폴더 → (docid, 글) 열. 설정(제외 규칙)·걷기·비밀 줄 제거·docid.
-//! - [`analysis`]: 글 → 토큰 열. ws(tantivy `default` 와 같은 토큰 열)와 M(lindera ko-dic + Nori 기본값).
+//! - [`analysis`]: 글 → 토큰 열. ws(tantivy `default` 와 같은 토큰 열), M(lindera ko-dic + Nori 기본값),
+//!   G(한글·한자 bigram + 공백 접기), M-mixed(M 에 Nori `mixed` 분해).
 //! - [`vbyte`]: u32 VByte 부호화.
 //! - [`index`]: 단일 파일 역색인(fst 사전 + VByte 포스팅·위치 + 정확한 문서 길이)의 빌드와 읽기.
 //! - [`search`]: TAAT 전수 누적 BM25 와 상위 k 선택.
 //! - [`oracle`]: 압축·사전 없이 토큰 열에서 바로 채점하는 대조용 구현.
+//! - [`fusion`]: 팔별 상위 목록을 질의 때 합치는 RRF(Σ 1/(k + rank)).
 //!
 //! ```no_run
 //! use hapax_core::analysis::{Analyzer, Arm};
@@ -25,6 +27,7 @@
 
 pub mod analysis;
 pub mod corpus;
+pub mod fusion;
 pub mod index;
 pub mod oracle;
 pub mod search;

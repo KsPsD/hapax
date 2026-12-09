@@ -13,7 +13,11 @@
 //! hapax-bench core-index --arm m                                   # → $CACHE/miracl-ko/core-m.idx
 //! hapax-bench core-search --arm m --split dev --k1 0.9 --b 0.4      # TREC run
 //! hapax-bench core-oracle-check --arm m --split train --split dev   # 엔진 top-100 = oracle top-100
+//! hapax-bench core-tune --arm g                                     # train 격자로 (k1, b) 고르기
+//! hapax-bench core-fuse --run g.run --run m.run --out rrf.run         # RRF(팔별 top-100, k 60)
 //! ```
+//!
+//! 엔진 명령의 `--arm` 은 ws·m·g·m-mixed 다(g·m-mixed 는 W3 비교 팔이라 tantivy 기준선·`hapax` CLI 에는 없다).
 //!
 //! 비공개 노트 말뭉치 평가(출력은 모두 비공개 — `data/private/` 아래나 저장소 밖에만 쓴다):
 //!
@@ -23,6 +27,9 @@
 //! hapax-bench notes-index --corpus corpus.json --arm m
 //! hapax-bench notes-search --corpus corpus.json --arm m --topics topics.tsv --out m.run
 //! hapax-bench notes-analyze --arm m --topics topics.tsv --out m.tokens.tsv  # 질의 토큰 열(캐시 불필요)
+//! hapax-bench notes-core-index  --corpus corpus.json --arm g      # hapax 엔진 팔(ws·m·g·m-mixed)
+//! hapax-bench notes-core-search --corpus corpus.json --arm g --k1 0.9 --b 0.4 --topics topics.tsv --out g.run
+//! hapax-bench notes-fuse --corpus corpus.json --run g.run --run m.run --out rrf.run
 //! hapax-bench pool --corpus corpus.json --topics topics.tsv --run ws.run --run m.run --out-dir packets
 //! hapax-bench judge --packets packets --model opus --out judgments/opus   # 묶음마다 새 맥락의 claude -p
 //! ```
@@ -49,6 +56,7 @@
 //! ```
 
 mod ab;
+mod arms;
 mod baseline;
 mod cli_incremental;
 mod cli_latency;
@@ -68,8 +76,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use std::collections::{BTreeSet, HashMap};
-
-use sha2::Digest as _;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -126,7 +132,7 @@ enum Command {
     /// 다 쓰면 다시 열어 불변조건을 확인한다
     CoreIndex {
         #[arg(long, value_enum)]
-        arm: Arm,
+        arm: arms::EngineArm,
         /// 분석 스레드 수(누적·쓰기는 한 스레드)
         #[arg(long, default_value_t = 4)]
         threads: usize,
@@ -134,7 +140,7 @@ enum Command {
     /// hapax 엔진(TAAT 전수 BM25)으로 질의를 돌려 TREC run 을 쓴다. 지연은 단일 스레드, 한 바퀴 데운 뒤 잰다
     CoreSearch {
         #[arg(long, value_enum)]
-        arm: Arm,
+        arm: arms::EngineArm,
         #[arg(long, value_enum)]
         split: Split,
         #[arg(long)]
@@ -150,12 +156,15 @@ enum Command {
         /// 실험: 채점 길이를 tantivy 처럼 1바이트로 양자화한다(구현 차이를 떼어 재는 용도)
         #[arg(long)]
         tantivy_lengths: bool,
+        /// 질의별 지연(ms, 데운 뒤 둘째 바퀴)을 이 파일에 쓴다(qid 탭 ms). `core-fuse --latencies` 가 읽는다
+        #[arg(long)]
+        latencies: Option<PathBuf>,
     },
     /// 엔진 top-k 와 oracle(토큰 열에서 바로 센 전수 채점) top-k 가 (docid, 점수 비트)까지 같은지 본다.
     /// 다르면 첫 어긋남을 보이고 실패한다
     CoreOracleCheck {
         #[arg(long, value_enum)]
-        arm: Arm,
+        arm: arms::EngineArm,
         /// 질의 분할(여러 번 주면 차례로 잇는다)
         #[arg(long = "split", value_enum, default_values_t = [Split::Train])]
         splits: Vec<Split>,
@@ -258,10 +267,12 @@ enum Command {
         out: PathBuf,
     },
     /// 질의 TSV(qid 탭 질의)를 한 arm 의 분석기(hapax-core — 색인·검색과 같은 것)로 나눈 토큰 열을
-    /// `qid<TAB>토큰 공백 구분` 으로 쓴다. 캐시·사본은 필요 없다. 두 arm 을 견주려면 두 번 돌린다
+    /// `qid<TAB>토큰 공백 구분` 으로 쓴다. 캐시·사본은 필요 없다. 두 arm 을 견주려면 두 번 돌린다.
+    /// 엔진 팔 넷(ws·m·g·m-mixed)을 받는다. m-mixed 는 원형을 그 첫 조각 바로 앞에 쓴다(둘이 같은 위치라는
+    /// 정보는 이 형식에 없다)
     NotesAnalyze {
         #[arg(long, value_enum)]
-        arm: Arm,
+        arm: arms::EngineArm,
         #[arg(long)]
         topics: PathBuf,
         /// 출력 TSV(비공개)
@@ -466,6 +477,105 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         seed: u64,
     },
+    /// hapax 엔진 팔의 (k1, b) 를 격자로 고른다: 격자 점마다 분할의 모든 질의를 돌려 nDCG@10(목적)·Recall@20·
+    /// Recall@100·MRR@10 을 낸다. 동점이면 (0.9, 0.4) 에 가까운 점이다. run 은 쓰지 않는다
+    CoreTune {
+        #[arg(long, value_enum)]
+        arm: arms::EngineArm,
+        #[arg(long, value_enum, default_value_t = Split::Train)]
+        split: Split,
+        /// 격자의 k1(여러 번, 생략하면 0.6·0.9·1.2·1.5)
+        #[arg(long = "k1")]
+        k1: Vec<f64>,
+        /// 격자의 b(여러 번, 생략하면 0.3·0.4·0.5·0.6·0.75)
+        #[arg(long = "b")]
+        b: Vec<f64>,
+        /// 질의당 결과 수
+        #[arg(long, default_value_t = 100)]
+        k: usize,
+        /// 격자 점을 나눠 도는 스레드 수
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+    /// MIRACL run 들을 RRF(Σ 1/(k + rank), 팔별 상위 depth)로 합쳐 run 을 쓴다. 동점은 docid 오름차순이다.
+    /// `--latencies` 를 run 마다 주면 질의마다 (구성 팔 지연의 합 + 합치는 시간)의 분위수를 낸다
+    CoreFuse {
+        #[arg(long = "run", required = true)]
+        runs: Vec<PathBuf>,
+        /// `core-search --latencies` 출력(run 과 같은 순서로 하나씩)
+        #[arg(long = "latencies")]
+        latencies: Vec<PathBuf>,
+        #[arg(long, default_value_t = hapax_core::fusion::RRF_K)]
+        rrf_k: u32,
+        #[arg(long, default_value_t = hapax_core::fusion::RRF_DEPTH)]
+        depth: usize,
+        /// 질의당 낼 결과 수
+        #[arg(long, default_value_t = 100)]
+        k: usize,
+        /// 질의(qid) 집합이 다른 run 도 합친다. 결과가 없는 질의는 run 에 줄이 없다(MIRACL ws: dev 1·train 7 질의)
+        #[arg(long)]
+        allow_ragged: bool,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 얼린 노트 사본을 hapax 엔진으로 색인한다 → $CACHE/notes/<이름>/core-<팔>.idx(말뭉치 fingerprint = 사본 sha256)
+    NotesCoreIndex {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long, value_enum)]
+        arm: arms::EngineArm,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+    /// 노트 사본의 hapax 엔진 색인으로 질의 TSV(qid 탭 질의)를 돌려 TREC run 과 `<run>.cond.json`(사본·팔·θ·분석
+    /// fingerprint·run sha256·질의 파일 sha256·질의 수)을 쓴다. `notes-fuse`·`pool` 이 그 조건으로 짝을 확인한다
+    NotesCoreSearch {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long, value_enum)]
+        arm: arms::EngineArm,
+        #[arg(long)]
+        k1: f64,
+        #[arg(long)]
+        b: f64,
+        #[arg(long)]
+        topics: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        k: usize,
+        /// run 출력(비공개)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 같은 노트 사본에서 나온 `notes-core-search` run 들을 RRF 로 합쳐 run 과 조건 파일(구성 run 의 sha256·조건)을
+    /// 쓴다. 구성 run 의 바이트·tag·깊이(k ≥ depth)·질의 파일이 조건 파일과 어긋나면 멈춘다
+    NotesFuse {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long = "run", required = true)]
+        runs: Vec<PathBuf>,
+        #[arg(long, default_value_t = hapax_core::fusion::RRF_K)]
+        rrf_k: u32,
+        #[arg(long, default_value_t = hapax_core::fusion::RRF_DEPTH)]
+        depth: usize,
+        #[arg(long, default_value_t = 100)]
+        k: usize,
+        /// 다른 질의 파일(sha256·질의 수)로 만든 run 도 합친다. 그렇게 합친 run 은 `pool` 에 넣지 못한다(질의 파일 대조)
+        #[arg(long)]
+        allow_ragged: bool,
+        /// run 출력(비공개)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// MIRACL 질의를 hapax 엔진 팔의 분석기로 분석해 `qid<탭>단어 …` 로 쓴다(색인 불필요). 팔끼리 질의 분석이
+    /// 갈리는 질의를 골라 지표 차이를 나눠 볼 때 쓴다
+    CoreQueryTerms {
+        #[arg(long, value_enum)]
+        arm: arms::EngineArm,
+        #[arg(long, value_enum)]
+        split: Split,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 /// 노트 색인을 한 번 검색해 [`query::render`] 의 글을 낸다. `expect_snapshot` 이 있으면 사본 지문이 그것과
@@ -596,6 +706,10 @@ fn morph_for(arm: Arm, keep_punct: bool) -> Result<Option<Morph>> {
     Ok(match arm {
         Arm::M => Some(Morph::new(!keep_punct)?),
         Arm::Ws => None,
+        Arm::G | Arm::MMixed => bail!(
+            "tantivy 기준선은 ws·m 만 있다 — {} 는 hapax 엔진 팔이다",
+            arm.name()
+        ),
     })
 }
 
@@ -680,7 +794,7 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&stats)?);
         }
         Command::CoreIndex { arm, threads } => {
-            let stats = engine::core_index(&data, arm, threads)?;
+            let stats = engine::core_index(&data, arm.arm(), threads)?;
             println!("{}", serde_json::to_string(&stats)?);
         }
         Command::CoreSearch {
@@ -691,15 +805,17 @@ fn main() -> Result<()> {
             k,
             out,
             tantivy_lengths,
+            latencies,
         } => {
             let args = engine::SearchArgs {
-                arm,
+                arm: arm.arm(),
                 split,
                 k1,
                 b,
                 k,
                 out,
                 tantivy_lengths,
+                latencies,
             };
             let stats = engine::core_search(&cache, &data, &args)?;
             println!("{}", serde_json::to_string(&stats)?);
@@ -714,7 +830,7 @@ fn main() -> Result<()> {
             threads,
         } => {
             let args = engine::OracleArgs {
-                arm,
+                arm: arm.arm(),
                 splits,
                 queries,
                 k,
@@ -890,6 +1006,7 @@ fn main() -> Result<()> {
         Command::NotesAnalyze { arm, topics, out } => {
             ensure_private(&out)?;
             let topics = pool::read_unique_pairs(&topics)?;
+            let arm = arm.arm();
             let analyzer = hapax_core::analysis::Analyzer::new(arm)?;
             let (text, tokens, empty) = analyze_topics(&analyzer, &topics)?;
             if let Some(parent) = out.parent() {
@@ -1155,30 +1272,10 @@ fn main() -> Result<()> {
             let qids: Vec<String> = topics.iter().map(|(qid, _)| qid.clone()).collect();
             // run 은 지금 사본으로 만든 것이어야 한다. 사본을 다시 뜬 뒤 옛 run 으로 풀을 만들면
             // 순위는 옛 본문, 판정은 새 본문이 된다.
+            // run 바이트가 조건 파일의 run_sha256 과, RRF run 의 구성 sha256 이 같이 넣은 구성 run 과 맞는지도 본다.
+            // run 이 쓴 질의 파일(topics_sha256)이 --topics 와 같은지도 본다(글만 고친 질의 파일은 qid 가 같다).
             let corpus_now = format!("notes:{}", notes.fingerprint);
-            let mut run_files = Vec::new();
-            for path in &runs {
-                let cond_path = run_condition_path(path);
-                let cond: serde_json::Value =
-                    serde_json::from_str(&fs::read_to_string(&cond_path).with_context(|| {
-                        format!(
-                            "{} 가 없다 — notes-search 로 run 을 다시 만들어라",
-                            cond_path.display()
-                        )
-                    })?)?;
-                let corpus_of_run = cond["condition"]["corpus"].as_str().unwrap_or("");
-                ensure!(
-                    corpus_of_run == corpus_now,
-                    "{} 는 다른 사본({corpus_of_run})에서 나온 run 이다. 지금 사본은 {corpus_now}",
-                    path.display()
-                );
-                let bytes = fs::read(path)?;
-                run_files.push(serde_json::json!({
-                    "file": path.file_name().map(|n| n.to_string_lossy().into_owned()),
-                    "sha256": format!("{:x}", sha2::Sha256::digest(&bytes)),
-                    "condition": cond["condition"],
-                }));
-            }
+            let run_files = arms::pool_run_records(&runs, &corpus_now, &topics_sha256)?;
             let runs = runs
                 .iter()
                 .map(|path| Run::from_path(path))
@@ -1312,6 +1409,118 @@ fn main() -> Result<()> {
             let summary = cli_incremental::run(&options)?;
             println!("{}", serde_json::to_string(&summary)?);
         }
+        Command::CoreTune {
+            arm,
+            split,
+            k1,
+            b,
+            k,
+            threads,
+        } => {
+            let args = arms::TuneArgs {
+                arm: arm.arm(),
+                split,
+                k1: if k1.is_empty() {
+                    arms::GRID_K1.to_vec()
+                } else {
+                    k1
+                },
+                b: if b.is_empty() {
+                    arms::GRID_B.to_vec()
+                } else {
+                    b
+                },
+                k,
+                threads,
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&arms::core_tune(&data, &args)?)?
+            );
+        }
+        Command::CoreFuse {
+            runs,
+            latencies,
+            rrf_k,
+            depth,
+            k,
+            allow_ragged,
+            out,
+        } => {
+            let report = arms::core_fuse(&arms::FuseArgs {
+                runs: &runs,
+                latencies: &latencies,
+                rrf_k,
+                depth,
+                k,
+                allow_ragged,
+                out: &out,
+            })?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        Command::NotesCoreIndex {
+            corpus,
+            arm,
+            threads,
+        } => {
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let base = notes_dir(&cache, &config);
+            ensure_private(&base)?;
+            let report = arms::notes_core_index(&base, arm.arm(), threads)?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        Command::NotesCoreSearch {
+            corpus,
+            arm,
+            k1,
+            b,
+            topics,
+            k,
+            out,
+        } => {
+            ensure_private(&out)?;
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let report = arms::notes_core_search(
+                &notes_dir(&cache, &config),
+                &arms::NotesSearchArgs {
+                    arm: arm.arm(),
+                    k1,
+                    b,
+                    topics: &topics,
+                    k,
+                    out: &out,
+                },
+            )?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        Command::NotesFuse {
+            corpus,
+            runs,
+            rrf_k,
+            depth,
+            k,
+            allow_ragged,
+            out,
+        } => {
+            ensure_private(&out)?;
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let report = arms::notes_fuse(
+                &notes_dir(&cache, &config),
+                &arms::NotesFuseArgs {
+                    runs: &runs,
+                    rrf_k,
+                    depth,
+                    k,
+                    allow_ragged,
+                    out: &out,
+                },
+            )?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        Command::CoreQueryTerms { arm, split, out } => {
+            let report = arms::core_query_terms(&data, arm.arm(), split, &out)?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
     }
     Ok(())
 }
@@ -1378,6 +1587,73 @@ mod tests {
         let (text, tokens, empty) = analyze_topics(&m, &topics).unwrap();
         assert_eq!(text, "q1\t형태 소 분석 기 검색 돕\nq2\t\n");
         assert_eq!((tokens, empty), (6, 1));
+    }
+
+    /// 엔진 팔 넷을 명령행에서 받고(core `Arm` 은 g·m-mixed 를 명령행에서 숨긴다), m-mixed 는 사전이 분해하는
+    /// 복합어의 원형을 첫 조각과 같은 위치에 함께 낸다. 출력 열에서는 원형이 그 첫 조각 바로 앞에 온다.
+    #[test]
+    fn notes_analyze_takes_engine_arms_and_m_mixed_keeps_originals() {
+        for (name, arm) in [
+            ("ws", Arm::Ws),
+            ("m", Arm::M),
+            ("g", Arm::G),
+            ("m-mixed", Arm::MMixed),
+        ] {
+            let cli = Cli::try_parse_from([
+                "hapax-bench",
+                "notes-analyze",
+                "--arm",
+                name,
+                "--topics",
+                "t.tsv",
+                "--out",
+                "o.tsv",
+            ])
+            .unwrap();
+            let Command::NotesAnalyze { arm: parsed, .. } = cli.command else {
+                panic!("notes-analyze 가 아니다");
+            };
+            assert_eq!(parsed.arm(), arm);
+        }
+        let topics = vec![
+            ("q1".to_owned(), "무궁화 수영장에선 갔다".to_owned()),
+            ("q2".to_owned(), "쿠버네티스".to_owned()),
+        ];
+        let m = hapax_core::analysis::Analyzer::new(Arm::M).unwrap();
+        let (text, tokens, _) = analyze_topics(&m, &topics).unwrap();
+        assert_eq!(text, "q1\t무궁 화 수영 장 가\nq2\t쿠 버네 티스\n");
+        assert_eq!(tokens, 8);
+        let mixed = hapax_core::analysis::Analyzer::new(Arm::MMixed).unwrap();
+        let (text, tokens, _) = analyze_topics(&mixed, &topics).unwrap();
+        assert_eq!(
+            text,
+            "q1\t무궁화 무궁 화 수영장 수영 장 갔 가\nq2\t쿠 버네 티스\n"
+        );
+        assert_eq!(tokens, 11);
+        // 원형은 첫 조각과 같은 위치다(무궁화·무궁 = 0, 수영장·수영 = 2). 사전 밖 단어(q2)는 원형이 따로 없어 M 과 같다.
+        let positions: Vec<(String, u32)> = mixed
+            .tokens(&topics[0].1)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.text, t.position))
+            .collect();
+        let expected = [
+            ("무궁화", 0),
+            ("무궁", 0),
+            ("화", 1),
+            ("수영장", 2),
+            ("수영", 2),
+            ("장", 3),
+            ("갔", 4),
+            ("가", 4),
+        ];
+        assert_eq!(
+            positions,
+            expected
+                .iter()
+                .map(|&(t, p)| (t.to_owned(), p))
+                .collect::<Vec<_>>()
+        );
     }
 
     /// 가짜 저장소(`.git` 폴더 + data/private)에서 공개 경로로 새는 길을 막는지 본다.
