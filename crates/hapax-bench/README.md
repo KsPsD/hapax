@@ -1,26 +1,26 @@
 # hapax-bench
 
-공개 벤치마크(MIRACL-ko)를 받아 검증하고, tantivy BM25 기준선으로 TREC run 을 만든다.
+공개 벤치마크(MIRACL-ko)를 받아 검증하고, tantivy BM25 베이스라인으로 TREC run 을 만든다.
 
 ## 사용
 
 ```sh
 hapax-bench fetch                                   # 매니페스트대로 받고 크기·sha256 대조
-hapax-bench index  --arm m [--threads 4]            # 기준선 색인(ws | m)
+hapax-bench index  --arm m [--threads 4]            # 베이스라인 색인(ws | m)
 hapax-bench search --arm m --split dev [--k 100] [--out x.run]   # 기본 출력 $CACHE/runs/miracl-ko-dev-m.run
 hapax-bench query-stats --split dev                 # 분석기만 돌려 질의당 단어 수(색인 불필요)
 ```
 
 모든 명령은 `--cache <폴더>` 를 받는다.
 
-## 두 기준선
+## 두 베이스라인
 
-| 팔 | 분석 |
+| arm | 분석 |
 |---|---|
 | `ws` | tantivy 기본 토크나이저. 영숫자 경계로 자르고 40바이트 이상 토큰을 버린 뒤 소문자로 바꾼다. 한국어는 어절 단위가 된다 |
 | `m` | lindera 7.3 + ko-dic(mecab-ko-dic 2.1.1). Lucene Nori 기본값을 따른다: 복합어·활용형 분해(`discard`), 기본 품사 30개 제외, 구두점 제외, 소문자 |
 
-- 두 팔 모두 tantivy 0.27 BM25(k1 1.2, b 0.75)다. 질의는 분석한 단어를 SHOULD 로 묶는다.
+- 두 arm 모두 tantivy 0.27 BM25(k1 1.2, b 0.75)다. 질의는 분석한 단어를 SHOULD 로 묶는다.
 - `m` 의 구두점 제외는 Nori `KoreanTokenizer.isPunctuation` 을 옮긴 것이다. `--keep-punct` 를 주면 구두점을 남긴다.
 - 정의와 결과는 [results/w1-miracl-baselines.md](../../results/w1-miracl-baselines.md) 에 있다. Nori 와 다른 점도 거기 적었다.
 
@@ -46,11 +46,11 @@ hapax-bench query-stats --split dev                 # 분석기만 돌려 질의
 
 ## 비공개 노트 평가
 
-자기 노트 폴더로 같은 기준선을 돌리고, 판정 풀과 LLM 판정까지 만든다. 출력은 모두 비공개다. 비공개 출력(`--out`·`--out-dir`, 캐시의 노트 사본·색인)이 git 작업 트리 안이면 그 저장소의 `data/private/` 아래만 허용한다. 어느 폴더에서 실행하든, `..`·심볼릭 링크를 거쳐도 같은 판정이고, 끊긴 심볼릭 링크는 거부한다. 실수를 막는 장치일 뿐이라 다 쓴 파일의 `git add` 까지 막지는 않는다.
+자기 노트 폴더로 같은 베이스라인을 돌리고, 판정 풀과 LLM 판정까지 만든다. 출력은 모두 비공개다. 비공개 출력(`--out`·`--out-dir`, 캐시의 노트 snapshot·색인)이 git 작업 트리 안이면 그 저장소의 `data/private/` 아래만 허용한다. 어느 폴더에서 실행하든, `..`·심볼릭 링크를 거쳐도 같은 판정이고, 끊긴 심볼릭 링크는 거부한다. 실수를 막는 장치일 뿐이라 다 쓴 파일의 `git add` 까지 막지는 않는다.
 
 ```sh
 hapax-bench seeds --sessions <세션 기록 폴더> --root <노트 경로 조각> --out seeds.jsonl   # 실제 검색 요구의 씨앗
-hapax-bench notes-snapshot --corpus corpus.json                     # 노트를 사본 하나로 얼린다
+hapax-bench notes-snapshot --corpus corpus.json                     # 노트를 snapshot 하나로 얼린다
 hapax-bench notes-index    --corpus corpus.json --arm m
 hapax-bench notes-search   --corpus corpus.json --arm m --topics topics.tsv --out m.run
 hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.run \
@@ -58,70 +58,70 @@ hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.
 hapax-bench judge --packets packets --model opus --out judgments/opus [--qid q1]   # LLM 판정 → qrels
 
 # 에이전트 과제 A/B — 작업 폴더(내보낸 트리)는 git 저장소 밖에 둔다
-hapax-bench notes-export --corpus corpus.json --out ~/.cache/hapax/ab/export      # 사본 → 파일 트리
+hapax-bench notes-export --corpus corpus.json --out ~/.cache/hapax/ab/export      # snapshot → 파일 트리
 hapax-bench notes-query  --corpus corpus.json --arm ws -k 10 검색어               # 사람이 읽는 hit
 hapax-bench ab-run   --export ~/.cache/hapax/ab/export --corpus corpus.json --tasks needs.tsv \
                      --reps 3 --jobs 2 --out ab/runs                              # A·B 실행 기록
 hapax-bench ab-score --runs ab/runs --export ~/.cache/hapax/ab/export --qrels all.qrels \
                      --tasks needs.tsv --reps 3 --out ab/score
-hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv                # 과제 쌍대 비교
+hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv                # 과제 paired 비교
 ```
 
 - **말뭉치 설정**(JSON, 저장소 밖에 둔다): `{"name": "notes", "root": "/path/to/notes", "exclude_dirs": ["Archive/"], "exclude_if_contains": ["회사명"]}`. 무엇을 빼는지 자체가 사적 정보라서 설정 파일로 둔다. `exclude_dirs` 는 상대 경로의 문자열 접두라서 폴더는 끝에 `/` 를 붙인다. `exclude_if_contains` 는 파일 이름과 본문을 ASCII 대소문자 무시로 본다.
 - **씨앗**: 명령(또는 Grep 경로)에 노트 경로 조각이 경로 성분으로 든 검색만 잡는다. 조각 앞뒤에 이름을 잇는 글자(영숫자·`-`·`_`·`.`)가 붙어 있으면 다른 폴더다(세션 기록 폴더 `-Users-u-Documents-Notes-x` 같은 것). 슬래시 명령 기록은 인자까지 버린다(인자가 지시일 수도 있지만 `/model opus` 같은 설정 명령과 가를 수 없다). 작업 폴더가 노트 폴더라 상대 경로로 검색한 호출과 서브에이전트 기록은 빠진다. 검색 뒤에 연 `.md` 파일을 답 후보로 붙인다. 비밀처럼 보이는 줄이 질의에 있으면 씨앗을 버리고, 직전 지시에서는 그 줄을 지운다.
-- **사본.** 노트 폴더는 계속 바뀐다. 색인·검색·풀은 `notes-snapshot` 이 뜬 사본(`$CACHE/notes/<이름>/snapshot.jsonl`)만 읽는다. 색인 조건의 말뭉치 지문은 이 사본의 sha256 이다. 숨김 폴더·심볼릭 링크는 따라가지 않고, UTF-8 이 아닌 파일은 건너뛰며 그 수를 출력한다. 본문 앞 BOM 은 지운다.
+- **Snapshot.** 노트 폴더는 계속 바뀐다. 색인·검색·풀은 `notes-snapshot` 이 뜬 snapshot(`$CACHE/notes/<이름>/snapshot.jsonl`)만 읽는다. 색인 조건의 말뭉치 fingerprint 는 이 snapshot 의 sha256 이다. 숨김 폴더·심볼릭 링크는 따라가지 않고, UTF-8 이 아닌 파일은 건너뛰며 그 수를 출력한다. 본문 앞 BOM 은 지운다.
 - **docid** 는 노트 상대 경로의 FNV-1a 64 해시(`n` + 16진수)다.
 - **풀**은 질의마다 run 들의 상위 `--depth`(기본 10)와 `--extra` 문서의 합집합이다. (시드, qid)로 섞어서 판정자는 어느 run 이 무엇을 냈는지 모른다.
   - 본문은 `--max-chars`(기본 20,000자)까지 다 보인다. 더 긴 노트는 앞부분과, 그 뒤에서 질의 낱말이 나오는 곳 최대 3군데(앞뒤 400자)를 보인다. 낱말은 질의 어절 원문(두 글자 이상)의 부분 문자열로 찾는다.
     - 한계: 이 방식은 `ws` 가 맞추는 표면형 자리를 찾는다. 어절에 조사가 붙어 있으면 본문의 어간만 있는 자리를 못 찾고, `m` 만 맞추는 다른 활용형 자리도 못 찾는다. 발췌는 문서 순서로 앞 3군데라 흔한 낱말이 자리를 다 차지할 수 있다. 낱말이 안 나오면 "그 뒤에는 질의 낱말이 없다"고 적는데, 원문 조각이 없다는 뜻일 뿐이다. 파일럿에서 이 규칙을 받은 쌍은 294쌍 중 10쌍이었다. 평가셋을 키우기 전에 낱말마다 첫 자리를 먼저 고르고 문구를 약하게 고친다(그때 풀을 새로 만든다).
-  - run 은 지금 사본에서 나온 것이어야 한다. `notes-search` 가 run 옆에 쓰는 `<run>.cond.json`(사본 지문·검색 조건)으로 확인한다. 이 파일은 run 의 내용과는 묶여 있지 않아서, run 만 바꿔치기하면 잡지 못한다. 그래서 `pool.json` 에 run 마다 sha256 을 적어 둔다.
-  - 질의·정보 요구 파일에 같은 qid 가 두 번 있거나, 추가 문서의 qid 가 질의에 없거나, 추가 문서가 사본에 없으면 오류다.
-- **판정**은 묶음마다 새 맥락의 `claude -p` 를 부른다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고(`--safe-mode --setting-sources ""`), 생각 수준을 `--effort high` 로 못 박고, 도구 없이 부른다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)다. 답의 문서 집합이 풀과 다르면 다시 부른다.
-  - 생각 수준을 못 박아도 생각하는 양은 묶음과 모델마다 다르다. 파일럿에서 같은 4묶음을 `high` 로 판정할 때 Fable 의 생각 토큰은 Opus 의 2.2배였다. 그래서 "같은 플래그"는 "같은 판정 과정"이 아니다. 질의마다 생각 토큰을 남긴다(그 칸이 없는 옛 판정은 요약이 원래 출력에서 읽는다).
-  - 질의마다 판정 조건(모델·기준 지문·판정자에게 준 글의 지문·플래그·CLI 판)과 실제 모델·토큰·비용을 `<qid>.meta.json` 에 남긴다. 파일은 임시 이름으로 쓴 뒤 바꾸고, `<qid>.qrels` 를 마지막에 쓴다.
+  - run 은 지금 snapshot 에서 나온 것이어야 한다. `notes-search` 가 run 옆에 쓰는 `<run>.cond.json`(snapshot fingerprint·검색 조건)으로 확인한다. 이 파일은 run 의 내용과는 묶여 있지 않아서, run 만 바꿔치기하면 잡지 못한다. 그래서 `pool.json` 에 run 마다 sha256 을 적어 둔다.
+  - 질의·정보 요구 파일에 같은 qid 가 두 번 있거나, 추가 문서의 qid 가 질의에 없거나, 추가 문서가 snapshot 에 없으면 오류다.
+- **판정**은 묶음마다 새 context 의 `claude -p` 를 부른다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고(`--safe-mode --setting-sources ""`), effort 를 `--effort high` 로 못 박고, 도구 없이 부른다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)다. 답의 문서 집합이 풀과 다르면 다시 부른다.
+  - effort 를 못 박아도 생각하는 양은 묶음과 모델마다 다르다. 파일럿에서 같은 4묶음을 `high` 로 판정할 때 Fable 의 생각 토큰은 Opus 의 2.2배였다. 그래서 "같은 플래그"는 "같은 판정 과정"이 아니다. 질의마다 생각 토큰을 남긴다(그 칸이 없는 옛 판정은 요약이 원래 출력에서 읽는다).
+  - 질의마다 판정 조건(모델·기준 fingerprint·판정자에게 준 글의 fingerprint·플래그·CLI 판)과 실제 모델·토큰·비용을 `<qid>.meta.json` 에 남긴다. 파일은 임시 이름으로 쓴 뒤 바꾸고, `<qid>.qrels` 를 마지막에 쓴다.
   - 판정을 못 얻은 시도는 모두 `<qid>.failed-<n>.meta.json`(조건·사유·비용·시간)과, 출력이 있으면 `<qid>.failed-<n>.json` 으로 남는다. 번호는 실행을 넘어 이어 매긴다. 다 실패해 멈춘 실행의 비용도 다음 요약에 들어간다. 요약은 지금 조건과 같은 실패만 비용에 넣고, 다른 조건의 실패는 수만 센다. `claude` 실행 파일을 못 찾거나 띄우지 못하면 판정 실패로 세지 않고 바로 멈춘다.
   - 이미 판정한 질의는 건너뛰어 끊긴 판정을 이어 간다. 부르기 전에 남은 판정을 모두 지금 조건(모델 이름·기준·묶음·플래그·CLI 판)과 문서 집합으로 대조하고, 다르면 멈춘다. `--model` 별칭이 가리키는 실제 모델이 바뀌어도 새 판정을 쓰기 전에 멈춘다. 그래서 한 출력 폴더의 `all.qrels` 는 늘 한 조건의 판정이다. `summary.json` 은 폴더 전체를 모은다.
   - CLI 판이 다르면 이어 가지 못하므로, 한 평가셋을 판정하는 동안에는 Claude Code 판이 바뀌지 않게 한다(자동 업데이트를 끄거나 한 번에 끝낸다). 판이 바뀌었으면 새 폴더에서 전부 다시 판정한다.
   - 판정 일치도는 `hapax-eval agree` 로 잰다.
-  - 한계: 판정자 `claude` 는 부모 환경을 그대로 받는다. Claude Code 세션 안에서 돌리면 부모 세션의 `CLAUDE_CODE_*` 변수(플러그인 폴더·맥락 한도 등)가 따라 들어간다. `ab-run` 은 환경을 비우고 띄운다. 판정자도 평가셋 풀을 새로 판정할 때 같은 방식으로 바꾼다(지금 바꾸면 공식 판정과 조건이 갈린다). 판정자에게는 도구가 없어 그 환경을 읽을 길은 없다.
+  - 한계: 판정자 `claude` 는 부모 환경을 그대로 받는다. Claude Code 세션 안에서 돌리면 부모 세션의 `CLAUDE_CODE_*` 변수(플러그인 폴더·context 한도 등)가 따라 들어간다. `ab-run` 은 환경을 비우고 띄운다. 판정자도 평가셋 풀을 새로 판정할 때 같은 방식으로 바꾼다(지금 바꾸면 공식 판정과 조건이 갈린다). 판정자에게는 도구가 없어 그 환경을 읽을 길은 없다.
   - `--claude` 를 주지 않으면 PATH 의 `claude` 를 부를 때마다 찾는다. 판정 중에 다른 세션의 자동 업데이트가 링크를 바꾸면 판이 섞여 멈추므로, 판 파일 경로(예: `~/.local/share/claude/versions/<판>`)를 주는 것이 안전하다.
 - **에이전트 과제 A/B**(결정 009)는 Claude Code 에이전트에게 정보 요구를 주고 맞는 노트를 최대 3개 고르게 한다. A 는 Read·Grep·Glob, B 는 A 에 Bash 로 `vault-search` 를 더한다(`--allowedTools "Bash(vault-search:*)"`).
   - 한계: B 의 Bash 는 `vault-search` 하나로 묶이지 않는다. Claude Code 2.1.340 은 `dontAsk` 에서도 작업 폴더 안의 읽기 전용 명령(`ls`·`cat`·`grep`·`find`·`wc`, `vault-search … | head` 같은 파이프)을 허용 규칙과 따로 통과시켰다. 잰 꼴 가운데 환경 읽기(`printenv`·`echo $VAR`)·파일로 보내는 리다이렉트(`> f`)·쓰기(`touch`)·작업 폴더 밖 경로는 거절했다(2026-12-09 실측). `env`·`set`·`2>&1` 같은 꼴은 재지 않았다. `ab-score` 가 이런 명령 조각을 `other_bash` 로 센다.
-  - `notes-export` 는 사본을 파일 트리(`<out>/tree/`)로 풀고, 사본·트리 지문을 트리 밖 `export.json` 에 남긴다. 파일 내용은 사본 본문에서 첫 제목 줄을 뗀 것이다(비밀처럼 보여 버린 줄은 사본처럼 없다).
-  - `vault-search` 는 이 실행 파일의 다른 이름이다. `ab-run` 이 실행 파일을 출력 폴더의 `bin/vault-search` 로 복사해(실험 중 다시 빌드해도 바뀌지 않게) B 의 PATH 맨 앞에 두고, 말뭉치 설정과 기대 사본 지문을 환경 변수(`HAPAX_VAULT_CORPUS`·`HAPAX_VAULT_SNAPSHOT`)로 알려 준다. 실험 중에 캐시의 사본이 바뀌면 검색하지 않고 오류를 낸다. 출력은 `notes-query` 와 같다: 순위·경로·점수, 본문에서 질의 단어 종류가 가장 많이 든 줄 2개(줄 번호는 내보낸 파일 기준, 120자).
+  - `notes-export` 는 snapshot 을 파일 트리(`<out>/tree/`)로 풀고, snapshot·트리 fingerprint 를 트리 밖 `export.json` 에 남긴다. 파일 내용은 snapshot 본문에서 첫 제목 줄을 뗀 것이다(비밀처럼 보여 버린 줄은 snapshot 처럼 없다).
+  - `vault-search` 는 이 실행 파일의 다른 이름이다. `ab-run` 이 실행 파일을 출력 폴더의 `bin/vault-search` 로 복사해(실험 중 다시 빌드해도 바뀌지 않게) B 의 PATH 맨 앞에 두고, 말뭉치 설정과 기대 snapshot fingerprint 를 환경 변수(`HAPAX_VAULT_CORPUS`·`HAPAX_VAULT_SNAPSHOT`)로 알려 준다. 실험 중에 캐시의 snapshot 이 바뀌면 검색하지 않고 오류를 낸다. 출력은 `notes-query` 와 같다: 순위·경로·점수, 본문에서 질의 단어 종류가 가장 많이 든 줄 2개(줄 번호는 내보낸 파일 기준, 120자).
   - `ab-run` 은 (과제, 반복, 조건)을 고정 시드로 섞어 `claude -p --restricted --safe-mode --setting-sources "" --effort high --strict-mcp-config --permission-mode dontAsk --output-format stream-json` 을 트리에서 돌린다.
     - 자식 환경은 비우고 허용 목록(`HOME`·`PATH`·`USER`·`LOGNAME`·`SHELL`·`LANG`·`LANGUAGE`·`LC_*`·`TERM`·`TMPDIR`·`TZ`)만 넘긴다. 부모 세션의 `CLAUDE_*`, 셸의 비밀 토큰, 다른 에이전트로 가는 소켓이 `claude` 프로세스에 가지 않는다. 자동 업데이트는 끈다.
-    - 허용 목록은 `claude` 프로세스까지만 막는다. B 의 Bash 는 `$SHELL -c` 로 명령을 돌리고, zsh 는 그때마다 홈의 시작 파일(`~/.zshenv`)을 읽어 거기서 싣는 변수를 다시 넣는다. 그래서 `ZDOTDIR` 을 출력 폴더의 `empty-zdotdir/`(시작 파일 없음)로 준다. 진짜 `claude` 로 B 의 셸 명령이 받은 비밀 꼴 변수 이름(TOKEN·KEY 등)을 세었더니 이것 없이 11개, 이것과 함께 0개였다(2026-12-09). Ubuntu 의 `/etc/zsh/zshrc` 가 그 폴더에 `.zcompdump` 를 쓰는 것은 괜찮다. bash 는 `-c` 로 뜰 때 시작 파일을 읽지 않는다.
+    - 허용 목록은 `claude` 프로세스까지만 막는다. B 의 Bash 는 `$SHELL -c` 로 명령을 돌리고, zsh 는 그때마다 홈의 시작 파일(`~/.zshenv`)을 읽어 거기서 싣는 변수를 다시 넣는다. 그래서 `ZDOTDIR` 을 출력 폴더의 `empty-zdotdir/`(시작 파일 없음)로 준다. 진짜 `claude` 로 B 의 셸 명령이 받은 비밀 꼴 변수 이름(TOKEN·KEY 등)을 세었더니 이것 없이 11개, 이것과 함께 0개였다(2026-12-09). Ubuntu 의 `/etc/zsh/zshrc` 가 그 폴더에 `.zcompdump` 를 쓰는 것은 괜찮다. bash 는 `-c` 로 뜰 때 시작 파일을 읽지 않는다. 시스템 `zshenv` 가 `ZDOTDIR` 을 다시 정하는 장비에서는 이것으로 막히지 않는다(이 장비의 `/etc/zsh/zshenv` 에는 없다). 차단은 실행마다 재지 않고 조건 기록의 `shell_startup` 값으로만 남는다. `--out` 은 절대 경로로 준다(상대 경로면 zsh 가 그 경로를 내보낸 트리 기준으로 푼다).
     - 인증은 `HOME` 아래 구독 로그인을 쓴다. `ANTHROPIC_API_KEY`·`CLAUDE_CONFIG_DIR`·프록시·사설 인증서 변수는 넘기지 않는다. 그런 변수에 기대는 환경에서는 모든 실행이 "응답 없음"으로 멈춘다(조용히 틀리지는 않는다).
     - `claude` 는 시작할 때 판 파일 경로로 못 박는다(다른 세션의 자동 업데이트가 링크를 바꿔도 같은 판).
-    - 실행마다 init 줄로 도구·MCP·권한 모드·작업 폴더·CLI 판·플러그인(내장만)을 확인해 어긋나면 멈춘다. 실행이 끝날 때마다 트리 지문을 다시 잰다. 트리가 git 작업 트리 안이면 거부한다(Claude Code 가 저장소 상태를 맥락에 넣는다).
+    - 실행마다 init 줄로 도구·MCP·권한 모드·작업 폴더·CLI 판·플러그인(내장만)을 확인해 어긋나면 멈춘다. 실행이 끝날 때마다 트리 fingerprint 를 다시 잰다. 트리가 git 작업 트리 안이면 거부한다(Claude Code 가 저장소 상태를 context 에 넣는다).
     - 한 출력 폴더에는 `ab-run` 하나만 돈다(`ab-run.lock`, 끝난 프로세스의 잠금은 치운다).
-    - 자식은 시간 초과 때 그룹째 끝내려고 따로 프로세스 그룹에 띄운다. 그래서 터미널 신호가 자식에 직접 가지 않는다. 대신 `ab-run` 이 SIGINT·SIGTERM·SIGHUP(Ctrl-C·창 닫기)을 받으면 도는 실행을 그룹째 끝내고, 새 실행을 띄우지 않고 멈춘다. 같은 신호를 한 번 더 받으면 바로 끝난다. Linux 에서는 `ab-run` 이 `kill -9` 로 죽어도 자식 `claude` 가 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`). 그 아래 셸 명령은 스스로 끝날 때까지 남는다.
-  - 실행마다 `<id>.stream.jsonl`·`<id>.stderr.txt`·`<id>.meta.json`(조건·실제 모델·init 구성 지문·시간)을 남긴다. 조건 기록이 있는 실행은 건너뛰어 이어 가고, 조건(모델·플래그·프롬프트·CLI 판·트리·검색 도구·넘긴 환경 이름·셸 시작 파일·제한 시간)이 다르면 어느 칸이 다른지 알리고 멈춘다. CLI 판이 다르면 그 폴더가 쓴 판 파일을 알려 준다(`--claude` 로 주면 이어 간다).
+    - 자식은 시간 초과 때 그룹째 끝내려고 따로 프로세스 그룹에 띄운다. 그래서 터미널 신호가 자식에 직접 가지 않는다. 대신 `ab-run` 이 SIGINT·SIGTERM·SIGHUP(Ctrl-C·창 닫기)을 받으면 도는 실행을 그룹째 끝내고, 새 실행을 띄우지 않고 멈춘다. 같은 신호를 한 번 더 받으면 바로 끝난다(이때는 자식 아래 프로세스가 남을 수 있다). Linux 에서는 `ab-run` 이 `kill -9` 로 죽어도 자식 `claude` 가 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`). Claude Code 는 Bash 명령을 따로 세션에 띄우므로, 멈춤 신호·시간 초과·`kill -9` 어느 경우든 그때 돌던 셸 명령은 스스로 끝날 때까지 남는다(읽기 전용이고 짧다). `nohup` 으로 띄워도 SIGHUP 에 멈춘다. 창을 닫아도 계속 돌게 하려면 `setsid` 로 띄운다.
+  - 실행마다 `<id>.stream.jsonl`·`<id>.stderr.txt`·`<id>.meta.json`(조건·실제 모델·init 구성 fingerprint·시간)을 남긴다. 조건 기록이 있는 실행은 건너뛰어 이어 가고, 조건(모델·플래그·프롬프트·CLI 판·트리·검색 도구·넘긴 환경 이름·셸 시작 파일·제한 시간)이 다르면 어느 칸이 다른지 알리고 멈춘다. CLI 판이 다르면 그 폴더가 쓴 판 파일을 알려 준다(`--claude` 로 주면 이어 간다).
     - 응답을 한 번 이상 받은 뒤 시간 제한을 넘긴 실행은 끝난 것(실패)으로 친다(시간 초과 때는 프로세스 그룹째 끝낸다).
     - 응답이 한 번도 없는 시도(시간 초과 포함), 결과 줄이 없거나 오류 결과(`is_error`·`api_error_status`)인 시도는 `<id>.failed-<n>.*` 로 옮기고 다시 돈다. `--attempts` 는 총 시도 수다(기본 2 = 다시 1번). 그래도 안 되면 전체를 멈춘다.
   - `ab-score` 는 마지막 ANSWER 줄의 경로(최대 3)를 트리 경로로 맞춰 등급을 매긴다. 원문 → 꾸밈(`*`·백틱·따옴표·대괄호)을 뗀 것 → 마크다운 링크의 경로 순으로, 트리 절대 경로·`./` 를 떼고 NFC 로 맞춰 찾는다(없으면 `.md` 를 붙여 본다). 첫 파일럿 규칙(줄 머리 `ANSWER:` 만, 꾸밈을 먼저 뗌)과 결과가 다른 실행은 `lenient_answers` 로 센다.
     - 트리에 없는 경로는 0 이다. 답이 없거나 트리에 없는 경로는 원문을 `missing.tsv`(비공개)에 남긴다.
     - 판정이 없는 경로는 `unjudged.tsv` 에 적고 지표 파일을 쓰지 않는다(`pool --depth 0 --extra unjudged.tsv` 로 따로 판정해 `--qrels` 로 더한다). 계획(`--tasks` × `--reps` × 두 조건)이 다 차지 않았거나 조건이 섞인 폴더도 지표 파일을 쓰지 않는다(`--allow-partial` 은 중간 점검용).
-    - 지표: 도달률(첫 경로 ≥ 1), 하나라도 ≥ 1, 첫 경로 = 2, 처리 입력 토큰(입력 + 캐시 생성 + 캐시 읽기, 결과 줄 합계), 출력 토큰, 첫 턴·마지막 턴 맥락, 도구 호출, 턴(API 응답 수), 시간, 명목 비용. 과제별 반복 평균을 `<지표>.<a|b>.tsv` 로 쓴다. 결과 줄이 없는 실행의 출력 토큰·비용은 모르는 값이라, 그런 실행이 있으면 그 지표는 두 조건 모두 쓰지 않고 `skipped_metrics` 에 적는다.
+    - 지표: 도달률(첫 경로 ≥ 1), 하나라도 ≥ 1, 첫 경로 = 2, 처리 입력 토큰(입력 + 캐시 생성 + 캐시 읽기, 결과 줄 합계), 출력 토큰, 첫 턴·마지막 턴 context, 도구 호출, 턴(API 응답 수), 시간, 명목 비용. 과제별 반복 평균을 `<지표>.<a|b>.tsv` 로 쓴다. 결과 줄이 없는 실행의 출력 토큰·비용은 모르는 값이라, 그런 실행이 있으면 그 지표는 두 조건 모두 쓰지 않고 `skipped_metrics` 에 적는다.
     - B 의 셸 사용: `vault-search` 를 성공한 실행 비율(`search_used`)·시도한 비율, 거절되지 않은 Bash 호출의 `vault-search` 가 아닌 명령 조각 수(`other_bash`), 권한 거절 수.
       - 조각은 따옴표 밖의 `|`·`;`·`&&`·`&`·줄바꿈으로 나눈다. 백슬래시 뒤 글자와 리다이렉트 속 `&`(`2>&1`·`&>`)에서는 나누지 않는다.
       - 첫 낱말이 `vault-search` 이고 명령 치환이 없는 조각을 검색으로 센다. 리다이렉트는 출력을 버리거나 합치는 것(`2>&1`·`2>/dev/null`)만 허용한다. `> 파일` 이 붙은 조각은 검색이 아니다.
       - 검색 호출 수(`search_calls`)는 검색 조각이 든 Bash 호출의 수다. `vault-search a; vault-search b` 는 1로 센다.
-    - 사후 보조: B 는 Bash 도구 설명 때문에 API 응답마다 고정 맥락을 더 싣는다. 과제마다 첫 턴 맥락의 (B 평균 − A 평균) 중앙값을 `b_fixed_overhead` 로 내고, B 처리 입력에서 이 값 × 턴 수를 뺀 과제 평균을 `input_tokens_net.b.tsv` 로 쓴다.
+    - 사후 보조: B 는 Bash 도구 설명 때문에 API 응답마다 고정 context 를 더 싣는다. 과제마다 첫 턴 context 의 (B 평균 − A 평균) 중앙값을 `b_fixed_overhead` 로 내고, B 처리 입력에서 이 값 × 턴 수를 뺀 과제 평균을 `input_tokens_net.b.tsv` 로 쓴다.
 
-## 결정성과 색인 지문
+## 결정성과 색인 fingerprint
 
 - **결정적 색인.** 쓰기 스레드 하나, 세그먼트 하나로 색인한다. 그래서 같은 `--k` 로 검색하면 점수와 동점 순서가 빌드마다 같다.
   - 동점은 말뭉치 순서가 앞선 문서가 먼저다.
   - 점수의 마지막 비트와 근접 동점 순서는 `--k` 에도 달려 있다. 결과 문서의 run sha256 은 `--k 100` 값이다.
   - 세그먼트가 둘 이상 생기면 오류로 멈춘다.
   - `--threads` 는 형태소 분석 스레드 수다.
-- **색인 지문.** 색인 폴더의 `hapax-index.json` 에 색인을 만든 조건을 적는다: 팔, 분석 지문, 말뭉치 지문, 문서 수. `search` 는 이 조건을 지금 코드와 대조해, 다르면 오류로 멈춘다.
-  - 분석 지문은 분석 규칙 상수(정지 품사·구두점 범주·분해 방식 등), 스키마, Cargo.lock 의 tantivy·lindera·유니코드 범주표 판, 탐침 문장의 분석 결과, 분석 코드 개정 번호(`ANALYSIS_REVISION`)를 해시한다.
-  - 말뭉치 지문은 파일 sha256 과 문서 구성 규칙(제목과 본문을 잇는 방식)을 해시한다.
-  - 지문 값은 테스트로 고정돼 있다. 지문이 바뀌면 테스트가 깨지고, 그것이 색인을 다시 만들라는 신호다.
+- **색인 fingerprint.** 색인 폴더의 `hapax-index.json` 에 색인을 만든 조건을 적는다: arm, 분석 fingerprint, 말뭉치 fingerprint, 문서 수. `search` 는 이 조건을 지금 코드와 대조해, 다르면 오류로 멈춘다.
+  - 분석 fingerprint 는 분석 규칙 상수(정지 품사·구두점 범주·분해 방식 등), 스키마, Cargo.lock 의 tantivy·lindera·유니코드 범주표 판, 탐침 문장의 분석 결과, 분석 코드 개정 번호(`ANALYSIS_REVISION`)를 해시한다.
+  - 말뭉치 fingerprint 는 파일 sha256 과 문서 구성 규칙(제목과 본문을 잇는 방식)을 해시한다.
+  - fingerprint 값은 테스트로 고정돼 있다. fingerprint 가 바뀌면 테스트가 깨지고, 그것이 색인을 다시 만들라는 신호다.
   - 잡지 못하는 것:
     - 분석이나 말뭉치 읽기·문서 구성의 논리만 바뀌고 위 값이 모두 그대로인 변화. 그런 변경을 할 때는 개정 번호를 올린다.
-    - 툴체인. ws 의 영숫자 판정과 두 팔의 소문자화는 rustc 판에 딸린 유니코드 표를 쓴다. 결과 문서의 수치는 rustc 1.100(Unicode 18)으로 냈다.
+    - 툴체인. ws 의 영숫자 판정과 두 arm 의 소문자화는 rustc 판에 딸린 유니코드 표를 쓴다. 결과 문서의 수치는 rustc 1.100(Unicode 18)으로 냈다.
 - **사전.** `m` 의 형태소 사전은 lindera 가 빌드 때 받아 바이너리에 넣는다(sha256 고정). 그래서 첫 빌드에 네트워크가 필요하다.
