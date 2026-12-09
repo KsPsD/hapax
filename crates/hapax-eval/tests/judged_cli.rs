@@ -1,0 +1,95 @@
+//! `disagree`·`median --judged` 의 판정 폴더 검사를 실행 파일로 확인한다(합성 판정 폴더).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// `hapax-bench judge` 출력 폴더 꼴: `all.qrels` 와 판정 조건이 든 `summary.json`.
+fn folder(root: &Path, name: &str, model: &str, qrels: &str, pending: usize) -> PathBuf {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("all.qrels"), qrels).unwrap();
+    let summary = serde_json::json!({
+        "model": model, "models": [format!("claude-{model}")], "rubric": "r", "flags": "f",
+        "cli_versions": ["1.0"], "env": "allowlist", "excerpt": "v2", "snapshot": "s",
+        "pool_json_sha256": "pj", "pool_tsv_sha256": "pt", "like": null,
+        "judged": 1, "pending": pending, "pairs": qrels.lines().count(),
+        "queries": [{"qid": "q1", "prompt": "p1"}],
+    });
+    fs::write(dir.join("summary.json"), summary.to_string()).unwrap();
+    dir
+}
+
+fn eval(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hapax-eval"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn judged_folders_must_be_two_judges_and_fully_judged() {
+    let root = std::env::temp_dir().join(format!("hapax-eval-judged-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let a = folder(&root, "a", "opus", "q1 0 a 2\nq1 0 b 0\n", 0);
+    let b = folder(&root, "b", "haiku", "q1 0 a 2\nq1 0 b 1\n", 0);
+    let path = |p: &PathBuf| p.to_str().unwrap().to_owned();
+    let (a, b) = (path(&a), path(&b));
+    let out = path(&root.join("split.tsv"));
+    let ok = eval(&["disagree", "--judged", &a, "--judged", &b, "--out", &out]);
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    assert!(text(&ok.stdout).starts_with("쌍 2 · 갈린 쌍 1"));
+    assert!(!text(&ok.stdout).contains("pending"));
+
+    // 같은 폴더를 A·B 로 두 번 주면 멈춘다(disagree·median 모두).
+    let twice = eval(&["disagree", "--judged", &a, "--judged", &a, "--out", &out]);
+    assert!(!twice.status.success());
+    assert!(text(&twice.stderr).contains("같은 판정자의 판정이다"));
+    assert!(text(&twice.stderr).contains("hapax-eval agree"));
+    let merged = path(&root.join("merged.qrels"));
+    let twice = eval(&["median", "--judged", &a, "--judged", &a, "--out", &merged]);
+    assert!(!twice.status.success());
+    assert!(text(&twice.stderr).contains("같은 판정자의 판정이다"));
+
+    // 덜 판정한 질의가 있으면 멈춘다. --allow-pending 이면 진행하되 폴더별 수를 표준 출력에 쓴다.
+    let pa = path(&folder(&root, "pa", "opus", "q1 0 a 2\nq1 0 b 0\n", 1));
+    // 등급은 같고(갈린 쌍 0 이라 셋째 판정 없이 합친다) 줄 순서만 다르다.
+    let pb = path(&folder(&root, "pb", "haiku", "q1 0 b 0\nq1 0 a 2\n", 1));
+    let stopped = eval(&["median", "--judged", &pa, "--judged", &pb, "--out", &merged]);
+    assert!(!stopped.status.success());
+    assert!(text(&stopped.stderr).contains("pending: A 1 · B 1"));
+    assert!(!Path::new(&merged).exists(), "멈추면 쓰지 않는다");
+    let args = ["--judged", &pa, "--judged", &pb, "--allow-pending"];
+    let allowed = eval(&[&["median"][..], &args, &["--out", &merged]].concat());
+    assert!(allowed.status.success(), "{}", text(&allowed.stderr));
+    assert!(
+        text(&allowed.stdout).contains("덜 판정한 질의(pending): A 1 · B 1"),
+        "{}",
+        text(&allowed.stdout)
+    );
+    let meta = fs::read_to_string(format!("{merged}.meta.json")).unwrap();
+    assert!(meta.contains("\"allow_pending\": true"), "{meta}");
+    let allowed = eval(&[&["disagree"][..], &args, &["--out", &out]].concat());
+    assert!(text(&allowed.stdout).contains("덜 판정한 질의(pending): A 1 · B 1"));
+
+    // --allow-pending 은 판정 폴더(--judged)에만 뜻이 있다.
+    let qa = format!("{pa}/all.qrels");
+    let qb = format!("{pb}/all.qrels");
+    let bare = eval(&[
+        "disagree",
+        "--qrels",
+        &qa,
+        "--qrels",
+        &qb,
+        "--allow-pending",
+        "--out",
+        &out,
+    ]);
+    assert!(!bare.status.success());
+    assert!(text(&bare.stderr).contains("--allow-pending 은 판정 폴더(--judged)에만"));
+    fs::remove_dir_all(&root).unwrap();
+}

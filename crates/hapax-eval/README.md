@@ -25,7 +25,9 @@ hapax-eval median  --judged judgments/a --judged judgments/b [--judged judgments
 `disagree`·`median` 은 판정을 `--judged <hapax-bench judge 출력 폴더>` 로 받는다. 폴더의 `all.qrels` 와 `summary.json` 을 읽고, 합치기 전에 판정 조건을 견준다. 다르면 멈춘다(조건이 다른 판정을 조용히 섞지 않는다).
 
 - 모든 폴더: 사본(snapshot)·기준 지문·플래그·CLI 판·환경(`env`)·발췌 규칙(`excerpt`).
-- A·B: 같은 묶음이어야 한다. 묶음 `pool.json`·`pool.tsv` 의 sha256 과, 질의마다 판정자에게 준 글의 지문까지 같아야 한다. 모델은 달라도 된다.
+- A·B: 같은 묶음이어야 한다. 묶음 `pool.json`·`pool.tsv` 의 sha256 과, 질의마다 판정자에게 준 글의 지문까지 같아야 한다.
+- A·B 는 서로 다른 판정자여야 한다. 실제 모델(`summary.json` 의 `models`, 비었으면 `model`)이 같거나 두 `all.qrels` 의 sha256 이 같으면 멈춘다. 같은 폴더를 두 번 주면 갈린 쌍 0 으로 통과해 판정자 하나의 판정에 이중 판정 기록이 붙기 때문이다. 같은 판정자의 재판정 일치도는 `agree` 로 잰다.
+- 덜 판정한 질의(`summary.json` 의 `pending`)가 있는 폴더가 하나라도 있으면 멈춘다. A·B 가 같은 질의를 덜 판정했으면 쌍 집합이 같아 그 질의가 조용히 평가에서 빠지기 때문이다. 일부만 합칠 일이면 `--allow-pending` 을 준다. 그때도 폴더별 `pending` 수를 표준 출력에 쓰고, `median` 의 meta 에 `"allow_pending": true` 를 남긴다.
 - C(셋째): 갈린 쌍만 든 다른 묶음이라 묶음 지문은 보지 않는다. 대신 그 묶음 `pool.json` 의 `like`(`hapax-bench pool --like` 기록)가 A 의 묶음을 가리켜야 한다.
 - `summary.json` 에 이 칸들이 없는 옛 폴더(환경·발췌 규칙·묶음 칸이 생기기 전)는 멈춘다. 같은 판의 claude 로 `hapax-bench judge` 를 다시 돌리면 부를 질의가 없을 때 요약만 다시 쓴다. `all.qrels` 의 쌍 수가 `summary.json` 과 다르면 멈춘다.
 - `--qrels` 로 파일만 주는 옛 쓰임도 된다. 그때는 조건을 견주지 않았다고 stderr 에 알리고, `median` 의 meta 에 `"checked": false` 를 남긴다.
