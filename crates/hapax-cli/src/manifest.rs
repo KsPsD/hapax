@@ -295,6 +295,24 @@ pub fn diff(scan: &Scan, manifest: &Manifest) -> FileDiff {
     out
 }
 
+/// 크기나 mtime 이 바뀐 후보: (manifest `files` 안 위치, 지금 후보).
+pub fn changed<'s>(scan: &'s Scan, manifest: &Manifest) -> Vec<(usize, &'s Current)> {
+    let known: HashMap<&str, usize> = manifest
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.path.as_str(), i))
+        .collect();
+    scan.files
+        .iter()
+        .filter_map(|file| {
+            let &i = known.get(file.relative.as_str())?;
+            let entry = &manifest.files[i];
+            (entry.size != file.size || entry.mtime_ns != file.mtime_ns).then_some((i, file))
+        })
+        .collect()
+}
+
 /// 지금 시각(UTC)을 RFC 3339(초 단위)로.
 pub fn now_rfc3339() -> String {
     let secs = SystemTime::now()

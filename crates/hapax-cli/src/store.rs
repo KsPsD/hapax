@@ -6,6 +6,8 @@
 //! fingerprint·읽기 규칙 판이 다르거나, 파일이 더해지거나·바뀌거나·지워졌거나, 색인과 manifest 의 짝이 깨졌으면 낡은 것이다.
 //!
 //! - `auto`: 낡았으면 배타 잠금을 잡고 다시 확인한 뒤(그사이 다른 프로세스가 고쳤을 수 있다) 재색인한다.
+//!   다만 추가·삭제 없이 크기·mtime 만 바뀌었고 그 파일들의 내용(sha256)이 manifest 와 같으면(touch), 재색인하지
+//!   않고 manifest 의 (크기, mtime)만 원자적으로 고친다.
 //! - `never`: 옛 색인으로 검색하되 낡은 정도(추가·변경·삭제, 건너뛴 폴더·이름 수 변화)를 응답에 싣는다. 옛 색인을
 //!   쓸 수 없으면 오류다: 없다, 짝이 깨졌다, 분석이나 읽기 규칙 판이 바뀌었다, 설정이 바뀌었다. 앞의 넷은 그 색인의
 //!   hit 를 지금 파일과 대응할 수 없어서고, 설정은 지금 제외 규칙이 옛 색인에 효력이 없어서다.
@@ -31,7 +33,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{
-    Counts, FileDiff, FileEntry, Loaded, MANIFEST_FORMAT, Manifest, Scan, diff, now_rfc3339, scan,
+    Counts, FileDiff, FileEntry, Loaded, MANIFEST_FORMAT, Manifest, Scan, changed, diff,
+    now_rfc3339, scan,
 };
 use crate::paths::Corpus;
 use crate::secret;
@@ -153,6 +156,9 @@ pub struct Prepared {
     pub refreshed: Option<(Check, BuildReport)>,
     /// `never` 로 낡은 색인을 쓰면 낡은 정도.
     pub stale: Option<StaleReport>,
+    /// 내용이 그대로인 stat 변경(touch)뿐이라 재색인하지 않았으면 그 파일 수. auto 는 manifest 의 (크기, mtime)을
+    /// 고쳤고, never 는 고치지 않고 최신으로 봤다.
+    pub touched: Option<usize>,
 }
 
 fn open_lock(corpus: &Corpus) -> Result<File> {
@@ -221,6 +227,65 @@ fn try_open(corpus: &Corpus, arm: Arm, check: &mut Check) -> Option<Index> {
     }
 }
 
+/// 내용이 그대로인 stat 변경(touch)인가. 다음을 모두 만족하면 바뀐 후보마다 (manifest 안 위치, 새 크기, 새 mtime)을
+/// 돌려준다. 아니면 `None` 이다(재색인해야 한다).
+///
+/// - 색인을 쓸 수 있고(짝·분석·판·설정이 같다), 건너뛴 폴더·이름 수가 같고, 추가·삭제가 없다.
+/// - 바뀐 후보마다 둘 가운데 하나다.
+///   - 색인된 파일이고 지금 바이트의 sha256 이 manifest 와 같다.
+///   - 제외 폴더 아래 파일이다(내용과 무관하게 빠진다).
+///
+/// 제외 문자열·UTF-8 아님·읽기 실패로 빠졌던 후보는 내용이 바뀌면 판단이 바뀔 수 있으므로 재색인한다.
+fn touched(
+    corpus: &Corpus,
+    check: &Check,
+    manifest: &Manifest,
+    scan: &Scan,
+) -> Option<Vec<(usize, u64, i64)>> {
+    if !check.usable()
+        || check.skipped_changed
+        || check.files.added != 0
+        || check.files.removed != 0
+        || check.files.changed == 0
+    {
+        return None;
+    }
+    let filter = Filter::new(&corpus.config);
+    let mut out = Vec::new();
+    for (i, file) in changed(scan, manifest) {
+        let entry = &manifest.files[i];
+        let same = match &entry.sha256 {
+            Some(expected) => {
+                fs::read(&file.path).is_ok_and(|bytes| hex(&Sha256::digest(&bytes)) == *expected)
+            }
+            None => filter.excluded_by_dir(&entry.path),
+        };
+        if !same {
+            return None;
+        }
+        out.push((i, file.size, file.mtime_ns));
+    }
+    (out.len() == check.files.changed).then_some(out)
+}
+
+/// manifest 의 (크기, mtime)만 고쳐 원자적으로 다시 쓴다. 색인과 `index_checksum` 은 그대로다. 부르는 쪽이 배타
+/// 잠금을 쥐고 있어야 한다.
+fn rewrite_stats(
+    corpus: &Corpus,
+    arm: Arm,
+    loaded: &Loaded,
+    updates: &[(usize, u64, i64)],
+) -> Result<Loaded> {
+    let mut manifest = loaded.manifest.clone();
+    for &(i, size, mtime_ns) in updates {
+        manifest.files[i].size = size;
+        manifest.files[i].mtime_ns = mtime_ns;
+    }
+    let path = corpus.manifest_path(arm);
+    manifest.write(&path)?;
+    Manifest::load(&path)?.context("방금 쓴 manifest 가 없다")
+}
+
 /// 신선도를 확인하고, `refresh` 에 따라 재색인하거나 낡은 정도를 붙여 색인을 연다.
 pub fn prepare(
     corpus: &Corpus,
@@ -248,6 +313,7 @@ pub fn prepare(
             manifest: loaded.expect("최신이면 manifest 가 있다"),
             refreshed: None,
             stale: None,
+            touched: None,
         });
     }
     match refresh {
@@ -262,6 +328,10 @@ pub fn prepare(
                     arm.name()
                 );
             }
+            let loaded = loaded.expect("쓸 수 있으면 manifest 가 있다");
+            // 내용이 그대로인 stat 변경뿐이면 최신으로 본다(never 는 manifest 를 고치지 않는다).
+            let touched = touched(corpus, &check, &loaded.manifest, &current).map(|t| t.len());
+            timings.mark("touch");
             let Some(index) = try_open(corpus, arm, &mut check) else {
                 bail!(
                     "말뭉치 {} 의 {} 색인을 쓸 수 없다: {}",
@@ -274,19 +344,21 @@ pub fn prepare(
             lock.unlock()?;
             Ok(Prepared {
                 index,
-                manifest: loaded.expect("쓸 수 있으면 manifest 가 있다"),
+                manifest: loaded,
                 refreshed: None,
-                stale: Some(StaleReport {
+                stale: touched.is_none().then_some(StaleReport {
                     added: check.files.added,
                     changed: check.files.changed,
                     removed: check.files.removed,
                     skipped: check.skipped_changed,
                 }),
+                touched,
             })
         }
         Refresh::Auto => {
             lock.unlock()?;
             lock.lock().context("배타 잠금을 잡지 못했다")?;
+            timings.mark("lock");
             // 기다리는 사이 다른 프로세스가 다시 만들었을 수 있다.
             let current = scan(corpus.root())?;
             let (mut check, loaded) = inspect(corpus, arm, analysis, &current);
@@ -300,6 +372,23 @@ pub fn prepare(
                     manifest: loaded.expect("최신이면 manifest 가 있다"),
                     refreshed: None,
                     stale: None,
+                    touched: None,
+                });
+            }
+            // 내용이 그대로인 stat 변경뿐이면 manifest 의 (크기, mtime)만 고친다.
+            if let Some(loaded) = &loaded
+                && let Some(updates) = touched(corpus, &check, &loaded.manifest, &current)
+                && let Some(index) = try_open(corpus, arm, &mut check)
+            {
+                let manifest = rewrite_stats(corpus, arm, loaded, &updates)?;
+                timings.mark("touch");
+                lock.unlock()?;
+                return Ok(Prepared {
+                    index,
+                    manifest,
+                    refreshed: None,
+                    stale: None,
+                    touched: Some(updates.len()),
                 });
             }
             let (report, manifest) = rebuild(corpus, analyzer, analysis, threads, Some(current))?;
@@ -312,6 +401,7 @@ pub fn prepare(
                 manifest,
                 refreshed: Some((check, report)),
                 stale: None,
+                touched: None,
             })
         }
     }

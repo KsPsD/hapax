@@ -135,6 +135,17 @@ fn run() -> Result<()> {
                     report.total_ms
                 );
             }
+            if let Some(n) = prepared.touched {
+                eprintln!(
+                    "hapax: {} {} — 파일 {n}개의 크기·mtime 만 바뀌고 내용은 그대로다. {}",
+                    corpus.name,
+                    arm.name(),
+                    match refresh {
+                        Refresh::Auto => "manifest 만 고쳤다(재색인 없음)",
+                        Refresh::Never => "최신으로 본다",
+                    }
+                );
+            }
             let hits = query::search(
                 &prepared.index,
                 &prepared.manifest.manifest,

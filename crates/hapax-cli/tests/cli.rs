@@ -430,18 +430,78 @@ fn hits_are_refiltered_with_the_current_content() {
     }
 }
 
+/// 내용이 그대로인 stat 변경(touch)은 재색인하지 않는다. auto 는 manifest 의 (크기, mtime)만 고치고, 색인과
+/// `index_checksum` 은 그대로다. never 는 고치지 않고 최신으로 본다.
 #[test]
-fn mtime_only_change_is_stale() {
+fn touch_without_content_change_does_not_reindex() {
     let f = Fixture::new();
     basic(&f);
+    f.config(&["a/b/"], &["acmecorp"]);
+    f.write("excluded.md", "acmecorp 메모\n");
     f.index("ws");
+    let index_before = f.index_bytes("ws");
+    let checksum = f.manifest("ws")["index_checksum"].clone();
     let path = f.root.join("rust.md");
-    let before = fs::metadata(&path).unwrap().modified().unwrap();
-    set_mtime(&path, before + Duration::from_secs(1));
+    let later = fs::metadata(&path).unwrap().modified().unwrap() + Duration::from_secs(5);
+    set_mtime(&path, later);
+    // 제외 폴더 아래 파일의 touch 도 재색인 사유가 아니다.
+    let deep = f.root.join("a/b/deep.md");
+    set_mtime(&deep, later);
+
+    let out = f.ok(&[
+        "search",
+        "rust",
+        "--corpus",
+        "t",
+        "--json",
+        "--refresh",
+        "never",
+    ]);
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["stale"], Value::Null, "{r}");
+    assert_eq!(r["refreshed"], false);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("최신으로 본다"));
+    let stat = |m: &Value| {
+        m["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == "rust.md")
+            .unwrap()["mtime_ns"]
+            .clone()
+    };
+    let before = stat(&f.manifest("ws"));
+
+    let out = f.ok(&["search", "rust", "--corpus", "t", "--json"]);
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["refreshed"], false);
+    assert_eq!(r["stale"], Value::Null);
+    assert_eq!(r["hits"][0]["stale"], false);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains("파일 2개의 크기·mtime 만"), "{stderr}");
+    assert_ne!(
+        stat(&f.manifest("ws")),
+        before,
+        "manifest 의 mtime 을 고쳤다"
+    );
+    assert_eq!(f.index_bytes("ws"), index_before);
+    assert_eq!(f.manifest("ws")["index_checksum"], checksum);
+    assert!(f.pair_matches("ws"));
+    // 다음 질의는 그냥 최신이다.
+    let out = f.ok(&["search", "rust", "--corpus", "t", "--json"]);
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // 내용 제외로 빠졌던 파일의 touch 는 판단이 바뀔 수 있으므로 재색인한다.
+    let excluded = f.root.join("excluded.md");
+    set_mtime(&excluded, later + Duration::from_secs(5));
+    assert_eq!(f.search("rust", &[])["refreshed"], true);
+    // 내용이 바뀐 stat 변경은 재색인한다.
+    f.write(
+        "rust.md",
+        "# Rust\n\nRust 로 만든 검색 엔진이다!\nBM25 를 쓴다.\n",
+    );
     let r = f.search("rust", &["--refresh", "never"]);
     assert_eq!(r["stale"]["changed"], 1);
-    // 내용은 그대로라 hit 자체는 낡지 않았다.
-    assert_eq!(r["hits"][0]["stale"], false);
     assert_eq!(f.search("rust", &[])["refreshed"], true);
 }
 
