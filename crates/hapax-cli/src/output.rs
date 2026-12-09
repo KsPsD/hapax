@@ -33,6 +33,12 @@ pub struct Response {
     pub took_ms: f64,
     /// 64 KiB 상한 때문에 뒤쪽 hit 를 버렸다.
     pub truncated: bool,
+    /// `--explain` 을 받았지만 hit 하나도 explain 과 함께 64 KiB 에 들어가지 않아, 모든 hit 의 `explain` 을 `null`
+    /// 로 했다.
+    pub explain_dropped: bool,
+    /// 검색 엔진이 낸 hit 가운데 지금 설정의 제외 규칙에 걸려 내지 않은 수. hit 가 k 개보다 적을 때 "맞는 문서가
+    /// 적다"와 "걸러졌다"를 가른다.
+    pub filtered: usize,
     pub hits: Vec<HitOut>,
 }
 
@@ -62,22 +68,48 @@ pub fn visible(text: &str) -> Cow<'_, str> {
 }
 
 impl Response {
-    /// 개행까지 [`MAX_RESPONSE_BYTES`] 이하인 한 줄 JSON. 넘으면 뒤쪽 hit 부터 버리고 `truncated` 를 켠다.
+    /// 개행까지 [`MAX_RESPONSE_BYTES`] 이하인 한 줄 JSON. hit 가 있었으면 첫 hit 는 늘 남긴다.
+    ///
+    /// 1. 넘으면 뒤쪽 hit 부터 버리고 `truncated` 를 켠다.
+    /// 2. 첫 hit 하나도 들어가지 않으면, explain 이 있을 때 모든 hit 의 `explain` 을 `null` 로 하고
+    ///    (`explain_dropped`) 1 을 처음부터 다시 한다. explain 은 hit 마다 질의 단어 수만큼이라 크기가 거의 같다.
+    ///    그래서 첫 hit 의 explain 이 안 들어가면 다른 hit 의 explain 도 함께 넣을 수 없다.
+    /// 3. 그래도 첫 hit 가 안 들어가면 오류다. hit 가 있었는데 빈 `hits` 를 내면 "결과 없음"으로 읽히기 때문이다.
     pub fn to_json_line(mut self) -> Result<String> {
         self.took_ms = (self.took_ms * 10.0).round() / 10.0;
-        loop {
-            let mut line = serde_json::to_string(&self)?;
-            line.push('\n');
-            if line.len() <= MAX_RESPONSE_BYTES || self.hits.is_empty() {
-                anyhow::ensure!(
-                    line.len() <= MAX_RESPONSE_BYTES,
-                    "hit 없이도 응답이 {} 바이트다",
-                    line.len()
-                );
+        let hits = std::mem::take(&mut self.hits);
+        if let Some(line) = self.fit(hits.clone())? {
+            return Ok(line);
+        }
+        if hits.iter().any(|h| h.explain.is_some()) {
+            self.explain_dropped = true;
+            let bare = hits
+                .into_iter()
+                .map(|h| HitOut { explain: None, ..h })
+                .collect();
+            if let Some(line) = self.fit(bare)? {
                 return Ok(line);
             }
+        }
+        anyhow::bail!("첫 hit 하나도 응답 상한 {MAX_RESPONSE_BYTES} 바이트에 들어가지 않는다")
+    }
+
+    /// `hits` 를 앞에서부터 남기고 뒤에서부터 버려 상한에 맞춘 줄. hit 가 있었는데 첫 hit 도 안 들어가면 `None`.
+    fn fit(&mut self, hits: Vec<HitOut>) -> Result<Option<String>> {
+        let had = hits.len();
+        self.hits = hits;
+        loop {
+            self.truncated = self.hits.len() < had;
+            let mut line = serde_json::to_string(&self)?;
+            line.push('\n');
+            if line.len() <= MAX_RESPONSE_BYTES {
+                return Ok(Some(line));
+            }
+            anyhow::ensure!(had > 0, "hit 없이도 응답이 {} 바이트다", line.len());
+            if self.hits.len() == 1 {
+                return Ok(None);
+            }
             self.hits.pop();
-            self.truncated = true;
         }
     }
 
@@ -167,8 +199,68 @@ mod tests {
             index_stale: None,
             took_ms: 1.234,
             truncated: false,
+            explain_dropped: false,
+            filtered: 0,
             hits,
         }
+    }
+
+    fn explained(mut h: HitOut, terms: usize) -> HitOut {
+        h.explain = Some(
+            (0..terms)
+                .map(|i| crate::query::ExplainTerm {
+                    term: format!("w{i:04}"),
+                    count: 1,
+                    df: 3,
+                    idf: 1.234_567_890_123_4,
+                    tf: 0,
+                    contribution: 0.0,
+                })
+                .collect(),
+        );
+        h
+    }
+
+    /// explain 이 커서 hit 하나도 들어가지 않으면 explain 을 버리고 hit 를 남긴다(빈 `hits` 를 내지 않는다).
+    #[test]
+    fn explain_is_dropped_before_the_first_hit() {
+        // explain 단어 하나가 JSON 에서 90 바이트쯤이라 1,000개면 hit 하나가 64 KiB 를 넘는다.
+        for k in [1, 20] {
+            let hits = (0..k).map(|i| explained(hit(i, "짧다"), 1_000)).collect();
+            let line = response(hits).to_json_line().unwrap();
+            assert!(line.len() <= MAX_RESPONSE_BYTES);
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(value["explain_dropped"], true, "{k}");
+            assert_eq!(value["truncated"], false, "{k}");
+            let kept = value["hits"].as_array().unwrap();
+            assert_eq!(kept.len(), k, "{k}");
+            assert!(kept.iter().all(|h| h["explain"].is_null()));
+        }
+        // 들어가면 explain 을 그대로 둔다.
+        let line = response(vec![explained(hit(0, "짧다"), 10)])
+            .to_json_line()
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["explain_dropped"], false);
+        assert_eq!(value["hits"][0]["explain"].as_array().unwrap().len(), 10);
+        // explain 이 hit 몇 개만 막으면 hit 를 버리고 explain 은 남긴다.
+        let hits = (0..5).map(|i| explained(hit(i, "짧다"), 300)).collect();
+        let value: serde_json::Value =
+            serde_json::from_str(&response(hits).to_json_line().unwrap()).unwrap();
+        assert_eq!(value["explain_dropped"], false);
+        assert_eq!(value["truncated"], true);
+        let kept = value["hits"].as_array().unwrap();
+        assert!(!kept.is_empty() && kept.len() < 5, "{}", kept.len());
+        assert!(kept.iter().all(|h| h["explain"].is_array()));
+    }
+
+    /// explain 없이도 첫 hit 가 안 들어가면 빈 `hits` 대신 오류다.
+    #[test]
+    fn a_first_hit_that_cannot_fit_is_an_error() {
+        let mut big = hit(0, "짧다");
+        big.heading_path = vec!["\u{1}".repeat(20_000)];
+        let err = response(vec![big]).to_json_line().unwrap_err();
+        assert!(err.to_string().contains("첫 hit"), "{err}");
     }
 
     #[test]

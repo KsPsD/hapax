@@ -23,7 +23,7 @@ hapax status --corpus <이름> [--json]                              # arm 마�
 | `--k1`, `--b` | 0.9, 0.4 | BM25 매개변수 |
 | `-k` | 20 | hit 수. 1–50 이고 넘으면 오류다 |
 | `--refresh` | `auto` | 낡은 색인을 어떻게 다룰지(아래 "신선도") |
-| `--explain` | 끔 | hit 마다 질의 단어별 `{term, count, df, idf, tf, contribution}` |
+| `--explain` | 끔 | hit 마다 질의 단어별 `{term, count, df, idf, tf, contribution}`. 64 KiB 에 안 들어가면 버린다(`explain_dropped`) |
 | `--threads` | 코어 수(8 까지) | 재색인 분석 스레드 수(`search`·`index`). 누적은 한 스레드다 |
 
 기본값을 고른 근거:
@@ -138,16 +138,20 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
    - 옛 색인을 쓸 수 없으면 오류로 끝낸다. 색인이 없거나, 짝이 깨졌거나, 분석이나 읽기 규칙 판이 바뀐 경우다. 그 색인의 문서 번호를 지금 파일과 대응할 수 없거나, 지금 규칙이라면 빠졌을 줄이 색인에 남아 있을 수 있어서다.
    - 설정이 바뀌어도 오류다. 바뀐 제외 규칙이 옛 색인에는 효력이 없기 때문이다.
    - touch 만 있으면 같은 방법으로 내용을 확인해 최신으로 본다(`index_stale` 은 `null`). never 는 manifest 를 고치지 않는다.
-5. **hit 마다** 지금 설정의 제외 규칙을 다시 건다. 상대 경로가 제외 폴더 아래이거나, 지금 파일(이름 포함)에 제외 문자열이 있으면 그 hit 는 내지 않는다. 그래서 hit 가 k 개보다 적을 수 있다.
+5. **hit 마다** 지금 설정의 제외 규칙을 다시 건다. 상대 경로가 제외 폴더 아래이거나, 지금 파일(이름 포함)에 제외 문자열이 있으면 그 hit 는 내지 않고 응답의 `filtered` 에 센다. 그래서 hit 가 k 개보다 적을 수 있다.
 6. **hit 마다** 원본 파일을 다시 읽어 sha256 을 manifest 와 견준다. 다르거나 파일이 없으면 그 hit 에 `"stale": true` 를 단다. 크기·mtime 이 그대로인 수정(같은 길이로 고치고 mtime 을 되돌린 경우)도 여기서 잡는다. snippet 은 지금 파일에서 내고, 파일이 없으면 빈 문자열이다.
 
 ## 응답 (`--json`)
 
-한 줄 JSON 이고 개행까지 64 KiB 이하다. 넘으면 뒤쪽 hit 를 버리고 `"truncated": true` 로 표시한다.
+한 줄 JSON 이고 개행까지 64 KiB 이하다. hit 가 있었으면 첫 hit 는 늘 남긴다.
+
+1. 넘으면 뒤쪽 hit 를 버리고 `"truncated": true` 로 표시한다.
+2. 첫 hit 하나도 들어가지 않으면(`--explain` 과 단어가 아주 많은 질의), 모든 hit 의 `explain` 을 `null` 로 하고 `"explain_dropped": true` 로 표시한 뒤 1 을 다시 한다. explain 은 hit 마다 질의 단어 수만큼이라 크기가 거의 같아, 첫 hit 의 explain 이 안 들어가면 다른 hit 의 explain 도 넣을 수 없다.
+3. 그래도 첫 hit 가 안 들어가면 오류로 끝낸다(종료 1, stdout 은 비어 있다). hit 가 있었는데 빈 `hits` 를 내지 않는다.
 
 ```json
 {"corpus":"notes","snapshot":"<manifest sha256 앞 16자>","arm":"ws","k1":0.9,"b":0.4,"query":"…",
- "refreshed":false,"index_stale":null,"took_ms":12.3,"truncated":false,
+ "refreshed":false,"index_stale":null,"took_ms":12.3,"truncated":false,"explain_dropped":false,"filtered":0,
  "hits":[{"id":"n…","path":"/path/to/notes/a/b.md","heading_path":["H1","H2"],"byte_range":[s,e],"line_range":[s,e],
           "score":7.12,"snippet":"…","stale":false,"explain":null}]}
 ```
@@ -158,6 +162,8 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
 | `refreshed` | 이번 호출에서 재색인했다(`auto`). touch 만 고친 경우는 `false` 다 |
 | `index_stale` | 말뭉치 수준의 낡은 정도 `{added, changed, removed, skipped}`. `--refresh never` 로 낡은 색인을 썼을 때만 있고 아니면 `null` |
 | `truncated` | 64 KiB 상한 때문에 뒤쪽 hit 를 버렸다 |
+| `explain_dropped` | `--explain` 을 받았지만 첫 hit 하나도 explain 과 함께 64 KiB 에 들어가지 않아, 모든 hit 의 `explain` 을 `null` 로 했다. `--explain` 이 없으면 늘 `false` |
+| `filtered` | 검색 엔진이 낸 hit 가운데 지금 설정의 제외 규칙에 걸려 내지 않은 수(신선도 5). hit 가 k 개보다 적을 때 "맞는 문서가 적다"와 "걸러졌다"를 가른다 |
 | `hits[].stale` | 그 hit 의 파일이 색인 뒤 바뀌었거나 없거나 읽을 수 없다(hit 단위 sha256) |
 | `path` | 절대 경로(manifest 의 루트 + 상대 경로) |
 | `byte_range` | 원본 파일 바이트 반열린 구간 `[s, e)`. snippet 창을 가리킨다. 잘린 긴 줄이면 `…` 를 뺀 부분이다 |

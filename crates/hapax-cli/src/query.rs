@@ -147,11 +147,18 @@ pub struct Request<'q> {
     pub explain: bool,
 }
 
+/// 검색 결과: 낸 hit 와, 지금 제외 규칙에 걸려 내지 않은 hit 수.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub hits: Vec<HitOut>,
+    pub filtered: usize,
+}
+
 /// 검색해 hit 를 만든다. `index` 와 `manifest` 는 짝이 맞아야 한다(문서 번호 ↔ 파일).
 ///
 /// `filter` 는 **지금** 설정의 제외 규칙이다. hit 마다 다시 건다: 상대 경로가 제외 폴더 아래이거나, 지금 파일
-/// 바이트(또는 파일 이름)에 제외 문자열이 있으면 그 hit 는 내지 않는다. 색인 뒤에 파일에 제외 문자열을 넣은 경우를
-/// 막는다. 그래서 hit 가 k 개보다 적을 수 있다.
+/// 바이트(또는 파일 이름)에 제외 문자열이 있으면 그 hit 는 내지 않고 [`Found::filtered`] 에 센다. 색인 뒤에 파일에
+/// 제외 문자열을 넣은 경우를 막는다. 그래서 hit 가 k 개보다 적을 수 있다.
 pub fn search(
     index: &Index,
     manifest: &Manifest,
@@ -159,7 +166,7 @@ pub fn search(
     analyzer: &Analyzer,
     request: Request<'_>,
     timings: &mut Timings,
-) -> Result<Vec<HitOut>> {
+) -> Result<Found> {
     let Request {
         query,
         k,
@@ -184,6 +191,7 @@ pub fn search(
     // 루트 안의 정규 파일만 읽는다(링크로 바뀐 파일·폴더는 읽지 않고 stale 로 둔다).
     let mut root = Root::new(&manifest.root).ok();
     let mut out = Vec::with_capacity(hits.len());
+    let mut filtered = 0;
     for hit in hits {
         let entry = &manifest.files[doc_files[hit.doc as usize]];
         let id = index.external_id(hit.doc)?;
@@ -193,6 +201,7 @@ pub fn search(
             hit.doc
         );
         if filter.excluded_by_dir(&entry.path) {
+            filtered += 1;
             continue;
         }
         let path = manifest.root.join(&entry.path);
@@ -201,6 +210,7 @@ pub fn search(
             .as_deref()
             .is_some_and(|b| filter.excluded_by_content(std::path::Path::new(&entry.path), b))
         {
+            filtered += 1;
             continue;
         }
         let stale = match (&bytes, &entry.sha256) {
@@ -231,7 +241,10 @@ pub fn search(
         });
     }
     timings.mark("snippet");
-    Ok(out)
+    Ok(Found {
+        hits: out,
+        filtered,
+    })
 }
 
 #[cfg(test)]

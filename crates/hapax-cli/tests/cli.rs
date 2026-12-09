@@ -165,6 +165,8 @@ fn index_then_search_finds_the_expected_hit() {
     // 색인이 없었으므로 만들고 검색했다.
     assert_eq!(first["refreshed"], true);
     assert_eq!(first["index_stale"], Value::Null);
+    assert_eq!(first["explain_dropped"], false);
+    assert_eq!(first["filtered"], 0);
     assert_eq!(first["corpus"], "t");
     assert_eq!(first["arm"], "ws");
     assert_eq!(
@@ -413,6 +415,8 @@ fn hits_are_refiltered_with_the_current_content() {
     let r = f.search("zebraword", &["--refresh", "never"]);
     assert_eq!(r["index_stale"]["changed"], 1);
     assert_eq!(paths(&r).len(), 1, "{r}");
+    // 걸러진 hit 는 수로 알린다("맞는 문서가 적다"와 "걸러졌다"를 가르게).
+    assert_eq!(r["filtered"], 1, "{r}");
     assert!(paths(&r)[0].ends_with("/four.md"));
     assert!(!r.to_string().to_lowercase().contains("acmecorp"));
 
@@ -427,6 +431,7 @@ fn hits_are_refiltered_with_the_current_content() {
         assert_eq!(r["refreshed"], false, "{refresh}");
         assert_eq!(r["index_stale"], Value::Null, "{refresh}");
         assert!(r["hits"].as_array().unwrap().is_empty(), "{refresh}: {r}");
+        assert_eq!(r["filtered"], 1, "{refresh}: {r}");
     }
 }
 
@@ -1090,6 +1095,61 @@ fn a_huge_heading_does_not_empty_the_response() {
     assert_eq!(heading.chars().count(), 200);
     assert!(heading.ends_with('…'));
     assert_eq!(hits[0]["snippet"], "hugezebra line");
+}
+
+/// 2차 재확인 새 발견 1: 서로 다른 단어 수백 개짜리 질의와 `--explain` 에서도, 맞는 문서가 있으면 `hits` 가 비지
+/// 않는다. hit 하나의 explain 이 64 KiB 를 넘으면 explain 을 버리고(`explain_dropped`) hit 를 낸다.
+#[test]
+fn many_term_explain_queries_keep_their_hits() {
+    let f = Fixture::new();
+    // 서로 다른 세 글자 낱말 1,000개: 질의는 4 KiB 아래, explain 은 hit 하나에 70 KiB 쯤이다.
+    let words: Vec<String> = (0..1000u32)
+        .map(|i| {
+            [i / 676, i / 26 % 26, i % 26]
+                .iter()
+                .map(|&d| char::from(b'a' + u8::try_from(d).unwrap()))
+                .collect()
+        })
+        .collect();
+    for j in 0..25 {
+        f.write(
+            &format!("doc{j:02}.md"),
+            format!("{} 노트\n", words[j * 40..j * 40 + 3].join(" ")),
+        );
+    }
+    let query = words.join(" ");
+    assert!(query.len() <= 4096);
+    for arm in ["ws", "m"] {
+        for k in ["1", "20"] {
+            let out = f.ok(&[
+                "search",
+                &query,
+                "--corpus",
+                "t",
+                "--json",
+                "--arm",
+                arm,
+                "-k",
+                k,
+                "--explain",
+            ]);
+            assert!(out.stdout.len() <= 64 * 1024);
+            let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let hits = r["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), k.parse::<usize>().unwrap(), "{arm} {k}");
+            assert_eq!(r["explain_dropped"], true, "{arm} {k}");
+            assert_eq!(r["truncated"], false, "{arm} {k}");
+            assert!(hits.iter().all(|h| h["explain"].is_null()), "{arm} {k}");
+        }
+        // 단어가 적으면 explain 을 그대로 낸다.
+        let r = f.search(&words[..10].join(" "), &["--arm", arm, "--explain"]);
+        assert_eq!(r["explain_dropped"], false, "{arm}");
+        assert_eq!(
+            r["hits"][0]["explain"].as_array().unwrap().len(),
+            10,
+            "{arm}"
+        );
+    }
 }
 
 #[test]

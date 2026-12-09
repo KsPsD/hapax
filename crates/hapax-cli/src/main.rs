@@ -151,7 +151,7 @@ fn run() -> Result<()> {
                     }
                 );
             }
-            let hits = query::search(
+            let found = query::search(
                 &prepared.index,
                 &prepared.manifest.manifest,
                 &Filter::new(&corpus.config),
@@ -175,7 +175,9 @@ fn run() -> Result<()> {
                 index_stale: prepared.stale,
                 took_ms: timings.elapsed_ms(),
                 truncated: false,
-                hits,
+                explain_dropped: false,
+                filtered: found.filtered,
+                hits: found.hits,
             };
             let text = if json {
                 response.to_json_line()?
