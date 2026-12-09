@@ -8,7 +8,7 @@
 //!
 //! # 창
 //!
-//! 창은 비밀처럼 보이지 않는([`looks_secret`]) 이어진 줄들이고, 원본 바이트 `[s, e)` 를 그대로 잘라 낸 글이
+//! 창은 비밀 줄([`crate::secret`])이 아닌 이어진 줄들이고, 원본 바이트 `[s, e)` 를 그대로 잘라 낸 글이
 //! snippet 이다(가운데 줄 끝 `\n`·`\r\n` 도 들어간다). 글자(char) 수가 [`MAX_CHARS`] 이하여야 한다.
 //!
 //! - 점수: 창을 줄마다 같은 분석기로 분석했을 때 들어 있는 **서로 다른 질의 단어의 idf 합**.
@@ -26,13 +26,19 @@
 //! 창 시작 줄과 그 위에 있는 ATX 헤딩(`#`–`######`, 들여쓰기 3칸까지, `#` 뒤에 공백·탭이나 줄 끝)의 스택이다.
 //! 코드 펜스(``` · ~~~, 3개 이상, 들여쓰기 3칸까지, 같은 글자로 같은 길이 이상이어야 닫힌다) 안의 `#` 줄과
 //! YAML frontmatter(첫 줄 `---` 부터 다음 `---` 까지, 닫히지 않으면 frontmatter 가 아니다)는 헤딩이 아니다.
-//! 비밀처럼 보이는 헤딩 줄도 쓰지 않는다(경로로 새어 나가지 않게).
+//! 비밀 줄은 헤딩으로 쓰지 않는다(경로로 새어 나가지 않게).
+//!
+//! # 비밀 줄
+//!
+//! 판정은 [`crate::secret::flags`] 를 (파일 이름 줄 + 파일 줄들)에 건 것이다. 색인 글과 같은 줄 목록이라, 색인에서
+//! 빠진 줄과 snippet 에서 빠진 줄이 같다.
 
 use std::collections::HashMap;
 
 use anyhow::Result;
 use hapax_core::analysis::{Analyzer, Arm};
-use hapax_core::corpus::looks_secret;
+
+use crate::secret;
 
 /// snippet 글자 수 상한(`…` 포함).
 pub const MAX_CHARS: usize = 320;
@@ -183,11 +189,21 @@ struct Window {
     right_cut: bool,
 }
 
-/// 파일 글 `text` 에서 질의 단어 `terms` 의 snippet 을 만든다.
-pub fn make(text: &str, analyzer: &Analyzer, terms: &Terms) -> Result<Snippet> {
+/// 파일 줄마다 비밀인가. `title` 은 색인 글 첫 줄(파일 이름, 확장자 뺀 것)로, 첫 본문 줄의 문맥이 된다.
+pub fn secret_lines(text: &str, title: &str, lines: &[Line]) -> Vec<bool> {
+    let mut all = Vec::with_capacity(lines.len() + 1);
+    all.push(title);
+    all.extend(lines.iter().map(|l| &text[l.start..l.end]));
+    let mut flags = secret::flags(&all);
+    flags.remove(0);
+    flags
+}
+
+/// 파일 글 `text` 에서 질의 단어 `terms` 의 snippet 을 만든다. `title` 은 [`secret_lines`] 를 보라.
+pub fn make(text: &str, title: &str, analyzer: &Analyzer, terms: &Terms) -> Result<Snippet> {
     let lines = lines(text);
     let content = |l: &Line| &text[l.start..l.end];
-    let secret: Vec<bool> = lines.iter().map(|l| looks_secret(content(l))).collect();
+    let secret = secret_lines(text, title, &lines);
     let chars: Vec<usize> = lines.iter().map(|l| content(l).chars().count()).collect();
     let mut bits = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
@@ -461,6 +477,11 @@ mod tests {
         Analyzer::new(Arm::Ws).unwrap()
     }
 
+    /// 파일 이름 줄 "t" 로 만든다.
+    fn make_t(text: &str, analyzer: &Analyzer, terms: &Terms) -> Result<Snippet> {
+        make(text, "t", analyzer, terms)
+    }
+
     fn terms(words: &[(&str, f64)]) -> Terms {
         Terms::new(words.iter().map(|(t, idf)| ((*t).to_owned(), *idf)))
     }
@@ -498,13 +519,13 @@ mod tests {
     fn picks_the_window_with_the_most_idf_and_the_earliest_on_ties() {
         let text = "intro\nrust only\nfiller\nbm25 and rust here\nrust only again\n";
         let t = terms(&[("rust", 1.0), ("bm25", 2.0)]);
-        let s = make(text, &ws(), &t).unwrap();
+        let s = make_t(text, &ws(), &t).unwrap();
         // 두 단어를 다 담는 창 가운데 맨 앞은 둘째 줄에서 시작한다(320자 안에 넷째 줄까지 든다).
         assert_eq!(s.line_range, Some((2, 5)));
         check_ranges(text, &s);
         // 상한을 넘는 줄은 혼자 창이 되고, 잘라 낸 부분으로 점수를 다시 잰다.
         let long = format!("{}\nbm25 rust\n", "rust ".repeat(70));
-        let s = make(&long, &ws(), &t).unwrap();
+        let s = make_t(&long, &ws(), &t).unwrap();
         assert_eq!(s.line_range, Some((2, 2)));
         check_ranges(&long, &s);
     }
@@ -512,7 +533,7 @@ mod tests {
     #[test]
     fn no_match_gives_the_first_window() {
         let text = "첫 줄\n둘째 줄\n";
-        let s = make(text, &ws(), &terms(&[("없는말", 1.0)])).unwrap();
+        let s = make_t(text, &ws(), &terms(&[("없는말", 1.0)])).unwrap();
         assert_eq!(s.text, "첫 줄\n둘째 줄");
         assert_eq!(s.line_range, Some((1, 2)));
         check_ranges(text, &s);
@@ -521,20 +542,20 @@ mod tests {
     #[test]
     fn long_lines_are_cut_around_the_first_match() {
         let line = format!("{} needle {}", "a".repeat(400) + " ", "b ".repeat(300));
-        let s = make(&line, &ws(), &terms(&[("needle", 1.0)])).unwrap();
+        let s = make_t(&line, &ws(), &terms(&[("needle", 1.0)])).unwrap();
         assert!(s.text.starts_with(ELLIPSIS) && s.text.ends_with(ELLIPSIS));
         assert!(s.text.contains("needle"));
         assert_eq!(s.text.chars().count(), MAX_CHARS);
         check_ranges(&line, &s);
         // 줄 처음 가까이에서 맞으면 왼쪽은 자르지 않는다.
         let early = format!("needle {}", "c ".repeat(400));
-        let s = make(&early, &ws(), &terms(&[("needle", 1.0)])).unwrap();
+        let s = make_t(&early, &ws(), &terms(&[("needle", 1.0)])).unwrap();
         assert!(s.text.starts_with("needle") && s.text.ends_with(ELLIPSIS));
         assert_eq!(s.text.chars().count(), MAX_CHARS);
         check_ranges(&early, &s);
         // 줄 끝 가까이에서 맞으면 오른쪽은 자르지 않는다.
         let late = format!("{}needle", "d ".repeat(400));
-        let s = make(&late, &ws(), &terms(&[("needle", 1.0)])).unwrap();
+        let s = make_t(&late, &ws(), &terms(&[("needle", 1.0)])).unwrap();
         assert!(s.text.starts_with(ELLIPSIS) && s.text.ends_with("needle"));
         check_ranges(&late, &s);
     }
@@ -544,7 +565,7 @@ mod tests {
         let secret = "password: Xy7pQ2rT9vW4zK8mN3bL rust";
         let text = format!("rust 앞\n{secret}\nrust 뒤\n# {secret}\n본문");
         let t = terms(&[("rust", 1.0), ("password", 5.0)]);
-        let s = make(&text, &ws(), &t).unwrap();
+        let s = make_t(&text, &ws(), &t).unwrap();
         assert!(!s.text.contains("Xy7pQ2rT9vW4zK8mN3bL"), "{s:?}");
         assert!(
             s.heading_path
@@ -553,19 +574,50 @@ mod tests {
         );
         check_ranges(&text, &s);
         let only = format!("{secret}\n{secret}");
-        assert_eq!(make(&only, &ws(), &t).unwrap(), Snippet::empty());
+        assert_eq!(make_t(&only, &ws(), &t).unwrap(), Snippet::empty());
+    }
+
+    /// 문맥으로 잡는 비밀 줄(라벨 아래 값, 펜스 안 값, URL 인코딩 Bearer, 따옴표 값)은 창에도 헤딩에도 없다.
+    /// 값은 합성이다.
+    #[test]
+    fn context_secret_lines_never_appear() {
+        let value = "qwertzuiopasdfghjklyxcvbnm";
+        let mixed = "Q9xV2mK7pL4tR8wZ3nB6yH1c";
+        let text = format!(
+            "# 접속\nrust 앞\nAPI token:\n{value}\nrust 뒤\n설정:\n\n```\n{value}\n```\n\
+             rust curl -H Authorization%3A%20Bearer%20{mixed}\n\"{mixed}\"\n## {mixed}\nrust 끝\n"
+        );
+        let t = terms(&[("rust", 1.0), ("token", 3.0)]);
+        let s = make_t(&text, &ws(), &t).unwrap();
+        for needle in [value, mixed] {
+            assert!(!s.text.contains(needle), "{s:?}");
+            assert!(s.heading_path.iter().all(|h| !h.contains(needle)), "{s:?}");
+        }
+        check_ranges(&text, &s);
+        // 끝 줄을 고르는 질의라도 그 위 헤딩(값)은 경로에 없다.
+        let s = make_t(&text, &ws(), &terms(&[("끝", 1.0)])).unwrap();
+        assert_eq!(s.heading_path, ["접속"]);
+        // 파일 이름 줄이 라벨이면 첫 본문 줄의 값이 빠진다(색인 글과 같은 문맥).
+        let s = make(
+            &format!("{value}\n본문"),
+            "api token",
+            &ws(),
+            &terms(&[("본문", 1.0)]),
+        )
+        .unwrap();
+        assert_eq!(s.text, "본문");
     }
 
     #[test]
     fn crlf_and_bom_ranges_slice_the_original() {
         let text = "\u{feff}# 제목\r\n\r\n본문 rust 줄\r\n다음 줄";
-        let s = make(text, &ws(), &terms(&[("rust", 1.0)])).unwrap();
+        let s = make_t(text, &ws(), &terms(&[("rust", 1.0)])).unwrap();
         assert_eq!(s.text, "본문 rust 줄\r\n다음 줄");
         assert_eq!(s.line_range, Some((3, 4)));
         assert_eq!(s.heading_path, ["제목"]);
         check_ranges(text, &s);
         assert_eq!(
-            make("", &ws(), &terms(&[("x", 1.0)])).unwrap(),
+            make_t("", &ws(), &terms(&[("x", 1.0)])).unwrap(),
             Snippet::empty()
         );
     }
@@ -581,7 +633,7 @@ mod tests {
         assert_eq!(at(8), ["A", "B"]);
         assert_eq!(at(10), ["A", "B", "C"]);
         assert_eq!(at(15), ["A", "D"]);
-        let s = make(text, &ws(), &terms(&[("target", 1.0)])).unwrap();
+        let s = make_t(text, &ws(), &terms(&[("target", 1.0)])).unwrap();
         assert_eq!(s.heading_path, ["A", "D"]);
         // 닫히지 않은 frontmatter 는 frontmatter 가 아니다.
         let open = "---\n# 진짜\n본문";
@@ -590,7 +642,7 @@ mod tests {
         // 헤딩 없는 파일.
         let plain = "그냥 본문\n둘째 줄";
         assert!(
-            make(plain, &ws(), &terms(&[("둘째", 1.0)]))
+            make_t(plain, &ws(), &terms(&[("둘째", 1.0)]))
                 .unwrap()
                 .heading_path
                 .is_empty()
@@ -618,7 +670,7 @@ mod tests {
                 text.push_str(piece);
             }
             let t = terms(&[("needle", 2.0), ("rust", 1.0)]);
-            let s = make(&text, &ws(), &t).unwrap();
+            let s = make_t(&text, &ws(), &t).unwrap();
             check_ranges(&text, &s);
             proptest::prop_assert!(!s.text.contains("Xy7pQ2rT9vW4zK8mN3bL"));
         }

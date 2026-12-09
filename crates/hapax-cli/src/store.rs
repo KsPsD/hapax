@@ -3,11 +3,11 @@
 //! # 불변조건: 조용히 낡은 결과는 없다
 //!
 //! 질의마다 루트를 다시 걸어 (경로, 크기, mtime)을 manifest 와 맞춘다(stat 만 한다). 설정 sha256·분석
-//! fingerprint 가 다르거나, 파일이 더해지거나·바뀌거나·지워졌거나, 색인과 manifest 의 짝이 깨졌으면 낡은 것이다.
+//! fingerprint·읽기 규칙 판이 다르거나, 파일이 더해지거나·바뀌거나·지워졌거나, 색인과 manifest 의 짝이 깨졌으면 낡은 것이다.
 //!
 //! - `auto`: 낡았으면 배타 잠금을 잡고 다시 확인한 뒤(그사이 다른 프로세스가 고쳤을 수 있다) 재색인한다.
 //! - `never`: 옛 색인으로 검색하되 낡은 정도(추가·변경·삭제·설정)를 응답에 싣는다. 옛 색인을 쓸 수 없으면
-//!   (없다, 짝이 깨졌다, 분석이 바뀌었다) 오류다 — 그 색인의 hit 는 지금 파일과 대응할 수 없기 때문이다.
+//!   (없다, 짝이 깨졌다, 분석이나 읽기 규칙 판이 바뀌었다) 오류다 — 그 색인의 hit 는 지금 파일과 대응할 수 없기 때문이다.
 //!
 //! # 잠금
 //!
@@ -30,6 +30,7 @@ use crate::manifest::{
     Counts, FileDiff, FileEntry, Loaded, MANIFEST_FORMAT, Manifest, Scan, diff, now_rfc3339, scan,
 };
 use crate::paths::Corpus;
+use crate::secret;
 use crate::timing::Timings;
 
 /// 낡은 색인을 어떻게 다룰지.
@@ -50,6 +51,8 @@ pub struct Check {
     pub pair_broken: bool,
     /// 분석 fingerprint 가 지금 분석기와 다르다.
     pub analysis_changed: bool,
+    /// 읽기 규칙 판(core 읽기·CLI 비밀 판정)이 지금 코드와 다르다. 분석이 바뀐 것처럼 다룬다.
+    pub rules_changed: bool,
     /// 설정 파일 sha256 이 다르다.
     pub config_changed: bool,
     /// 걷기에서 건너뛴 폴더·이름 수가 다르다(읽을 수 없던 폴더를 읽을 수 있게 됐다 등).
@@ -62,9 +65,9 @@ impl Check {
         self.usable() && !self.config_changed && !self.skipped_changed && self.files.is_empty()
     }
 
-    /// 옛 색인으로 검색할 수 있는가: 있고, 짝이 맞고, 분석이 같다.
+    /// 옛 색인으로 검색할 수 있는가: 있고, 짝이 맞고, 분석과 읽기 규칙 판이 같다.
     pub fn usable(&self) -> bool {
-        self.missing.is_none() && !self.pair_broken && !self.analysis_changed
+        self.missing.is_none() && !self.pair_broken && !self.analysis_changed && !self.rules_changed
     }
 
     /// 사람이 읽는 요약.
@@ -78,6 +81,9 @@ impl Check {
         }
         if self.analysis_changed {
             parts.push("분석기가 바뀌었다".to_owned());
+        }
+        if self.rules_changed {
+            parts.push("읽기 규칙 판이 바뀌었다".to_owned());
         }
         if self.config_changed {
             parts.push("설정이 바뀌었다".to_owned());
@@ -191,6 +197,7 @@ fn inspect(corpus: &Corpus, arm: Arm, analysis: &str, scan: &Scan) -> (Check, Op
             return (check, Some(loaded));
         }
     }
+    check.rules_changed = !manifest.rules_match();
     check.config_changed = manifest.config_sha256 != corpus.config_sha256;
     check.skipped_changed = scan.skipped_changed(manifest);
     check.files = diff(scan, manifest);
@@ -326,9 +333,11 @@ pub struct Collected {
     pub counts: Counts,
 }
 
-/// 걸은 후보를 [`hapax_core::corpus::read`] 와 같은 규칙·순서로 읽는다. 다른 점은 둘이다: 파일을 바이트로 읽어
-/// 색인된 문서의 sha256 을 남기고, 걷기 때 잰 (크기, mtime)을 후보마다 남긴다(읽기 전에 잰 값이라, 읽는 사이
-/// 파일이 바뀌면 다음 질의가 낡았다고 본다).
+/// 걸은 후보를 [`hapax_core::corpus::read`] 와 같은 규칙·순서로 읽는다. 다른 점은 셋이다.
+///
+/// - 파일을 바이트로 읽어 색인된 문서의 sha256 을 남긴다.
+/// - 걷기 때 잰 (크기, mtime)을 후보마다 남긴다. 읽기 전에 잰 값이라, 읽는 사이 파일이 바뀌면 다음 질의가 낡았다고 본다.
+/// - 색인 글에서 CLI 비밀 판정([`crate::secret`])에 걸린 줄을 더 뺀다.
 pub fn collect(corpus: &Corpus, scan: &Scan) -> Result<Collected> {
     let filter = Filter::new(&corpus.config);
     let mut out = Collected {
@@ -355,9 +364,10 @@ pub fn collect(corpus: &Corpus, scan: &Scan) -> Result<Collected> {
             match fs::read(&file.path).map(String::from_utf8) {
                 Err(_) => out.counts.skipped_unreadable += 1,
                 Ok(Err(_)) => out.counts.skipped_non_utf8 += 1,
-                Ok(Ok(body)) => match filter.note_text(&file.path, &body) {
-                    Some((text, redacted)) => {
+                Ok(Ok(body)) => match secret::index_text(&filter, &file.path, &body) {
+                    Some((text, redacted, extra)) => {
                         out.counts.redacted_lines += redacted;
+                        out.counts.redacted_lines_extra += extra;
                         entry.doc =
                             Some(u32::try_from(out.docs.len()).context("문서가 너무 많다")?);
                         entry.sha256 = Some(hex(&Sha256::digest(body.as_bytes())));
@@ -417,6 +427,8 @@ fn rebuild(
         root: corpus.root().to_path_buf(),
         config_sha256: corpus.config_sha256.clone(),
         analysis_fingerprint: analysis.to_owned(),
+        read_rules: hapax_core::corpus::READ_RULES_REVISION,
+        secret_rules: secret::SECRET_RULES_REVISION,
         index_checksum: stats.checksum.clone(),
         created_at: now_rfc3339(),
         docs: stats.docs,
@@ -474,6 +486,7 @@ pub struct StatusStale {
     pub config: bool,
     pub skipped: bool,
     pub analysis: bool,
+    pub rules: bool,
     pub pair_broken: bool,
 }
 
@@ -501,6 +514,7 @@ pub fn status(corpus: &Corpus, arm: Arm, analysis: &str, current: &Scan) -> Resu
             config: check.config_changed,
             skipped: check.skipped_changed,
             analysis: check.analysis_changed,
+            rules: check.rules_changed,
             pair_broken: check.pair_broken,
         }),
         problem: check.missing,
@@ -562,6 +576,7 @@ mod tests {
                 excluded_by_dir: notes.excluded_by_dir,
                 excluded_by_content: notes.excluded_by_content,
                 redacted_lines: notes.redacted_lines,
+                redacted_lines_extra: 0,
                 skipped_non_utf8: notes.skipped_non_utf8,
                 skipped_unreadable: notes.skipped_unreadable,
                 skipped_links: notes.skipped.links,

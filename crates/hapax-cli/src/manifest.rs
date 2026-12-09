@@ -4,7 +4,7 @@
 //!
 //! - 걸어 본 모든 `.md` 후보(제외된 것 포함)의 (상대 경로, 크기, mtime ns). 순서는 걷기 순서(`PathBuf` 정렬)다.
 //! - 색인된 후보에는 문서 번호(`doc`, 색인 안 docid 순번)와 원본 파일 바이트의 sha256.
-//! - 설정 파일의 sha256, 분석 fingerprint, 색인 헤더 체크섬, 만든 시각.
+//! - 설정 파일의 sha256, 분석 fingerprint, 읽기 규칙 판 둘(core 읽기, CLI 비밀 판정), 색인 헤더 체크섬, 만든 시각.
 //!
 //! 짝 확인: `index_checksum` 이 색인 헤더의 체크섬과 다르면 둘은 짝이 아니다(어느 한쪽만 바뀌었다).
 
@@ -43,7 +43,11 @@ pub struct FileEntry {
 pub struct Counts {
     pub excluded_by_dir: usize,
     pub excluded_by_content: usize,
+    /// core 판정(`looks_secret`)으로 뺀 줄 수.
     pub redacted_lines: usize,
+    /// CLI 판정([`crate::secret`])이 core 판정에 더해 뺀 줄 수(문맥·맨 값·고엔트로피).
+    #[serde(default)]
+    pub redacted_lines_extra: usize,
     /// 내용이 UTF-8 이 아닌 `.md`.
     pub skipped_non_utf8: usize,
     /// 읽다가 실패한(권한 등) `.md`.
@@ -68,6 +72,12 @@ pub struct Manifest {
     pub root: PathBuf,
     pub config_sha256: String,
     pub analysis_fingerprint: String,
+    /// 색인할 때의 `hapax_core::corpus::READ_RULES_REVISION`. 이 필드가 없는 옛 manifest 는 0 으로 읽혀 다르다.
+    #[serde(default)]
+    pub read_rules: u32,
+    /// 색인할 때의 [`crate::secret::SECRET_RULES_REVISION`].
+    #[serde(default)]
+    pub secret_rules: u32,
     pub index_checksum: String,
     /// 만든 시각(UTC, RFC 3339).
     pub created_at: String,
@@ -91,6 +101,12 @@ impl Loaded {
 }
 
 impl Manifest {
+    /// 읽기 규칙 판 둘이 지금 코드와 같은가. 다르면 같은 파일에서 색인되는 글이 다를 수 있다.
+    pub fn rules_match(&self) -> bool {
+        self.read_rules == hapax_core::corpus::READ_RULES_REVISION
+            && self.secret_rules == crate::secret::SECRET_RULES_REVISION
+    }
+
     /// 파일을 읽는다. 없으면 `Ok(None)`. 형식 판이 다르거나 해석하지 못하면 오류다.
     pub fn load(path: &Path) -> Result<Option<Loaded>> {
         let bytes = match fs::read(path) {
@@ -340,6 +356,8 @@ mod tests {
             root: "/r".into(),
             config_sha256: String::new(),
             analysis_fingerprint: String::new(),
+            read_rules: 0,
+            secret_rules: 0,
             index_checksum: String::new(),
             created_at: String::new(),
             docs: 0,

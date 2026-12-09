@@ -235,6 +235,7 @@ fn run() -> Result<()> {
                             (st.config, "설정 바뀜"),
                             (st.skipped, "건너뛴 폴더·이름 바뀜"),
                             (st.analysis, "분석기 바뀜"),
+                            (st.rules, "읽기 규칙 판 바뀜"),
                             (st.pair_broken, "짝 깨짐"),
                         ] {
                             if flag {

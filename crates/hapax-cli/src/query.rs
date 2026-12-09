@@ -11,6 +11,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::manifest::Manifest;
+use crate::secret;
 use crate::snippet::{self, Terms};
 use crate::timing::Timings;
 
@@ -183,8 +184,9 @@ pub fn search(
             (Some(bytes), Some(expected)) => hex(&Sha256::digest(bytes)) != *expected,
             _ => true,
         };
+        let title = secret::title(std::path::Path::new(&entry.path));
         let snippet = match bytes.as_deref().map(std::str::from_utf8) {
-            Some(Ok(text)) => snippet::make(text, analyzer, &snippet_terms)
+            Some(Ok(text)) => snippet::make(text, &title, analyzer, &snippet_terms)
                 .with_context(|| format!("{} 의 snippet", path.display()))?,
             _ => snippet::Snippet::empty(),
         };

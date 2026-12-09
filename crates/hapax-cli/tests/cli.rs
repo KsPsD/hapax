@@ -620,6 +620,103 @@ fn secret_lines_never_reach_the_output() {
     }
 }
 
+/// 문맥으로 잡는 비밀(라벨 아래 값, 펜스 안 값, URL 인코딩 Bearer, 따옴표 값)은 색인에도 출력에도 없다.
+/// 값으로 질의해도 hit 가 없고, 모든 문서를 맞히는 질의의 snippet·헤딩 경로에도 값이 없다. 값은 합성이다.
+#[test]
+fn context_secrets_are_neither_indexed_nor_shown() {
+    let f = Fixture::new();
+    let label_value = "qwertzuiopasdfghjklyxcvbnm";
+    let fence_value = "mnbvcxylkjhgfdsapoiuztrewq";
+    let bearer_value = "Q9xV2mK7pL4tR8wZ3nB6yH1c";
+    let quoted_value = "Z8yX7wV6uT5sR4qP3oN2mL1k";
+    f.write(
+        "label.md",
+        format!("# 접속\n공통 rust\nAPI token:\n{label_value}\n다음 rust 줄\n"),
+    );
+    f.write(
+        "fence.md",
+        format!("설정:\n\n```\n{fence_value}\n```\nrust 공통 끝\n"),
+    );
+    f.write(
+        "bearer.md",
+        format!("rust 공통 호출\ncurl -H Authorization%3A%20Bearer%20{bearer_value}\n"),
+    );
+    f.write(
+        "quoted.md",
+        format!("## \"{quoted_value}\"\nrust 공통 따옴표\n"),
+    );
+    let values = [label_value, fence_value, bearer_value, quoted_value];
+    for arm in ["ws", "m"] {
+        for value in values {
+            let r = f.search(value, &["--arm", arm]);
+            assert!(r["hits"].as_array().unwrap().is_empty(), "{arm}: {r}");
+        }
+        // 줄의 다른 낱말로도 그 줄은 찾을 수 없다.
+        let r = f.search("authorization", &["--arm", arm]);
+        assert!(r["hits"].as_array().unwrap().is_empty(), "{arm}: {r}");
+        let out = f.ok(&[
+            "search",
+            "rust 공통",
+            "--corpus",
+            "t",
+            "--json",
+            "--arm",
+            arm,
+            "--explain",
+        ]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        let r: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(r["hits"].as_array().unwrap().len(), 4, "{arm}");
+        let human = String::from_utf8(
+            f.ok(&["search", "rust 공통", "--corpus", "t", "--arm", arm])
+                .stdout,
+        )
+        .unwrap();
+        for value in values {
+            assert!(!text.contains(value), "{arm}: {text}");
+            assert!(!human.contains(value), "{arm}");
+        }
+        assert_eq!(f.manifest(arm)["counts"]["redacted_lines"], 0);
+        assert_eq!(f.manifest(arm)["counts"]["redacted_lines_extra"], 4);
+    }
+}
+
+/// 읽기 규칙 판(core 읽기·CLI 비밀 판정)이 manifest 와 다르면 분석이 바뀐 것처럼 다룬다: auto 는 다시 만들고
+/// never 는 오류다. 판 필드가 없는 옛 manifest 도 그렇다.
+#[test]
+fn read_rule_revisions_are_checked() {
+    let f = Fixture::new();
+    basic(&f);
+    f.index("ws");
+    let manifest = f.manifest("ws");
+    assert_eq!(manifest["read_rules"], 1);
+    assert_eq!(manifest["secret_rules"], 1);
+    let manifest_path = f.cache().join("manifest-ws.json");
+    for field in ["read_rules", "secret_rules"] {
+        for value in [None, Some(99)] {
+            let mut old = manifest.clone();
+            match value {
+                None => {
+                    old.as_object_mut().unwrap().remove(field);
+                }
+                Some(v) => old[field] = Value::from(v),
+            }
+            fs::write(&manifest_path, serde_json::to_vec(&old).unwrap()).unwrap();
+            let out = f.run(&["search", "rust", "--corpus", "t", "--refresh", "never"]);
+            assert!(!out.status.success(), "{field} {value:?}");
+            assert!(out.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("읽기 규칙 판"),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let r = f.search("rust", &[]);
+            assert_eq!(r["refreshed"], true, "{field} {value:?}");
+            assert_eq!(f.manifest("ws")[field], 1);
+        }
+    }
+}
+
 #[test]
 fn boundaries() {
     let f = Fixture::new();
