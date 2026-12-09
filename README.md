@@ -90,7 +90,7 @@ $B/hapax status --corpus notes                        # arm 마다 색인 유무
 - hit 마다 절대 경로, 줄 범위, 헤딩 경로, 320자 이하 snippet 이 붙는다. 에이전트는 그 줄만 열어 보면 된다.
 - 기본값은 ws 분석, BM25 (k1 0.9, b 0.4), k 20, `--refresh auto` 다. `--refresh never` 는 옛 색인으로 답하고 낡은 정도(추가·변경·삭제 수)를 응답에 싣는다.
 - hit 마다 원본 파일의 sha256 을 색인 때와 견줘, 색인 뒤 바뀐 파일이면 `"stale": true` 를 단다.
-- 노트 말뭉치 셋(178–8,166 파일)에서 질의마다 새 프로세스로 띄운 1회 왕복 p95 는 ws 13–113 ms, M 131–558 ms 다. 파일이 바뀐 뒤 첫 질의는 전체 재색인을 하므로 가장 큰 말뭉치에서 ws 4.6 s 가 걸린다. 수치는 [results/w2-cli.md](results/w2-cli.md) 에 있다.
+- 노트 말뭉치 셋(178–8,169 파일)에서 질의마다 새 프로세스로 띄운 1회 왕복 p95 는 ws 14–109 ms, M 130–521 ms 다(말뭉치가 그대로이고 페이지 캐시가 데워진 상태). 파일 내용이 바뀐 뒤 첫 질의는 전체 재색인을 하므로 가장 큰 말뭉치에서 ws 4.1–4.2 s 가 걸린다. 내용 없이 크기·mtime 만 바뀌면 재색인하지 않는다. 수치는 [results/w2-cli.md](results/w2-cli.md) 에 있다.
 - 응답 형식·신선도 규칙·snippet 고르는 법·캐시 배치는 [crates/hapax-cli/README.md](crates/hapax-cli/README.md) 에 있다.
 
 ## 평가 방법
@@ -170,7 +170,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-CI 가 PR 마다 같은 세 단계를 돈다. 기여할 때 지킬 것:
+CI 가 PR 마다 같은 세 단계를 돌고, MSRV(1.89)로 `cargo check --workspace --all-targets` 도 한다. 기여할 때 지킬 것:
 
 - 설계를 바꾸는 변경은 PR 본문에 근거(수치·측정)와 뒤집힐 조건을 적는다.
 - "더 잘 찾는다"는 주장에는 `hapax-eval compare` 결과(Δ·CI·p·MDE)를 붙인다.
