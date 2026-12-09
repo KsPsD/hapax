@@ -1038,6 +1038,95 @@ fn unreadable_dirs_and_non_utf8_names_are_skipped_and_counted() {
     }
 }
 
+/// 리뷰 재현: 색인한 파일(또는 그 위 폴더)을 루트 밖으로 가는 링크로 바꾸고 never 로 검색해도 링크 대상의 글은
+/// 나오지 않는다. 그 hit 는 stale 이고 snippet 은 비며 범위는 null 이다.
+#[cfg(unix)]
+#[test]
+fn hit_reads_do_not_follow_links_out_of_the_root() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    f.write("sec.md", "linkzebra 원래 노트\n");
+    f.write("d/inner.md", "linkzebra 폴더 안 노트\n");
+    f.write("keep.md", "linkzebra 남는 노트\n");
+    f.index("ws");
+    let outside = f.dir.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("outside.txt"), "linkzebra 루트 밖 비공개 글\n").unwrap();
+    fs::write(outside.join("inner.md"), "linkzebra 루트 밖 폴더 글\n").unwrap();
+    fs::remove_file(f.root.join("sec.md")).unwrap();
+    symlink(outside.join("outside.txt"), f.root.join("sec.md")).unwrap();
+    fs::remove_dir_all(f.root.join("d")).unwrap();
+    symlink(&outside, f.root.join("d")).unwrap();
+    let r = f.search("linkzebra", &["--refresh", "never"]);
+    assert!(!r.to_string().contains("루트 밖"), "{r}");
+    let hits = r["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    for hit in hits {
+        let path = hit["path"].as_str().unwrap();
+        if path.ends_with("/keep.md") {
+            assert_eq!(hit["stale"], false);
+            continue;
+        }
+        assert_eq!(hit["stale"], true, "{path}");
+        assert_eq!(hit["snippet"], "", "{path}");
+        assert_eq!(hit["line_range"], Value::Null);
+        assert_eq!(hit["byte_range"], Value::Null);
+    }
+    // auto 는 링크를 걷지 않으므로 그 둘을 뺀다.
+    let r = f.search("linkzebra", &[]);
+    assert_eq!(paths(&r).len(), 1);
+}
+
+/// manifest 의 경로가 평범한 상대 경로가 아니면(`..`·절대 경로) 쓸 수 없는 manifest 다: never 는 오류, auto 는
+/// 다시 만든다. 루트가 설정과 다른 manifest 도 그렇다.
+#[test]
+fn manifest_paths_must_be_plain_relative() {
+    let f = Fixture::new();
+    basic(&f);
+    f.index("ws");
+    let manifest_path = f.cache().join("manifest-ws.json");
+    let original = f.manifest("ws");
+    let outside = f.dir.join("outside.md");
+    fs::write(&outside, "rust 밖\n").unwrap();
+    let bad_paths = [
+        "../outside.md".to_owned(),
+        outside.to_string_lossy().into_owned(),
+    ];
+    for bad in &bad_paths {
+        let mut m = original.clone();
+        let entry = m["files"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["path"] == "rust.md")
+            .unwrap();
+        entry["path"] = Value::String(bad.clone());
+        fs::write(&manifest_path, serde_json::to_vec(&m).unwrap()).unwrap();
+        let out = f.run(&[
+            "search",
+            "rust",
+            "--corpus",
+            "t",
+            "--json",
+            "--refresh",
+            "never",
+        ]);
+        assert!(!out.status.success(), "{bad}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("평범한 상대 경로"));
+        let r = f.search("rust", &[]);
+        assert_eq!(r["refreshed"], true);
+        assert!(!r.to_string().contains("rust 밖"));
+    }
+    let mut m = f.manifest("ws");
+    m["root"] = Value::String(f.dir.to_string_lossy().into_owned());
+    fs::write(&manifest_path, serde_json::to_vec(&m).unwrap()).unwrap();
+    let out = f.run(&["search", "rust", "--corpus", "t", "--refresh", "never"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("루트가 설정과 다르다"));
+    assert_eq!(f.search("rust", &[])["refreshed"], true);
+}
+
 /// 여러 프로세스가 동시에 재색인해도 색인·manifest 짝이 맞는다.
 #[test]
 fn concurrent_reindex_keeps_the_pair() {

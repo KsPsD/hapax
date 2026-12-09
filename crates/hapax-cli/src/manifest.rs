@@ -18,6 +18,8 @@ use anyhow::{Context, Result, ensure};
 use hapax_core::analysis::hex;
 use hapax_core::corpus::{Skipped, relative_path, walk_stat};
 use serde::{Deserialize, Serialize};
+
+use crate::guard::plain_relative;
 use sha2::{Digest, Sha256};
 
 /// manifest 형식 판. 다르면 없는 것으로 본다(다시 만든다).
@@ -126,6 +128,14 @@ impl Manifest {
             path.display(),
             manifest.format
         );
+        // hit 경로는 루트 + 상대 경로다. `..`·절대 경로가 있으면 루트 밖을 가리킬 수 있다.
+        if let Some(bad) = manifest.files.iter().find(|f| !plain_relative(&f.path)) {
+            anyhow::bail!(
+                "{} 에 평범한 상대 경로가 아닌 항목 {:?} 이 있다",
+                path.display(),
+                bad.path
+            );
+        }
         Ok(Some(Loaded {
             manifest,
             sha256: hex(&Sha256::digest(&bytes)),

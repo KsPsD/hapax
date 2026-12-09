@@ -1,8 +1,6 @@
 //! 검색 한 번: 질의 분석 → TAAT BM25 → hit 마다 지금 파일로 신선도 확인·제외 규칙 다시 걸기·snippet·헤딩 경로
 //! (·explain).
 
-use std::fs;
-
 use anyhow::{Context, Result, ensure};
 use hapax_core::analysis::{Analyzer, hex};
 use hapax_core::corpus::{Filter, docid};
@@ -11,6 +9,7 @@ use hapax_core::search::{Bm25, Searcher, group_terms};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::guard::Root;
 use crate::manifest::Manifest;
 use crate::secret;
 use crate::snippet::{self, Terms};
@@ -182,6 +181,8 @@ pub fn search(
     );
     let doc_files = manifest.doc_files()?;
     let snippet_terms = Terms::new(grouped.iter().map(|q| (q.term.clone(), q.idf)));
+    // 루트 안의 정규 파일만 읽는다(링크로 바뀐 파일·폴더는 읽지 않고 stale 로 둔다).
+    let mut root = Root::new(&manifest.root).ok();
     let mut out = Vec::with_capacity(hits.len());
     for hit in hits {
         let entry = &manifest.files[doc_files[hit.doc as usize]];
@@ -195,7 +196,7 @@ pub fn search(
             continue;
         }
         let path = manifest.root.join(&entry.path);
-        let bytes = fs::read(&path).ok();
+        let bytes = root.as_mut().and_then(|r| r.read(&entry.path).ok());
         if bytes
             .as_deref()
             .is_some_and(|b| filter.excluded_by_content(std::path::Path::new(&entry.path), b))

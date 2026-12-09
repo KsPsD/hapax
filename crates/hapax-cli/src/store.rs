@@ -32,6 +32,7 @@ use hapax_core::index::{self, Builder, Index};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::guard::Root;
 use crate::manifest::{
     Counts, FileDiff, FileEntry, Loaded, MANIFEST_FORMAT, Manifest, Scan, changed, diff,
     now_rfc3339, private_dir, private_file, scan,
@@ -213,6 +214,10 @@ fn inspect(corpus: &Corpus, arm: Arm, analysis: &str, scan: &Scan) -> (Check, Op
         ));
         return (check, Some(loaded));
     }
+    if manifest.root != corpus.root() {
+        check.missing = Some("manifest 의 루트가 설정과 다르다".to_owned());
+        return (check, Some(loaded));
+    }
     match index::read_header(&corpus.index_path(arm)) {
         Ok(header) => {
             check.pair_broken = hex(&header.checksum) != manifest.index_checksum
@@ -268,13 +273,14 @@ fn touched(
         return None;
     }
     let filter = Filter::new(&corpus.config);
+    let mut root = Root::new(corpus.root()).ok()?;
     let mut out = Vec::new();
     for (i, file) in changed(scan, manifest) {
         let entry = &manifest.files[i];
         let same = match &entry.sha256 {
-            Some(expected) => {
-                fs::read(&file.path).is_ok_and(|bytes| hex(&Sha256::digest(&bytes)) == *expected)
-            }
+            Some(expected) => root
+                .read(&file.relative)
+                .is_ok_and(|bytes| hex(&Sha256::digest(&bytes)) == *expected),
             None => filter.excluded_by_dir(&entry.path),
         };
         if !same {
@@ -451,8 +457,11 @@ pub struct Collected {
 /// - 파일을 바이트로 읽어 색인된 문서의 sha256 을 남긴다.
 /// - 걷기 때 잰 (크기, mtime)을 후보마다 남긴다. 읽기 전에 잰 값이라, 읽는 사이 파일이 바뀌면 다음 질의가 낡았다고 본다.
 /// - 색인 글에서 CLI 비밀 판정([`crate::secret`])에 걸린 줄을 더 뺀다.
+/// - 루트 안의 정규 파일만 읽는다([`Root::read`]). 걷기 뒤 링크로 바뀐 것은 읽기 실패로 센다.
 pub fn collect(corpus: &Corpus, scan: &Scan) -> Result<Collected> {
     let filter = Filter::new(&corpus.config);
+    let mut root = Root::new(corpus.root())
+        .with_context(|| format!("말뭉치 루트 {} 를 열지 못했다", corpus.root().display()))?;
     let mut out = Collected {
         docs: Vec::new(),
         files: Vec::with_capacity(scan.files.len()),
@@ -474,7 +483,8 @@ pub fn collect(corpus: &Corpus, scan: &Scan) -> Result<Collected> {
         if filter.excluded_by_dir(&file.relative) {
             out.counts.excluded_by_dir += 1;
         } else {
-            match fs::read(&file.path).map(String::from_utf8) {
+            // 걷기 뒤 링크로 바뀐 파일·폴더는 읽지 않는다(읽기 실패로 센다).
+            match root.read(&file.relative).map(String::from_utf8) {
                 Err(_) => out.counts.skipped_unreadable += 1,
                 Ok(Err(_)) => out.counts.skipped_non_utf8 += 1,
                 Ok(Ok(body)) => match secret::index_text(&filter, &file.path, &body) {
