@@ -201,7 +201,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// 만든 사람만 읽고 쓰는 파일(유닉스 0600)을 연다. 이미 있으면 권한을 좁힌다. `truncate` 면 비운다.
+/// 이미 있던 파일·폴더의 권한을 좁힌 결과를 다룬다. 권한 오류(EPERM·EACCES: 소유자가 다른 경우)는 오류로 끝내지
+/// 않고 stderr 에 경고 한 줄을 남긴다. 공유 캐시는 지원하지 않지만, 좁히지 못했다는 이유만으로 검색을 막지는
+/// 않는다. 그 밖의 오류는 그대로 돌려준다.
+#[cfg(unix)]
+fn narrowed(path: &Path, mode: u32, result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            eprintln!(
+                "hapax: 경고: {} 의 권한을 {mode:o} 로 좁히지 못했다({e}). 소유자가 다른 캐시는 지원하지 않는다",
+                path.display()
+            );
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// 만든 사람만 읽고 쓰는 파일(유닉스 0600)을 연다. 이미 있으면 권한을 좁힌다(못 좁히면 경고만, [`narrowed`]).
+/// `truncate` 면 비운다.
 pub fn private_file(path: &Path, truncate: bool) -> io::Result<File> {
     let mut options = fs::OpenOptions::new();
     options
@@ -216,14 +234,18 @@ pub fn private_file(path: &Path, truncate: bool) -> io::Result<File> {
     {
         use std::os::unix::fs::PermissionsExt;
         if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            narrowed(
+                path,
+                0o600,
+                file.set_permissions(fs::Permissions::from_mode(0o600)),
+            )?;
         }
     }
     Ok(file)
 }
 
 /// 만든 사람만 들어가는 폴더(유닉스 0700)를 만든다. 없는 부모도 0700 으로 만들고, 이미 있으면 그 폴더의 권한을
-/// 좁힌다. 말뭉치 캐시에는 노트의 모든 낱말(색인)과 경로·sha256(manifest)이 있다.
+/// 좁힌다(못 좁히면 경고만, [`narrowed`]). 말뭉치 캐시에는 노트의 모든 낱말(색인)과 경로·sha256(manifest)이 있다.
 pub fn private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -233,7 +255,11 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
             .mode(0o700)
             .create(dir)?;
         if fs::metadata(dir)?.permissions().mode() & 0o777 != 0o700 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            narrowed(
+                dir,
+                0o700,
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)),
+            )?;
         }
         Ok(())
     }
@@ -397,6 +423,20 @@ pub fn rfc3339(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 권한 좁히기의 EPERM·EACCES 는 경고로 넘기고, 다른 오류는 그대로 낸다. 소유자가 다른 폴더는 테스트에서
+    /// 만들 수 없어 결과 처리만 본다.
+    #[cfg(unix)]
+    #[test]
+    fn narrowing_permission_errors_are_warnings() {
+        let p = Path::new("/캐시");
+        let eperm = io::Error::from_raw_os_error(1);
+        assert_eq!(eperm.kind(), io::ErrorKind::PermissionDenied);
+        assert!(narrowed(p, 0o700, Err(eperm)).is_ok());
+        assert!(narrowed(p, 0o600, Err(io::ErrorKind::PermissionDenied.into())).is_ok());
+        assert!(narrowed(p, 0o700, Err(io::ErrorKind::NotFound.into())).is_err());
+        assert!(narrowed(p, 0o700, Ok(())).is_ok());
+    }
 
     #[test]
     fn rfc3339_known_values() {
