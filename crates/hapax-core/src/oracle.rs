@@ -129,6 +129,8 @@ impl Oracle {
         // docid 가 다 달라 순위 순서는 전순서다(안정 정렬이 아니어도 결과가 같다).
         hits.sort_unstable_by(rank_cmp);
         hits.truncate(k);
+        // 맞은 문서가 수십만 개일 수 있다. 여러 질의의 결과를 모아 둘 때 그 용량이 남지 않게 줄인다.
+        hits.shrink_to_fit();
         Ok(hits)
     }
 }
