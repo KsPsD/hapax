@@ -400,6 +400,8 @@ fn v2_windows(
 }
 
 /// `out_dir` 에 `pool.tsv`(qid\tdocid, 섞인 순서)와 질의별 `<qid>.md` 를 쓴다. 긴 본문은 `rule` 로 발췌한다.
+/// 문서가 없는 질의(`--depth 0` 에서 추가 문서가 없는 질의)는 `<qid>.md` 를 쓰지 않는다(판정할 것이 없다).
+/// `out_dir` 이 이미 있으면 같은 이름의 파일만 덮어쓰고 다른 파일은 지우지 않는다.
 pub fn write(
     out_dir: &Path,
     pool: &BTreeMap<String, Vec<String>>,
@@ -412,7 +414,9 @@ pub fn write(
     fs::create_dir_all(out_dir)?;
     let mut table = String::new();
     for (qid, query) in topics {
-        let Some(list) = pool.get(qid) else { continue };
+        let Some(list) = pool.get(qid).filter(|list| !list.is_empty()) else {
+            continue;
+        };
         let mut page = String::new();
         writeln!(page, "# {qid}\n")?;
         writeln!(page, "질의: {query}\n")?;
@@ -460,6 +464,46 @@ mod tests {
         set.sort();
         assert_eq!(set, ["a1", "a2", "b1", "x"]);
         assert_eq!((stats.pairs, stats.extra_added), (4, 1));
+    }
+
+    #[test]
+    fn queries_without_documents_get_no_packet() {
+        let dir = std::env::temp_dir().join(format!("hapax-pool-write-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // `--depth 0 --extra` 에서 q2 에는 추가 문서가 없다.
+        let (built, stats) = build(
+            &[],
+            &["q1".into(), "q2".into()],
+            0,
+            &[("q1".into(), "d1".into())],
+            7,
+        );
+        let topics = [("q1".into(), "하나".into()), ("q2".into(), "둘".into())];
+        let docs = HashMap::from([(
+            "d1".to_owned(),
+            Doc {
+                path: "a.md",
+                text: "본문",
+            },
+        )]);
+        write(
+            &dir,
+            &built,
+            &topics,
+            &HashMap::new(),
+            &docs,
+            100,
+            Excerpt::V2,
+        )
+        .unwrap();
+        assert!(dir.join("q1.md").exists());
+        assert!(!dir.join("q2.md").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("pool.tsv")).unwrap(),
+            "q1\td1\n"
+        );
+        assert_eq!((stats.queries, stats.pairs), (2, 1));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
