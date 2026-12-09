@@ -5,9 +5,12 @@
 //!   --refresh never` 를 띄워 spawn 부터 종료까지의 벽시계와 프로세스 안 단계 시간을 잰다. `never` 는 신선도
 //!   확인(걷기·stat 대조)을 `auto` 와 똑같이 하되 낡았어도 재색인하지 않는다. 측정 중 말뭉치가 바뀌면 그 표본은
 //!   `stale` 로 세어 따로 보인다.
-//! - auto 재색인 왕복: manifest 의 후보 하나의 mtime 을 1 ns 옮겨 "파일 하나가 바뀐" 상태를 만들고(원본 노트는
-//!   건드리지 않는다) `hapax search --json --timings`(auto)를 띄운다. 재색인은 전체 재색인이라 어느 파일이
-//!   바뀌었는지와 비용이 무관하다.
+//! - auto 왕복 두 가지. 원본 노트는 건드리지 않고 manifest 의 색인된 후보 하나를 고쳐 상태를 만든다. 고칠 때는
+//!   CLI 와 같은 `.lock` 배타 잠금을 잡고 같은 원자적 쓰기를 한다.
+//!   - edit: mtime 을 1 ns 옮기고 sha256 도 바꿔 "파일 하나의 내용이 바뀐" 상태를 만든다. auto 는 전체 재색인을
+//!     한다(어느 파일이 바뀌었는지와 비용이 무관하다).
+//!   - touch: mtime 만 1 ns 옮겨 "내용이 그대로인 stat 변경"을 만든다. auto 는 그 파일만 읽어 sha256 을 확인하고
+//!     manifest 의 (크기, mtime)만 고친다.
 //!
 //! 출력은 집계 수치만이다. 질의 글·경로·snippet 은 화면에 내지 않는다. 표본 원자료(qid·시간)는 `raw` 에만 쓴다.
 
@@ -19,6 +22,7 @@ use std::process::{Command, Output};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
+use hapax_cli::manifest::{Manifest, private_file};
 use hapax_eval::stats::quantile_sorted;
 use serde::Serialize;
 use serde_json::Value;
@@ -32,6 +36,7 @@ pub struct Options<'a> {
     pub warmup: usize,
     pub passes: usize,
     pub index_runs: usize,
+    /// edit·touch 를 각각 몇 번 하나
     pub refresh_trials: usize,
     pub threads: usize,
     /// `<캐시>/corpora/<이름>/manifest-<arm>.json`
@@ -86,6 +91,8 @@ pub struct Latency {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RefreshSample {
+    /// "edit"(내용 변경 → 재색인) 또는 "touch"(stat 만 → manifest 만 고침)
+    pub kind: &'static str,
     pub wall_ms: f64,
     pub refreshed: bool,
     pub stages: BTreeMap<String, f64>,
@@ -160,6 +167,31 @@ fn stages(stderr: &[u8]) -> Result<BTreeMap<String, f64>> {
         value["total_ms"].as_f64().context("total_ms")?,
     );
     Ok(out)
+}
+
+/// manifest 의 색인된 후보 하나(`pick` 번째)를 낡게 만든다. CLI 와 같은 `.lock` 배타 잠금 아래서 같은 원자적
+/// 쓰기(임시 파일 → fsync → rename)로 다시 쓴다. `edit` 이면 sha256 도 바꿔 내용이 바뀐 것으로 보이게 한다.
+fn nudge(manifest_path: &Path, pick: usize, edit: bool) -> Result<()> {
+    let dir = manifest_path
+        .parent()
+        .context("manifest 경로에 폴더가 없다")?;
+    let lock = private_file(&dir.join(".lock"), false)?;
+    lock.lock().context("배타 잠금을 잡지 못했다")?;
+    let mut manifest = Manifest::load(manifest_path)?
+        .context("manifest 가 없다")?
+        .manifest;
+    let indexed: Vec<usize> = (0..manifest.files.len())
+        .filter(|&i| manifest.files[i].doc.is_some())
+        .collect();
+    ensure!(!indexed.is_empty(), "manifest 에 색인된 후보가 없다");
+    let entry = &mut manifest.files[indexed[pick % indexed.len()]];
+    entry.mtime_ns += 1;
+    if edit {
+        entry.sha256 = Some("0".repeat(64));
+    }
+    manifest.write(manifest_path)?;
+    lock.unlock()?;
+    Ok(())
 }
 
 fn search_args<'a>(options: &'a Options<'a>, query: &'a str, refresh: &'a str) -> Vec<&'a str> {
@@ -285,16 +317,10 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         }
     }
 
-    // 3. 파일 하나가 바뀐 뒤 auto 재색인 왕복
+    // 3. 파일 하나가 바뀐 뒤(edit) · stat 만 바뀐 뒤(touch) auto 왕복
     let mut refresh = Vec::new();
-    for trial in 0..options.refresh_trials {
-        let mut manifest: Value = serde_json::from_slice(&fs::read(&options.manifest)?)?;
-        let entry = manifest["files"]
-            .get_mut(trial % files.len().max(1))
-            .context("manifest 에 후보가 없다")?;
-        let mtime = entry["mtime_ns"].as_i64().context("mtime_ns")?;
-        entry["mtime_ns"] = Value::from(mtime + 1);
-        fs::write(&options.manifest, serde_json::to_vec(&manifest)?)?;
+    for (trial, kind) in (0..options.refresh_trials).flat_map(|t| [(t, "edit"), (t, "touch")]) {
+        nudge(&options.manifest, trial, kind == "edit")?;
         let (qid, query) = &options.topics[trial % options.topics.len()];
         let (out, wall) = spawn(
             options.bin,
@@ -308,7 +334,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             serde_json::to_writer(
                 &mut *raw,
                 &RawSample {
-                    kind: "refresh",
+                    kind,
                     corpus: options.corpus,
                     arm: options.arm,
                     pass: trial,
@@ -325,6 +351,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             raw.write_all(b"\n")?;
         }
         refresh.push(RefreshSample {
+            kind,
             wall_ms: wall,
             refreshed,
             stages: timing,
@@ -386,5 +413,59 @@ mod tests {
         assert_eq!(p.max, 20.0);
         let s = spread(&[3.0, 1.0, 2.0]);
         assert_eq!((s.median, s.min, s.max), (2.0, 1.0, 3.0));
+    }
+
+    /// edit 은 mtime 과 sha256 을, touch 는 mtime 만 바꾼다. 색인된 후보만 고르고, 다시 쓴 manifest 는 CLI 가
+    /// 그대로 읽는다(같은 형식·같은 키 순서).
+    #[test]
+    fn nudge_rewrites_one_indexed_entry() {
+        use hapax_cli::manifest::{Counts, FileEntry, MANIFEST_FORMAT};
+        let dir = std::env::temp_dir().join(format!("hapax-bench-nudge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manifest-ws.json");
+        let entry = |p: &str, doc: Option<u32>| FileEntry {
+            path: p.to_owned(),
+            size: 1,
+            mtime_ns: 100,
+            doc,
+            sha256: doc.map(|_| "a".repeat(64)),
+        };
+        let manifest = Manifest {
+            format: MANIFEST_FORMAT,
+            corpus: "t".into(),
+            arm: "ws".into(),
+            root: "/r".into(),
+            config_sha256: String::new(),
+            analysis_fingerprint: String::new(),
+            read_rules: 1,
+            secret_rules: 1,
+            index_checksum: String::new(),
+            created_at: String::new(),
+            docs: 1,
+            counts: Counts::default(),
+            files: vec![entry("excluded.md", None), entry("a.md", Some(0))],
+        };
+        manifest.write(&path).unwrap();
+        nudge(&path, 0, false).unwrap();
+        let touched = Manifest::load(&path).unwrap().unwrap().manifest;
+        assert_eq!(touched.files[0], manifest.files[0]);
+        assert_eq!(touched.files[1].mtime_ns, 101);
+        assert_eq!(touched.files[1].sha256, manifest.files[1].sha256);
+        nudge(&path, 0, true).unwrap();
+        let edited = Manifest::load(&path).unwrap().unwrap().manifest;
+        assert_eq!(edited.files[1].mtime_ns, 102);
+        assert_eq!(
+            edited.files[1].sha256.as_deref(),
+            Some("0".repeat(64).as_str())
+        );
+        assert!(dir.join(".lock").exists());
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

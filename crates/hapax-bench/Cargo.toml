@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 hapax-eval = { path = "../hapax-eval" }
 hapax-core = { path = "../hapax-core", features = ["clap"] }
+hapax-cli = { path = "../hapax-cli" }
 flate2 = "1"
 libc = "0.2"
 rayon = "1"

@@ -394,7 +394,7 @@ enum Command {
         /// `hapax index` 를 돌리는 횟수
         #[arg(long, default_value_t = 3)]
         index_runs: usize,
-        /// manifest 의 후보 하나를 낡게 하고 auto 로 검색하는 횟수
+        /// manifest 의 후보 하나를 낡게 하고 auto 로 검색하는 횟수(edit·touch 각각)
         #[arg(long, default_value_t = 1)]
         refresh_trials: usize,
         #[arg(long, default_value_t = 4)]
