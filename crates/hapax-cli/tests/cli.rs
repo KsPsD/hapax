@@ -1461,3 +1461,348 @@ fn status_reports_each_arm() {
     assert!(human.contains("ws: 낡음: 추가 1"), "{human}");
     assert!(human.contains("m: 색인 없음"), "{human}");
 }
+
+/// manifest 에서 만든 시각을 뺀 것. 병합과 전체 재색인의 manifest 를 견줄 때 쓴다.
+fn manifest_without_time(f: &Fixture, arm: &str) -> Value {
+    let mut manifest = f.manifest(arm);
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("created_at")
+        .unwrap();
+    manifest
+}
+
+/// 병합한 색인·manifest 가 `hapax index --full` 로 다시 만든 것과 같다(manifest 는 만든 시각만 다르다).
+fn assert_same_as_full(f: &Fixture, arm: &str, what: &str) {
+    let merged = f.index_bytes(arm);
+    let manifest = manifest_without_time(f, arm);
+    let out = f.ok(&["index", "--corpus", "t", "--arm", arm, "--full", "--json"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["refresh_kind"], "full", "{what}");
+    assert!(
+        merged == f.index_bytes(arm),
+        "{arm} {what}: 색인 바이트가 다르다"
+    );
+    assert_eq!(manifest, manifest_without_time(f, arm), "{arm} {what}");
+    assert!(f.pair_matches(arm));
+}
+
+/// 파일 수정(새 낱말·사라지는 낱말)·추가·삭제·이름 바꾸기·내용 제외로 빠지기·다시 들어오기·touch 와 수정 섞기를
+/// 차례로 하고, 매번 auto 가 병합하며 그 결과가 전체 재색인과 바이트로 같은지 본다(두 arm).
+/// 이름 붙은 편집 하나(말뭉치 사본을 고친다).
+type Step<'a> = (&'a str, Box<dyn Fn(&Fixture) + 'a>);
+
+#[test]
+fn edits_merge_to_the_same_bytes_as_a_full_rebuild() {
+    let f = Fixture::new();
+    basic(&f);
+    f.config(&["skip/"], &["acmecorp"]);
+    f.write("skip/x.md", "제외 폴더 rust\n");
+    f.write("bad.md", [0xC0u8, 0xFF, b'\n']);
+    f.write("z-last.md", "마지막 파일 rust 엔진\n");
+    for arm in ["ws", "m"] {
+        let first = f.search("rust", &["--arm", arm]);
+        assert_eq!(first["refresh_kind"], "full", "{arm}");
+        assert_eq!(
+            f.search("rust", &["--arm", arm])["refresh_kind"],
+            Value::Null
+        );
+    }
+    let later =
+        |path: &Path| fs::metadata(path).unwrap().modified().unwrap() + Duration::from_secs(7);
+    let steps: Vec<Step> = vec![
+        (
+            "수정",
+            Box::new(|f: &Fixture| {
+                f.write(
+                    "rust.md",
+                    "# Rust\n\nRust 엔진에 새낱말 zebra 를 더했다. BM25 는 뺐다.\n",
+                )
+            }),
+        ),
+        (
+            "추가",
+            Box::new(|f: &Fixture| f.write("a/new.md", "새 노트 zebra rust 형태소\n")),
+        ),
+        (
+            "삭제",
+            Box::new(|f: &Fixture| fs::remove_file(f.root.join("a/korean.md")).unwrap()),
+        ),
+        (
+            "이름 바꾸기",
+            Box::new(|f: &Fixture| {
+                fs::rename(f.root.join("a/new.md"), f.root.join("b-renamed.md")).unwrap()
+            }),
+        ),
+        (
+            "내용 제외",
+            Box::new(|f: &Fixture| f.write("z-last.md", "이제 acmecorp 문서다\n")),
+        ),
+        (
+            "다시 포함",
+            Box::new(|f: &Fixture| f.write("z-last.md", "다시 들어온 마지막 rust\n")),
+        ),
+        (
+            "UTF-8 로 고침",
+            Box::new(|f: &Fixture| f.write("bad.md", "이제 읽힌다 rust\n")),
+        ),
+        (
+            "touch 와 수정",
+            Box::new(move |f: &Fixture| {
+                let path = f.root.join("a/b/deep.md");
+                set_mtime(&path, later(&path));
+                f.write("empty.md", "빈 파일에 글 rust\n");
+            }),
+        ),
+        (
+            "첫·마지막 파일 수정",
+            Box::new(|f: &Fixture| {
+                f.write("a/b/deep.md", "## 깊은 곳\n고친 tantivy rust\n");
+                f.write("z-last.md", "마지막을 또 고쳤다\n");
+            }),
+        ),
+        (
+            "모두 삭제",
+            Box::new(|f: &Fixture| {
+                for name in [
+                    "rust.md",
+                    "a/b/deep.md",
+                    "b-renamed.md",
+                    "z-last.md",
+                    "bad.md",
+                    "empty.md",
+                ] {
+                    fs::remove_file(f.root.join(name)).unwrap();
+                }
+            }),
+        ),
+        (
+            "빈 말뭉치에 추가",
+            Box::new(|f: &Fixture| f.write("again.md", "다시 rust\n")),
+        ),
+    ];
+    for (what, step) in &steps {
+        step(&f);
+        for arm in ["ws", "m"] {
+            let out = f.ok(&["search", "rust", "--corpus", "t", "--json", "--arm", arm]);
+            let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(r["refresh_kind"], "merge", "{arm} {what}");
+            assert_eq!(r["refreshed"], true, "{arm} {what}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("병합, 분석"), "{arm} {what}: {stderr}");
+            assert_same_as_full(&f, arm, what);
+        }
+    }
+}
+
+/// `refresh_kind`: 처음 full, 최신이면 null, touch 면 touch, never 는 늘 null. `hapax index` 는 쓸 수 있으면
+/// 병합하고 `--full` 이면 전체 재색인한다.
+#[test]
+fn refresh_kind_and_index_full() {
+    let f = Fixture::new();
+    basic(&f);
+    assert_eq!(f.search("rust", &[])["refresh_kind"], "full");
+    assert_eq!(f.search("rust", &[])["refresh_kind"], Value::Null);
+    let path = f.root.join("rust.md");
+    set_mtime(
+        &path,
+        fs::metadata(&path).unwrap().modified().unwrap() + Duration::from_secs(3),
+    );
+    assert_eq!(
+        f.search("rust", &["--refresh", "never"])["refresh_kind"],
+        Value::Null
+    );
+    let r = f.search("rust", &[]);
+    assert_eq!(
+        (r["refresh_kind"].clone(), r["refreshed"].clone()),
+        ("touch".into(), false.into())
+    );
+    f.write("rust.md", "바뀐 rust\n");
+    assert_eq!(
+        f.search("rust", &["--refresh", "never"])["refresh_kind"],
+        Value::Null
+    );
+    assert_eq!(f.search("rust", &[])["refresh_kind"], "merge");
+
+    let index = |extra: &[&str]| -> Value {
+        let mut args = vec!["index", "--corpus", "t", "--json"];
+        args.extend_from_slice(extra);
+        serde_json::from_slice(&f.ok(&args).stdout).unwrap()
+    };
+    let merged = index(&[]);
+    assert_eq!(merged["refresh_kind"], "merge");
+    assert_eq!(merged["analyzed"], 0, "바뀐 파일이 없으면 분석하지 않는다");
+    assert_eq!(merged["fallback"], Value::Null);
+    f.write("new.md", "새 파일\n");
+    let merged = index(&[]);
+    assert_eq!(
+        (merged["refresh_kind"].clone(), merged["analyzed"].clone()),
+        ("merge".into(), 1.into())
+    );
+    let full = index(&["--full"]);
+    assert_eq!(
+        (full["refresh_kind"].clone(), full["analyzed"].clone()),
+        ("full".into(), 5.into())
+    );
+    assert_eq!(full["snapshot"].as_str().unwrap().len(), 16);
+    // 사람용 출력도 어느 쪽인지 말한다.
+    let out = f.ok(&["index", "--corpus", "t"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("병합(분석 0)"));
+    let out = f.ok(&["index", "--corpus", "t", "--full"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("전체 ·"));
+}
+
+/// 옛 manifest(형식 판 1)는 쓸 수 없는 것으로 보고 한 번 전체 재색인한다.
+#[test]
+fn old_manifest_format_forces_a_full_rebuild() {
+    let f = Fixture::new();
+    basic(&f);
+    f.index("ws");
+    let path = f.cache().join("manifest-ws.json");
+    let mut manifest = f.manifest("ws");
+    manifest["format"] = 1.into();
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let out = f.run(&["search", "rust", "--corpus", "t", "--refresh", "never"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("형식 판 1"));
+    // status 는 "색인 없음" 대신 쓸 수 없는 까닭을 보인다.
+    let human = String::from_utf8(f.ok(&["status", "--corpus", "t"]).stdout).unwrap();
+    assert!(
+        human.contains("ws: 쓸 수 없음: manifest 를 쓸 수 없다"),
+        "{human}"
+    );
+    assert!(human.contains("형식 판 1"), "{human}");
+    assert!(human.contains("m: 색인 없음"), "{human}");
+    let r = f.search("rust", &[]);
+    assert_eq!(r["refresh_kind"], "full");
+    assert_eq!(f.manifest("ws")["format"], 2);
+    f.write("rust.md", "바뀐 rust\n");
+    assert_eq!(f.search("rust", &[])["refresh_kind"], "merge");
+    // 색인 파일만 남고 manifest 가 없어도 "색인 없음"이 아니라 그 까닭을 보인다.
+    fs::remove_file(&path).unwrap();
+    let human = String::from_utf8(f.ok(&["status", "--corpus", "t"]).stdout).unwrap();
+    assert!(
+        human.contains("ws: 쓸 수 없음: manifest 가 없다(색인 파일만 있다)"),
+        "{human}"
+    );
+}
+
+/// 이전 색인 본문이 깨졌으면(헤더 체크섬 칸은 manifest 와 짝이라 쓸 수 있어 보인다) 병합이 실패하고 같은 잠금 아래서
+/// 전체 재색인으로 넘어간다. 결과는 전체 재색인과 같다.
+#[test]
+fn broken_base_falls_back_to_a_full_rebuild() {
+    let f = Fixture::new();
+    basic(&f);
+    f.index("ws");
+    let mut bytes = f.index_bytes("ws");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+    fs::write(f.cache().join("index-ws.idx"), bytes).unwrap();
+    f.write("rust.md", "바뀐 rust\n");
+    let out = f.ok(&["search", "rust", "--corpus", "t", "--json"]);
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["refresh_kind"], "full");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("병합하지 못해 전체 재색인한다"), "{stderr}");
+    assert!(stderr.contains("체크섬"), "{stderr}");
+    assert_same_as_full(&f, "ws", "깨진 이전 색인");
+
+    // `hapax index` 도 같은 길로 넘어가고 그 이유를 결과에 싣는다.
+    let mut bytes = f.index_bytes("ws");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+    fs::write(f.cache().join("index-ws.idx"), bytes).unwrap();
+    let out = f.ok(&["index", "--corpus", "t", "--json"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["refresh_kind"], "full");
+    assert!(report["fallback"].as_str().unwrap().contains("체크섬"));
+}
+
+/// 리뷰 재현(E1·E2): 크기·mtime 에 드러나지 않는 변경 — 같은 길이로 고치고 mtime 을 되돌린 파일, 읽기 권한을 없앤
+/// 파일 — 은 `auto` 병합이 읽지 않아 놓친다. 그 hit 는 stale 이고 stderr 가 `hapax index` 를 안내한다. `hapax index` 는
+/// 모든 파일을 읽어 내용으로 견주므로 `--full` 과 같은 바이트·manifest 를 만든다(두 arm).
+#[cfg(unix)]
+#[test]
+fn index_merges_by_content_even_when_stat_hides_the_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    basic(&f);
+    f.config(&["a/b/"], &[]);
+    f.write("same.md", "rust alpha\n");
+    f.write("locked.md", "rust 잠긴 파일\n");
+    for arm in ["ws", "m"] {
+        f.index(arm);
+    }
+    // E2: 같은 길이로 고치고 mtime 을 되돌린다.
+    let same = f.root.join("same.md");
+    let mtime = fs::metadata(&same).unwrap().modified().unwrap();
+    f.write("same.md", "rust omega\n");
+    set_mtime(&same, mtime);
+    // E1: 바뀌지 않은 파일의 읽기 권한을 없앤다(mtime 은 그대로다). root 로 돌면 권한이 막지 않는다.
+    let locked = f.root.join("locked.md");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked = fs::read(&locked).is_err();
+    // 다른 파일 하나를 고쳐 auto 가 병합하게 한다.
+    f.write("rust.md", "# Rust\n\n고친 rust 파일\n");
+    for arm in ["ws", "m"] {
+        let out = f.ok(&["search", "omega", "--corpus", "t", "--json", "--arm", arm]);
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["refresh_kind"], "merge", "{arm}");
+        assert!(
+            paths(&r).is_empty(),
+            "{arm}: auto 는 stat 이 같은 파일을 읽지 않는다"
+        );
+        let out = f.ok(&["search", "alpha", "--corpus", "t", "--json", "--arm", arm]);
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let hit = r["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["path"].as_str().unwrap().ends_with("/same.md"))
+            .unwrap();
+        assert_eq!(hit["stale"], true, "{arm}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|l| l.contains(&format!("`hapax index --corpus t --arm {arm}`")))
+                .count(),
+            1,
+            "{arm}: 응답당 한 줄 — {stderr}"
+        );
+
+        let out = f.ok(&["index", "--corpus", "t", "--arm", arm, "--json"]);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["refresh_kind"], "merge", "{arm}");
+        assert_eq!(
+            report["analyzed"], 1,
+            "{arm}: 내용이 바뀐 same.md 만 분석한다"
+        );
+        assert_eq!(
+            report["read_files"].as_u64().unwrap() + 1,
+            report["files"].as_u64().unwrap(),
+            "{arm}: 제외 폴더(a/b/deep.md) 밖의 모든 후보를 읽는다"
+        );
+        assert_eq!(
+            report["counts"]["skipped_unreadable"],
+            usize::from(blocked),
+            "{arm}"
+        );
+        assert_same_as_full(&f, arm, "stat 에 드러나지 않는 변경");
+        let out = f.ok(&["search", "omega", "--corpus", "t", "--json", "--arm", arm]);
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(paths(&r).len(), 1, "{arm}");
+        assert_eq!(r["hits"][0]["stale"], false, "{arm}");
+        assert!(out.stderr.is_empty(), "{arm}");
+    }
+    // 바뀐 것이 없어도 `hapax index` 는 모두 읽고, 분석은 하지 않는다.
+    let out = f.ok(&["index", "--corpus", "t", "--json"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (report["refresh_kind"].clone(), report["analyzed"].clone()),
+        ("merge".into(), 0.into())
+    );
+    assert_same_as_full(&f, "ws", "바뀐 것 없음");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+}

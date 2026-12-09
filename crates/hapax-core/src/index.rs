@@ -2,8 +2,12 @@
 //!
 //! 빌드는 분석 → 단어별 `HashMap` 누적(docid 간격·tf·위치 간격을 곧바로 VByte 로) → 단어 정렬 →
 //! `fst::Map`(단어 → 포스팅 항목 오프셋) → 불변 파일 하나다. 입력은 순서가 정해진 `(외부 id, 글)` 열이고
-//! docid 는 그 순번(0부터)이다. 파일은 임시 이름으로 쓰고 fsync 한 뒤 rename 한다(전체 재색인 후 원자 교체).
+//! docid 는 그 순번(0부터)이다. 파일은 임시 이름으로 쓰고 fsync 한 뒤 rename 한다(재색인 후 원자 교체).
 //! 같은 입력이면 같은 바이트가 나온다(단어 순서는 바이트 사전순, 해시 순서는 출력에 새지 않는다).
+//!
+//! **병합 빌드**([`Builder::with_base`]): 이전 색인을 바탕으로 최종 문서 열에서 바뀌지 않은 문서는 이전 포스팅을
+//! 옮기고([`Doc::Base`]) 바뀐 문서만 분석한다([`Doc::New`]). 결과 바이트는 같은 최종 열을 전체 빌드한 바이트와
+//! 같다(말뭉치 fingerprint 를 같게 주면). 방법은 `merge` 모듈 문서에 있다.
 //!
 //! # 파일 배치 (판 1, 정수는 모두 little-endian)
 //!
@@ -14,7 +18,8 @@
 //!   40  u32  형식 판(1)
 //!   44  u8   arm(0 ws, 1 m) · [3] 0
 //!   48  [32] 분석 fingerprint(분석기 규칙·의존성 판·탐침 출력의 sha256)
-//!   80  [32] 말뭉치 fingerprint(입력 열의 sha256: 문서마다 u64 id 길이 ‖ id ‖ u64 글 길이 ‖ 글)
+//!   80  [32] 말뭉치 fingerprint. 기본은 입력 열의 sha256(문서마다 u64 id 길이 ‖ id ‖ u64 글 길이 ‖ 글)이고,
+//!            [`Builder::with_corpus_fingerprint`] 로 바깥 값을 줄 수 있다(정의는 준 쪽이 진다)
 //!   112 u32  N(문서 수) · u32 단어 수 · u64 총 토큰 수(Σ dl)
 //!   128 구역 5개의 (u64 오프셋, u64 길이): 사전, 포스팅, 문서 길이, id 오프셋, id
 //! 사전       fst::Map — 단어(UTF-8 바이트) → 포스팅 구역 안 항목 오프셋
@@ -61,6 +66,8 @@ use sha2::{Digest, Sha256};
 
 use crate::analysis::{Analyzer, Arm, Token, hex};
 use crate::vbyte;
+
+mod merge;
 
 pub const MAGIC: [u8; 8] = *b"HAPAXIDX";
 pub const FORMAT_VERSION: u32 = 1;
@@ -164,15 +171,6 @@ struct TermAcc {
     positions: Vec<u8>,
 }
 
-impl TermAcc {
-    fn entry_len(&self) -> usize {
-        vbyte::encoded_len(self.df)
-            + vbyte::encoded_len(self.docs.len() as u32)
-            + self.docs.len()
-            + self.positions.len()
-    }
-}
-
 /// 빌드 시간.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct BuildTimes {
@@ -182,8 +180,11 @@ pub struct BuildTimes {
     pub accumulate_secs: f64,
     /// 빌드 전체(분석·누적, 쓰기 제외)
     pub build_secs: f64,
-    /// 정렬·fst·쓰기·fsync
+    /// 정렬·fst·쓰기·fsync(병합이면 병합도 든다)
     pub write_secs: f64,
+    /// 병합 빌더([`Builder::with_base`])에서 이전 포스팅과 새 포스팅을 단어마다 합쳐 다시 부호화하고 사전을 만든
+    /// 시간. `write_secs` 의 일부다. 병합이 아니면 0.
+    pub merge_secs: f64,
 }
 
 /// 구역별 바이트 수.
@@ -220,11 +221,46 @@ pub struct BuildStats {
     pub bytes: SectionBytes,
 }
 
+/// 최종 문서 열의 한 칸([`Builder::add_docs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Doc<I, T> {
+    /// 이전 색인([`Builder::with_base`])의 문서를 그대로 쓴다: 그 색인 안 docid. 외부 id·길이·포스팅·위치를 이전
+    /// 색인에서 가져오고 글은 다시 분석하지 않는다. 같은 글이었다고 부르는 쪽이 보증한다.
+    Base(u32),
+    /// 새로 분석할 문서: (외부 id, 글).
+    New(I, T),
+}
+
+/// 헤더의 말뭉치 fingerprint 를 어떻게 정하나.
+enum CorpusFingerprint {
+    /// 기본: 더한 입력 열의 sha256(문서마다 u64 id 길이 ‖ id ‖ u64 글 길이 ‖ 글).
+    Input(Sha256),
+    /// 바깥에서 받은 값([`Builder::with_corpus_fingerprint`]).
+    Given([u8; 32]),
+}
+
+/// 병합의 바탕이 되는 이전 색인.
+struct Base<'a> {
+    index: &'a Index,
+    /// 이전 docid → 새 docid. 최종 열에 없는 문서는 [`DROPPED`].
+    remap: Vec<u32>,
+    /// 마지막으로 이은 이전 docid. 이전 문서는 docid 가 엄격히 늘어나는 순서로만 잇는다.
+    last: Option<u32>,
+}
+
+/// [`Base::remap`] 에서 최종 열에 없는 이전 문서.
+const DROPPED: u32 = u32::MAX;
+
 /// 색인 빌더. 문서를 입력 순서대로 받고, 끝나면 파일 하나로 쓴다.
+///
+/// 이전 색인을 바탕으로 줄 수 있다([`Builder::with_base`]). 그러면 최종 문서 열에서 바뀌지 않은 문서는 이전 색인의
+/// 포스팅을 그대로 옮기고([`Doc::Base`]) 바뀐 문서만 분석한다([`Doc::New`]). 쓴 바이트는 같은 최종 문서 열을 모두
+/// 새로 분석해 만든 바이트와 같다(말뭉치 fingerprint 를 같게 주면).
 pub struct Builder<'a> {
     analyzer: &'a Analyzer,
     analysis: [u8; 32],
-    corpus: Sha256,
+    corpus: CorpusFingerprint,
+    base: Option<Base<'a>>,
     /// 단어 → `accs` 번호(처음 나온 순서)
     term_ids: HashMap<String, u32>,
     accs: Vec<TermAcc>,
@@ -249,7 +285,8 @@ impl<'a> Builder<'a> {
         Ok(Self {
             analyzer,
             analysis: analyzer.fingerprint()?,
-            corpus: Sha256::new(),
+            corpus: CorpusFingerprint::Input(Sha256::new()),
+            base: None,
             term_ids: HashMap::new(),
             accs: Vec::new(),
             postings: 0,
@@ -272,9 +309,50 @@ impl<'a> Builder<'a> {
         self
     }
 
-    /// 지금까지 더한 입력 열의 말뭉치 fingerprint(헤더에 들어갈 값). 쓰기 전에 입력을 대조할 때 쓴다.
+    /// 헤더의 말뭉치 fingerprint 를 바깥에서 준다. 기본(주지 않으면)은 더한 입력 열 (id, 글)의 sha256 이다.
+    /// 값을 주면 글을 해시하지 않는다. 무엇을 넣었는지는 부르는 쪽이 정의하고 책임진다.
+    pub fn with_corpus_fingerprint(mut self, fingerprint: [u8; 32]) -> Self {
+        self.corpus = CorpusFingerprint::Given(fingerprint);
+        self
+    }
+
+    /// 이전 색인 `base` 를 바탕으로 쓴다. 그 뒤 [`Builder::add_docs`] 의 [`Doc::Base`] 로 이전 문서를 이을 수 있다.
+    ///
+    /// - `base` 는 이 분석기로 만든 색인이어야 한다(arm·분석 fingerprint 가 같다).
+    /// - 이전 문서의 글은 다시 읽지 않으므로 기본 말뭉치 fingerprint 를 셀 수 없다. 그래서 `corpus_fingerprint` 를
+    ///   함께 받는다([`Builder::with_corpus_fingerprint`] 와 같다).
+    /// - 쓸 때 이전 사전을 단어 순서로 훑으며 단어마다 이전 포스팅(최종 열에 없는 문서를 빼고 docid 를 새 순번으로
+    ///   바꾼 것)과 새 문서의 포스팅을 docid 순서로 합쳐 같은 형식으로 다시 부호화한다. 위치 바이트는 문서마다 그대로
+    ///   옮긴다. 이전 색인 전체를 풀어 올리지 않는다.
+    pub fn with_base(mut self, base: &'a Index, corpus_fingerprint: [u8; 32]) -> Result<Self> {
+        ensure!(self.base.is_none(), "이전 색인은 하나만 줄 수 있다");
+        ensure!(
+            base.arm() == self.analyzer.arm(),
+            "이전 색인의 arm 이 {} 다({} 를 기대했다)",
+            base.arm().name(),
+            self.analyzer.arm().name()
+        );
+        ensure!(
+            base.header().analysis == self.analysis,
+            "이전 색인의 분석 fingerprint {} 가 지금 분석기 {} 와 다르다 — 병합할 수 없다",
+            hex(&base.header().analysis),
+            hex(&self.analysis)
+        );
+        self.base = Some(Base {
+            index: base,
+            remap: vec![DROPPED; base.num_docs() as usize],
+            last: None,
+        });
+        Ok(self.with_corpus_fingerprint(corpus_fingerprint))
+    }
+
+    /// 헤더에 들어갈 말뭉치 fingerprint. 바깥에서 줬으면 그 값이고, 아니면 지금까지 더한 입력 열의 sha256 이다.
+    /// 쓰기 전에 입력을 대조할 때 쓴다.
     pub fn corpus_fingerprint(&self) -> [u8; 32] {
-        self.corpus.clone().finalize().into()
+        match &self.corpus {
+            CorpusFingerprint::Input(hasher) => hasher.clone().finalize().into(),
+            CorpusFingerprint::Given(fingerprint) => *fingerprint,
+        }
     }
 
     fn ensure_clean(&self) -> Result<()> {
@@ -296,7 +374,32 @@ impl<'a> Builder<'a> {
         T: AsRef<str> + Sync,
     {
         self.ensure_clean()?;
-        self.guarded(|builder| builder.add_docs(docs))
+        self.guarded(|builder| {
+            builder.add_items(docs.len(), |i| {
+                let (id, text) = &docs[i];
+                Item::New(id.as_ref(), text.as_ref())
+            })
+        })
+    }
+
+    /// 최종 문서 열을 순서대로 더한다. [`Doc::New`] 는 [`Builder::add`] 처럼 분석하고(배치·스레드도 같다),
+    /// [`Doc::Base`] 는 이전 색인의 문서를 그대로 잇는다([`Builder::with_base`] 가 있어야 한다).
+    ///
+    /// 이전 문서는 이전 docid 가 엄격히 늘어나는 순서로 이어야 한다(여러 번 부르면 부른 것들을 이어서 본다).
+    /// 그래야 단어마다 이전 포스팅의 순서를 그대로 두고 합칠 수 있다. 지키지 않거나 범위 밖이면 오류이고, 빌더는
+    /// 오염으로 남는다.
+    pub fn add_docs<I, T>(&mut self, docs: &[Doc<I, T>]) -> Result<()>
+    where
+        I: AsRef<str> + Sync,
+        T: AsRef<str> + Sync,
+    {
+        self.ensure_clean()?;
+        self.guarded(|builder| {
+            builder.add_items(docs.len(), |i| match &docs[i] {
+                Doc::Base(doc) => Item::Base(*doc),
+                Doc::New(id, text) => Item::New(id.as_ref(), text.as_ref()),
+            })
+        })
     }
 
     /// `f` 가 끝까지 가야 오염 표지가 원래대로 돌아간다. 오류든 panic 이든 도중에 나가면 오염으로 남는다.
@@ -307,23 +410,32 @@ impl<'a> Builder<'a> {
         Ok(result)
     }
 
-    fn add_docs<I, T>(&mut self, docs: &[(I, T)]) -> Result<()>
-    where
-        I: AsRef<str> + Sync,
-        T: AsRef<str> + Sync,
-    {
+    /// 최종 문서 열 `0..count` 를 순서대로 더한다. 새 글만 모아 글 바이트 배치로 나눠 분석(`threads` 스레드)하고,
+    /// 이 스레드는 열 순서대로 이전 문서를 잇거나 분석된 토큰을 누적한다. 배치 경계는 순서를 바꾸지 않는다.
+    fn add_items<'d>(
+        &mut self,
+        count: usize,
+        item: impl Fn(usize) -> Item<'d> + Sync,
+    ) -> Result<()> {
         let start = Instant::now();
         let analyzer = self.analyzer;
         let threads = self.threads;
-        let batches = batches(docs.iter().map(|(_, t)| t.as_ref().len()), self.batch_bytes);
+        let item = &item;
+        let text = |i: usize| match item(i) {
+            Item::New(_, text) => text,
+            Item::Base(_) => "",
+        };
+        let news: Vec<usize> = (0..count)
+            .filter(|&i| matches!(item(i), Item::New(..)))
+            .collect();
+        let batches = batches(news.iter().map(|&i| text(i).len()), self.batch_bytes);
         let result = thread::scope(|scope| -> Result<f64> {
             let (sender, receiver) = mpsc::sync_channel::<Result<Vec<Vec<Token>>>>(1);
-            let ranges = &batches;
+            let (ranges, news) = (&batches, &news);
             let producer = scope.spawn(move || {
                 let mut busy = 0.0;
                 for range in ranges {
-                    let batch = &docs[range.clone()];
-                    let texts: Vec<&str> = batch.iter().map(|(_, t)| t.as_ref()).collect();
+                    let texts: Vec<&str> = news[range.clone()].iter().map(|&i| text(i)).collect();
                     let started = Instant::now();
                     let analyzed = analyzer.tokens_batch(&texts, threads);
                     busy += started.elapsed().as_secs_f64();
@@ -334,18 +446,31 @@ impl<'a> Builder<'a> {
                 }
                 busy
             });
-            let mut accumulate = 0.0;
-            for range in &batches {
-                let batch = &docs[range.clone()];
-                let tokens = receiver
-                    .recv()
-                    .map_err(|_| anyhow!("분석 스레드가 일찍 끝났다"))??;
-                let started = Instant::now();
-                for ((id, text), tokens) in batch.iter().zip(&tokens) {
-                    self.add_tokens(id.as_ref(), text.as_ref(), tokens)?;
+            let started = Instant::now();
+            let mut waited = 0.0;
+            let mut pending = Vec::new().into_iter();
+            for i in 0..count {
+                match item(i) {
+                    Item::Base(doc) => self.keep(doc)?,
+                    Item::New(id, text) => {
+                        let tokens = match pending.next() {
+                            Some(tokens) => tokens,
+                            None => {
+                                let wait = Instant::now();
+                                let batch: Vec<Vec<Token>> = receiver
+                                    .recv()
+                                    .map_err(|_| anyhow!("분석 스레드가 일찍 끝났다"))??;
+                                waited += wait.elapsed().as_secs_f64();
+                                pending = batch.into_iter();
+                                pending.next().context("분석 배치가 비었다")?
+                            }
+                        };
+                        self.add_tokens(id, text, &tokens)?;
+                    }
                 }
-                accumulate += started.elapsed().as_secs_f64();
             }
+            ensure!(pending.next().is_none(), "분석 배치에 토큰 열이 남았다");
+            let accumulate = started.elapsed().as_secs_f64() - waited;
             drop(receiver);
             let analyze = producer
                 .join()
@@ -358,21 +483,60 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// 이전 색인의 문서 `old` 를 다음 docid 로 잇는다: id·길이를 옮기고 이전 → 새 docid 를 적는다. 포스팅은 쓸 때
+    /// 옮긴다.
+    fn keep(&mut self, old: u32) -> Result<()> {
+        let doc = self.next_doc()?;
+        let base = self
+            .base
+            .as_mut()
+            .context("이전 색인(with_base) 없이 Doc::Base 를 더할 수 없다")?;
+        let index: &'a Index = base.index;
+        ensure!(
+            old < index.num_docs(),
+            "이전 docid {old} 가 이전 색인의 N {} 을 넘는다",
+            index.num_docs()
+        );
+        ensure!(
+            base.last.is_none_or(|last| old > last),
+            "이전 문서는 docid 가 엄격히 늘어나는 순서로 이어야 한다({:?} 뒤에 {old})",
+            base.last
+        );
+        let id = index.external_id(old)?;
+        let dl = index.dl(old);
+        let offset =
+            u32::try_from(self.ids.len() + id.len()).context("id 구역이 4 GiB 를 넘는다")?;
+        base.remap[old as usize] = doc;
+        base.last = Some(old);
+        self.ids.extend_from_slice(id.as_bytes());
+        self.id_offsets.push(offset);
+        self.doc_lens.push(dl);
+        self.total_tokens += u64::from(dl);
+        Ok(())
+    }
+
+    /// 다음 문서의 docid(지금까지 더한 문서 수).
+    fn next_doc(&self) -> Result<u32> {
+        u32::try_from(self.doc_lens.len())
+            .ok()
+            .filter(|&d| d < MAX_DOCS)
+            .context("문서가 2^31 개를 넘는다")
+    }
+
     /// 문서 하나를 더한다. 도중에 실패하면(앞 단어의 포스팅은 이미 들어갔다) 빌더가 오염으로 남는다.
     fn add_tokens(&mut self, id: &str, text: &str, tokens: &[Token]) -> Result<()> {
         self.guarded(|builder| builder.add_tokens_unguarded(id, text, tokens))
     }
 
     fn add_tokens_unguarded(&mut self, id: &str, text: &str, tokens: &[Token]) -> Result<()> {
-        let doc = u32::try_from(self.doc_lens.len())
-            .ok()
-            .filter(|&d| d < MAX_DOCS)
-            .context("문서가 2^31 개를 넘는다")?;
+        let doc = self.next_doc()?;
         let dl = u32::try_from(tokens.len()).context("문서 하나의 토큰이 2^32 개를 넘는다")?;
-        self.corpus.update((id.len() as u64).to_le_bytes());
-        self.corpus.update(id.as_bytes());
-        self.corpus.update((text.len() as u64).to_le_bytes());
-        self.corpus.update(text.as_bytes());
+        if let CorpusFingerprint::Input(corpus) = &mut self.corpus {
+            corpus.update((id.len() as u64).to_le_bytes());
+            corpus.update(id.as_bytes());
+            corpus.update((text.len() as u64).to_le_bytes());
+            corpus.update(text.as_bytes());
+        }
         self.ids.extend_from_slice(id.as_bytes());
         self.id_offsets
             .push(u32::try_from(self.ids.len()).context("id 구역이 4 GiB 를 넘는다")?);
@@ -504,41 +668,36 @@ impl<'a> Builder<'a> {
         Ok((cursor.into_inner(), stats))
     }
 
-    fn write_to<W: Write + Seek>(self, out: &mut W) -> Result<BuildStats> {
+    fn write_to<W: Write + Seek>(mut self, out: &mut W) -> Result<BuildStats> {
         let start = Instant::now();
         let docs = self.doc_lens.len() as u32;
-        let mut accs: Vec<Option<TermAcc>> = self.accs.into_iter().map(Some).collect();
-        let mut terms: Vec<(String, TermAcc)> = self
-            .term_ids
+        let mut accs: Vec<Option<TermAcc>> = std::mem::take(&mut self.accs)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut terms: Vec<(String, TermAcc)> = std::mem::take(&mut self.term_ids)
             .into_iter()
             .map(|(term, id)| (term, accs[id as usize].take().expect("번호는 하나씩")))
             .collect();
         drop(accs);
         terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let term_count = u32::try_from(terms.len()).context("단어가 2^32 개를 넘는다")?;
 
-        let mut fst_builder = fst::MapBuilder::memory();
-        let mut offset = 0u64;
-        let mut heads = 0u64;
-        let mut doc_blocks = 0u64;
-        let mut position_blocks = 0u64;
-        for (term, acc) in &terms {
-            fst_builder
-                .insert(term.as_bytes(), offset)
-                .map_err(|e| anyhow!("fst 사전: {e}"))?;
-            offset += acc.entry_len() as u64;
-            heads +=
-                (vbyte::encoded_len(acc.df) + vbyte::encoded_len(acc.docs.len() as u32)) as u64;
-            doc_blocks += acc.docs.len() as u64;
-            position_blocks += acc.positions.len() as u64;
-        }
-        let fst_bytes = fst_builder
-            .into_inner()
-            .map_err(|e| anyhow!("fst 사전: {e}"))?;
+        let (dictionary, body) = match self.base.take() {
+            None => (
+                Dictionary::of_terms(&terms, self.postings)?,
+                Body::Terms(terms),
+            ),
+            Some(base) => {
+                let merge_start = Instant::now();
+                let (dictionary, postings) = merge::merge(&base, terms, &self.doc_lens)?;
+                self.times.merge_secs = merge_start.elapsed().as_secs_f64();
+                (dictionary, Body::Bytes(postings))
+            }
+        };
 
         let lens = [
-            fst_bytes.len() as u64,
-            offset,
+            dictionary.fst.len() as u64,
+            dictionary.bytes.postings,
             4 * u64::from(docs),
             4 * (u64::from(docs) + 1),
             self.ids.len() as u64,
@@ -549,14 +708,13 @@ impl<'a> Builder<'a> {
             *section = (at, len);
             at += len;
         }
-        let corpus: [u8; 32] = self.corpus.finalize().into();
         let mut header = Header {
             version: FORMAT_VERSION,
             arm: self.analyzer.arm(),
             analysis: self.analysis,
-            corpus,
+            corpus: self.corpus_fingerprint(),
             docs,
-            terms: term_count,
+            terms: dictionary.terms,
             total_tokens: self.total_tokens,
             sections,
             checksum: [0; 32],
@@ -570,16 +728,20 @@ impl<'a> Builder<'a> {
         hashed.inner.write_all(&head[..40])?;
         hashed.hasher.update(&head[..8]);
         hashed.write_all(&head[40..])?;
-        hashed.write_all(&fst_bytes)?;
-        drop(fst_bytes);
-        let mut scratch = Vec::with_capacity(10);
-        for (_, acc) in terms {
-            scratch.clear();
-            vbyte::encode(acc.df, &mut scratch);
-            vbyte::encode(acc.docs.len() as u32, &mut scratch);
-            hashed.write_all(&scratch)?;
-            hashed.write_all(&acc.docs)?;
-            hashed.write_all(&acc.positions)?;
+        hashed.write_all(&dictionary.fst)?;
+        match body {
+            Body::Terms(terms) => {
+                let mut scratch = Vec::with_capacity(10);
+                for (_, acc) in terms {
+                    scratch.clear();
+                    vbyte::encode(acc.df, &mut scratch);
+                    vbyte::encode(acc.docs.len() as u32, &mut scratch);
+                    hashed.write_all(&scratch)?;
+                    hashed.write_all(&acc.docs)?;
+                    hashed.write_all(&acc.positions)?;
+                }
+            }
+            Body::Bytes(postings) => hashed.write_all(&postings)?,
         }
         for dl in &self.doc_lens {
             hashed.write_all(&dl.to_le_bytes())?;
@@ -600,8 +762,8 @@ impl<'a> Builder<'a> {
         Ok(BuildStats {
             arm: header.arm.name(),
             docs,
-            terms: term_count,
-            postings: self.postings,
+            terms: dictionary.terms,
+            postings: dictionary.postings,
             total_tokens: self.total_tokens,
             analysis_fingerprint: hex(&header.analysis),
             corpus_fingerprint: hex(&header.corpus),
@@ -612,9 +774,9 @@ impl<'a> Builder<'a> {
                 header: HEADER_LEN as u64,
                 terms_fst: lens[0],
                 postings: lens[1],
-                postings_heads: heads,
-                doc_blocks,
-                position_blocks,
+                postings_heads: dictionary.bytes.heads,
+                doc_blocks: dictionary.bytes.doc_blocks,
+                position_blocks: dictionary.bytes.position_blocks,
                 doc_lens: lens[2],
                 id_offsets: lens[3],
                 ids: lens[4],
@@ -622,6 +784,75 @@ impl<'a> Builder<'a> {
             },
         })
     }
+}
+
+/// [`Builder::add_items`] 가 보는 최종 열의 한 칸.
+#[derive(Clone, Copy)]
+enum Item<'d> {
+    Base(u32),
+    New(&'d str, &'d str),
+}
+
+/// 쓰기 직전의 사전과 포스팅 구역 요약.
+struct Dictionary {
+    /// fst::Map 바이트(단어 → 포스팅 항목 오프셋)
+    fst: Vec<u8>,
+    terms: u32,
+    /// Σ df
+    postings: u64,
+    bytes: PostingBytes,
+}
+
+/// 포스팅 구역의 바이트 나눔.
+#[derive(Default)]
+struct PostingBytes {
+    /// 구역 전체
+    postings: u64,
+    /// df·문서 블록 길이 머리
+    heads: u64,
+    doc_blocks: u64,
+    position_blocks: u64,
+}
+
+impl PostingBytes {
+    /// 항목 하나(df, 문서 블록 길이, 위치 블록 길이)를 센다. 항목 길이를 돌려준다.
+    fn add(&mut self, df: u32, doc_block: usize, position_block: usize) -> u64 {
+        let head = (vbyte::encoded_len(df) + vbyte::encoded_len(doc_block as u32)) as u64;
+        let entry = head + doc_block as u64 + position_block as u64;
+        self.heads += head;
+        self.doc_blocks += doc_block as u64;
+        self.position_blocks += position_block as u64;
+        self.postings += entry;
+        entry
+    }
+}
+
+impl Dictionary {
+    /// 새로 누적한 단어들(사전 순서)로 사전을 만든다.
+    fn of_terms(terms: &[(String, TermAcc)], postings: u64) -> Result<Self> {
+        let mut fst_builder = fst::MapBuilder::memory();
+        let mut bytes = PostingBytes::default();
+        for (term, acc) in terms {
+            fst_builder
+                .insert(term.as_bytes(), bytes.postings)
+                .map_err(|e| anyhow!("fst 사전: {e}"))?;
+            bytes.add(acc.df, acc.docs.len(), acc.positions.len());
+        }
+        Ok(Self {
+            fst: fst_builder
+                .into_inner()
+                .map_err(|e| anyhow!("fst 사전: {e}"))?,
+            terms: u32::try_from(terms.len()).context("단어가 2^32 개를 넘는다")?,
+            postings,
+            bytes,
+        })
+    }
+}
+
+/// 포스팅 구역의 내용: 누적한 단어들을 그대로 쓰거나(전체 빌드), 병합해 부호화한 바이트를 쓴다.
+enum Body {
+    Terms(Vec<(String, TermAcc)>),
+    Bytes(Vec<u8>),
 }
 
 /// 쓰는 바이트를 sha256 에도 넣는다.
