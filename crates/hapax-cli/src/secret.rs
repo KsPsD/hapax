@@ -130,7 +130,7 @@ pub fn rule_at(lines: &[&str], i: usize) -> Option<Rule> {
         return Some(Rule::Core);
     }
     // 나머지 규칙은 모두 20자 이상 토큰이 있어야 한다. 대부분의 줄은 여기서 끝난다.
-    if !tokens(line).any(|t| t.len() >= VALUE_MIN) {
+    if !has_long_token(line) {
         return None;
     }
     if random_pieces(line) > 0 {
@@ -154,14 +154,51 @@ pub fn rule_at(lines: &[&str], i: usize) -> Option<Rule> {
     None
 }
 
+/// 토큰 글자표: ASCII 영숫자와 `_-+/=.%`. 0x80 이상(ASCII 가 아닌 글자의 바이트)은 모두 아니다.
+const TOKEN: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < 128 {
+        let c = b as u8;
+        table[b] = c.is_ascii_alphanumeric()
+            || matches!(c, b'_' | b'-' | b'+' | b'/' | b'=' | b'.' | b'%');
+        b += 1;
+    }
+    table
+};
+
 fn token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"_-+/=.%".contains(&b)
+    TOKEN[usize::from(b)]
 }
 
-/// 줄의 토큰들. ASCII 가 아닌 글자는 토큰을 끊는다.
+/// 20자 이상 토큰이 있는가. 바이트로 본다: ASCII 가 아닌 글자의 바이트는 모두 0x80 이상이라 토큰을 끊는다.
+/// `tokens(line).any(|t| t.len() >= 20)` 과 같다.
+fn has_long_token(line: &str) -> bool {
+    let mut run = 0;
+    line.bytes().any(|b| {
+        run = if token_byte(b) { run + 1 } else { 0 };
+        run >= VALUE_MIN
+    })
+}
+
+/// 줄의 토큰들. ASCII 가 아닌 글자는 토큰을 끊는다. 바이트로 훑는다: 토큰 글자는 모두 ASCII 라 토큰 경계가 늘
+/// 글자 경계다.
 fn tokens(line: &str) -> impl Iterator<Item = &str> {
-    line.split(|c: char| !(c.is_ascii() && token_byte(c as u8)))
-        .filter(|t| !t.is_empty())
+    let b = line.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < b.len() && !token_byte(b[i]) {
+            i += 1;
+        }
+        if i == b.len() {
+            return None;
+        }
+        let start = i;
+        while i < b.len() && token_byte(b[i]) {
+            i += 1;
+        }
+        Some(&line[start..i])
+    })
 }
 
 fn path_like(token: &str) -> bool {
@@ -244,29 +281,57 @@ fn labeled_value(value: &str) -> bool {
 }
 
 /// 열쇠 낱말이 있는가. 영문([`EN_KEYS`])은 낱말 경계, 한국어([`KO_KEYS`])는 부분 문자열, `키` 하나는 띄어쓰기로
-/// 자른 낱말 전체가 `키` 나 `키:` 일 때만 맞춘다(`키워드`·`스키마` 는 아니다).
+/// 자른 낱말 전체가 `키` 나 `키:` 일 때만 맞춘다(`키워드`·`스키마` 는 아니다). 둘 다 대소문자를 무시하고 `_`·`-` 를
+/// 띄어쓰기로 본다.
+///
+/// 재색인 때 줄 수만 번 불린다. 그래서 소문자 사본을 만들지 않고 바이트로 맞춘다. 결과는 "소문자로 바꾸고 `_`·`-` 를
+/// 띄어쓰기로 바꾼 사본에서 찾기"와 같다(테스트로 견준다).
 pub fn has_key(line: &str) -> bool {
-    let lower: String = line
+    en_key(line.as_bytes())
+        || ko_key(line)
+        || line.split_whitespace().any(|w| w == "키" || w == "키:")
+}
+
+/// 정규화한 바이트: ASCII 소문자, `_`·`-` 는 띄어쓰기. ASCII 영숫자인지는 바꾸지 않는다.
+fn fold(b: u8) -> u8 {
+    match b {
+        b'_' | b'-' => b' ',
+        b => b.to_ascii_lowercase(),
+    }
+}
+
+/// 영문 열쇠: 낱말이 시작하는 자리(앞이 ASCII 영숫자가 아니고 지금이 ASCII 영문자)마다 열쇠를 대 보고, 끝 뒤도
+/// ASCII 영숫자가 아니어야 한다. 열쇠는 모두 영문자로 시작한다.
+fn en_key(b: &[u8]) -> bool {
+    (0..b.len()).any(|i| {
+        b[i].is_ascii_alphabetic()
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && EN_KEYS.iter().any(|k| {
+                let end = i + k.len();
+                end <= b.len()
+                    && b[i..end].iter().zip(k.bytes()).all(|(&x, k)| fold(x) == k)
+                    && !b.get(end).is_some_and(u8::is_ascii_alphanumeric)
+            })
+    })
+}
+
+/// 한국어 열쇠. 모두 `키`·`비밀번호`·`토큰`·`시크릿`·`클라이언트` 가운데 하나를 담으므로, 그것이 없으면 사본을
+/// 만들지 않고 끝낸다.
+fn ko_key(line: &str) -> bool {
+    if !["키", "비밀번호", "토큰", "시크릿", "클라이언트"]
+        .iter()
+        .any(|k| line.contains(k))
+    {
+        return false;
+    }
+    let folded: String = line
         .chars()
         .map(|c| match c {
             '_' | '-' => ' ',
             c => c.to_ascii_lowercase(),
         })
         .collect();
-    EN_KEYS.iter().any(|k| word_in(&lower, k))
-        || KO_KEYS.iter().any(|k| lower.contains(k))
-        || line.split_whitespace().any(|w| w == "키" || w == "키:")
-}
-
-/// `needle`(ASCII)이 앞뒤가 ASCII 영숫자가 아닌 자리에 있는가.
-fn word_in(hay: &str, needle: &str) -> bool {
-    let bytes = hay.as_bytes();
-    hay.match_indices(needle).any(|(at, _)| {
-        let before = at.checked_sub(1).map(|j| bytes[j]);
-        let after = bytes.get(at + needle.len()).copied();
-        !before.is_some_and(|b| b.is_ascii_alphanumeric())
-            && !after.is_some_and(|b| b.is_ascii_alphanumeric())
-    })
+    KO_KEYS.iter().any(|k| folded.contains(k))
 }
 
 /// 줄 머리의 마크다운 기호(헤딩 `#`, 인용 `>`, 목록 `- `·`* `·`+ `)를 뗀다.
@@ -307,8 +372,10 @@ fn bare_value(line: &str) -> bool {
 /// 윗줄 라벨 규칙의 값 조건: 가장 긴 값이 20자 이상이고 줄의 공백 아닌 글자의 50% 이상이다.
 fn label_value(line: &str) -> bool {
     let longest = values(line).map(str::len).max().unwrap_or(0);
-    let visible = line.chars().filter(|c| !c.is_whitespace()).count();
-    longest >= VALUE_MIN && longest * 100 >= visible * LABEL_SHARE_PERCENT
+    longest >= VALUE_MIN && {
+        let visible = line.chars().filter(|c| !c.is_whitespace()).count();
+        longest * 100 >= visible * LABEL_SHARE_PERCENT
+    }
 }
 
 /// 윗줄 라벨 규칙에서 건너뛰는 줄: 빈 줄과 코드 펜스 줄.
@@ -542,6 +609,61 @@ mod tests {
             "접속 정보:",
         ] {
             assert!(!has_key(line), "{line}");
+        }
+    }
+
+    /// 판 3 의 첫 구현(소문자 사본에서 찾기). 빠른 [`has_key`] 와 견준다. 토큰은 글자로 자른 것과 견준다.
+    fn has_key_reference(line: &str) -> bool {
+        let lower: String = line
+            .chars()
+            .map(|c| match c {
+                '_' | '-' => ' ',
+                c => c.to_ascii_lowercase(),
+            })
+            .collect();
+        let bytes = lower.as_bytes();
+        let word_in = |needle: &str| {
+            lower.match_indices(needle).any(|(at, _)| {
+                let before = at.checked_sub(1).map(|j| bytes[j]);
+                let after = bytes.get(at + needle.len()).copied();
+                !before.is_some_and(|b| b.is_ascii_alphanumeric())
+                    && !after.is_some_and(|b| b.is_ascii_alphanumeric())
+            })
+        };
+        EN_KEYS.iter().any(|k| word_in(k))
+            || KO_KEYS.iter().any(|k| lower.contains(k))
+            || line.split_whitespace().any(|w| w == "키" || w == "키:")
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4096))]
+        #[test]
+        fn fast_key_and_token_checks_match_the_reference(
+            parts in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "key", "KEY", "Key", "keys", "monkey", "token", "Tokenizer", "secret", "SECRET",
+                    "client", "id", "ID", "api", "access", "private", "pass", "password", "bearer",
+                    "authorization", "credential", "credentials", "passphrase", "apikey", "passwd",
+                    "_", "-", " ", "  ", "\t", ":", "=", "/", ".", "a", "Z", "9", "0x1F",
+                    "키", "키:", "비밀", "번호", "비밀번호", "토큰", "시크릿", "인증", "액세스", "엑세스",
+                    "클라이언트", "개인", "앱", "API", "스키마", "가", "é", "😀",
+                ]),
+                0..14,
+            )
+        ) {
+            let line: String = parts.concat();
+            proptest::prop_assert_eq!(has_key(&line), has_key_reference(&line), "{:?}", line);
+            let reference: Vec<&str> = line
+                .split(|c: char| !(c.is_ascii() && token_byte(c as u8)))
+                .filter(|t| !t.is_empty())
+                .collect();
+            proptest::prop_assert_eq!(tokens(&line).collect::<Vec<_>>(), reference.clone());
+            proptest::prop_assert_eq!(
+                has_long_token(&line),
+                reference.iter().any(|t| t.len() >= VALUE_MIN),
+                "{:?}",
+                line
+            );
         }
     }
 
