@@ -422,9 +422,9 @@ fn m_tokens(morph: &Morph, text: &str, out: &mut Vec<Token>) -> Result<()> {
     Ok(())
 }
 
-/// G 가 한글로 보는 글자(아래 범위 가운데 `char::is_alphanumeric` 인 것): 한글 자모(U+1100–11FF), 호환 자모
-/// (U+3131–318E, ㆍ U+318D 는 뺀다 — Nori 처럼 가운뎃점으로 쓰이는 경계다), 자모 확장 A(U+A960–A97F), 음절
-/// (U+AC00–D7A3), 자모 확장 B(U+D7B0–D7FF), 반각 자모(U+FFA0–FFDC).
+/// G 가 한글로 보는 글자(아래 범위 가운데 `char::is_alphanumeric` 인 것, 한글 채움 글자([`is_hangul_filler`])는
+/// 뺀다): 한글 자모(U+1100–11FF), 호환 자모(U+3131–318E, ㆍ U+318D 는 뺀다 — Nori 처럼 가운뎃점으로 쓰이는
+/// 경계다), 자모 확장 A(U+A960–A97F), 음절(U+AC00–D7A3), 자모 확장 B(U+D7B0–D7FF), 반각 자모(U+FFA0–FFDC).
 pub fn is_hangul(c: char) -> bool {
     matches!(
         u32::from(c),
@@ -436,6 +436,23 @@ pub fn is_hangul(c: char) -> bool {
             | 0xD7B0..=0xD7FF
             | 0xFFA0..=0xFFDC
     ) && c.is_alphanumeric()
+        && !is_hangul_filler(c)
+}
+
+/// 한글 채움 글자: 초성 채움(U+115F)·중성 채움(U+1160)·호환 채움(U+3164)·반각 채움(U+FFA0). 소리 없는 자리 표시라
+/// 범주는 Lo(`char::is_alphanumeric`)지만 보이지 않는다. G 는 이것을 한글에서 빼고 가로 공백처럼 다룬다(공백 접기가
+/// 건너고, 토큰에 들어가지 않는다).
+pub fn is_hangul_filler(c: char) -> bool {
+    matches!(c, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
+}
+
+/// G 가 없는 글자로 보는 것: 이체자 선택자(U+FE00–FE0F, U+E0100–E01EF)와 방점(U+302E·U+302F). 앞 글자의 모양·성조를
+/// 꾸밀 뿐이라 연속열을 끊지 않고 토큰에도 넣지 않는다(글에서 지운 것과 같다).
+pub fn is_g_ignorable(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0xFE00..=0xFE0F | 0xE0100..=0xE01EF | 0x302E | 0x302F
+    )
 }
 
 /// G 가 한자로 보는 글자(아래 범위 가운데 `char::is_alphanumeric` 인 것): CJK 통합 한자 확장 A(U+3400–4DBF),
@@ -464,19 +481,23 @@ enum GClass {
     Cjk,
     /// 그 밖의 영숫자: ws 규칙으로 자른다.
     Word,
-    /// 가로 공백: 한글·한자 사이에 있으면 건너 잇는다.
+    /// 가로 공백·한글 채움 글자: 한글·한자 사이에 있으면 건너 잇는다.
     Space,
+    /// 이체자 선택자·방점: 없는 글자로 본다.
+    Ignored,
     /// 나머지(구두점·기호·줄바꿈·ㆍ 등): 경계.
     Other,
 }
 
 fn g_class(c: char) -> GClass {
-    if is_hangul(c) || is_han(c) {
+    if is_g_ignorable(c) {
+        GClass::Ignored
+    } else if is_hangul(c) || is_han(c) {
         GClass::Cjk
+    } else if is_horizontal_space(c) || is_hangul_filler(c) {
+        GClass::Space
     } else if c.is_alphanumeric() && c != '\u{318D}' {
         GClass::Word
-    } else if is_horizontal_space(c) {
-        GClass::Space
     } else {
         GClass::Other
     }
@@ -484,8 +505,9 @@ fn g_class(c: char) -> GClass {
 
 /// G-spacefold 분석.
 ///
-/// 1. 글자를 넷으로 가른다: 한글·한자([`is_hangul`]·[`is_han`]), 그 밖의 영숫자(`char::is_alphanumeric`, ㆍ 제외),
-///    가로 공백([`is_horizontal_space`]), 나머지.
+/// 1. 글자를 다섯으로 가른다: 한글·한자([`is_hangul`]·[`is_han`]), 그 밖의 영숫자(`char::is_alphanumeric`, ㆍ·한글
+///    채움 글자 제외), 가로 공백([`is_horizontal_space`])과 한글 채움 글자([`is_hangul_filler`]), 없는 글자로 볼 것
+///    ([`is_g_ignorable`] — 이체자 선택자·방점. 연속열을 끊지 않고 토큰에도 넣지 않는다), 나머지.
 /// 2. 한글·한자 연속열은 겹치는 bigram 으로 자른다(`재무제표` → 재무·무제·제표). 한 글자면 그 글자 하나(unigram)다.
 /// 3. **공백 접기**: 한글·한자 연속열 둘 사이에 가로 공백만 있으면 둘을 이어 한 연속열로 본다(`재무 제표` →
 ///    재무·무제·제표, `가 나 다` → 가나·나다). 줄바꿈·구두점·기호·그 밖의 영숫자(라틴·숫자 등)가 끼면 잇지 않는다.
@@ -540,28 +562,30 @@ fn g_tokens(text: &str, out: &mut Vec<Token>) {
         position: 0,
         cjk: Vec::new(),
     };
-    // 진행 중인 영숫자 연속열의 시작 바이트.
-    let mut word: Option<usize> = None;
-    for (offset, c) in text.char_indices() {
+    // 진행 중인 영숫자 연속열(없는 글자로 보는 것은 뺀 글자들).
+    let mut word = String::new();
+    for c in text.chars() {
         let class = g_class(c);
-        if class != GClass::Word
-            && let Some(from) = word.take()
-        {
-            state.word(&text[from..offset]);
+        if class == GClass::Ignored {
+            continue;
+        }
+        if class != GClass::Word && !word.is_empty() {
+            state.word(&word);
+            word.clear();
         }
         match class {
             // 앞 연속열 뒤에 가로 공백만 있었으면 이어 붙는다(공백은 연속열을 닫지 않는다).
             GClass::Cjk => state.cjk.push(c),
             GClass::Word => {
                 state.flush_cjk();
-                word.get_or_insert(offset);
+                word.push(c);
             }
-            GClass::Space => {}
+            GClass::Space | GClass::Ignored => {}
             GClass::Other => state.flush_cjk(),
         }
     }
-    if let Some(from) = word {
-        state.word(&text[from..]);
+    if !word.is_empty() {
+        state.word(&word);
     }
     state.flush_cjk();
 }
@@ -618,6 +642,13 @@ const PROBE_W3: [&str; 5] = [
     "무궁화 꽃이 피었습니다. 수영장에선 갔다",
     "Rust의 BM25검색 제1조 x 가a나",
     "\u{1100}\u{1161}\u{11A8} 漢字 \u{20000}字 끝",
+];
+
+/// G 에만 더하는 탐침: 보이지 않는 글자(한글 채움 글자 넷, 이체자 선택자, 방점). M-mixed 의 fingerprint 는
+/// [`PROBE_W3`] 까지만 보므로 이것을 더해도 바뀌지 않는다.
+const PROBE_G: [&str; 2] = [
+    "가\u{3164}나 가\u{FFA0}나 가\u{115F}\u{1160}나 a\u{3164}b",
+    "漢\u{E0100}字 漢\u{FE00}字 가\u{302E}나\u{302F} a\u{FE0F}b 😀\u{FE0F}",
 ];
 
 /// 분석기. 색인과 질의가 같은 분석기를 쓴다. 스레드 사이에 나눠 쓸 수 있다(`Sync`).
@@ -710,10 +741,11 @@ impl Analyzer {
             ),
             Arm::G => format!(
                 "g;cjk=hangul[1100-11FF,3131-318C,318E,A960-A97F,AC00-D7A3,D7B0-D7FF,FFA0-FFDC]\
-                 +han[3400-4DBF,4E00-9FFF,F900-FAFF,20000-3FFFF]&char::is_alphanumeric;\
+                 +han[3400-4DBF,4E00-9FFF,F900-FAFF,20000-3FFFF]&char::is_alphanumeric-filler;\
                  cjk_run=overlapping_bigram|single=unigram;\
-                 space_fold=char::is_whitespace-[LF,VT,FF,CR,NEL,2028,2029];\
-                 word=char::is_alphanumeric-cjk-U+318D;keep=bytes<{WS_TOKEN_BYTES_LIMIT};\
+                 space_fold=char::is_whitespace-[LF,VT,FF,CR,NEL,2028,2029]+filler[115F,1160,3164,FFA0];\
+                 ignore=[FE00-FE0F,E0100-E01EF,302E,302F];\
+                 word=char::is_alphanumeric-cjk-filler-U+318D;keep=bytes<{WS_TOKEN_BYTES_LIMIT};\
                  lowercase=ascii|char::to_lowercase;boundary=other;\
                  position=token_ordinal(dropped_word_keeps_slot);nfc=none;width_fold=none"
             ),
@@ -725,8 +757,8 @@ impl Analyzer {
     }
 
     /// 분석 fingerprint: 개정 번호([`ANALYSIS_REVISION`]), 규칙 서술, 분석 관련 의존성 판(M·M-mixed 만: Cargo.lock 의
-    /// lindera·유니코드 범주표), rustc 의 유니코드 판, 탐침 문장의 토큰 열(단어·위치. G·M-mixed 는 [`PROBE_W3`] 도)을
-    /// sha256 으로 해시한다.
+    /// lindera·유니코드 범주표), rustc 의 유니코드 판, 탐침 문장의 토큰 열(단어·위치. G·M-mixed 는 [`PROBE_W3`] 도,
+    /// G 는 [`PROBE_G`] 도)을 sha256 으로 해시한다.
     /// 각 부분 뒤에 UTF-8 에 나오지 않는 바이트(0xFE)를, 탐침 단어 뒤에 0xFF 와 위치(u32 LE)를 넣어 이어 붙이기가
     /// 단사가 되게 한다.
     pub fn fingerprint(&self) -> Result<[u8; 32]> {
@@ -734,10 +766,11 @@ impl Analyzer {
             Arm::Ws | Arm::G => "",
             Arm::M | Arm::MMixed => env!("HAPAX_CORE_ANALYSIS_DEPS"),
         };
-        // 새 arm 은 탐침을 더 본다. ws·M 은 예전 탐침만 본다(fingerprint 를 그대로 두려고).
-        let extra: &[&str] = match self.arm {
+        // 새 arm 은 탐침을 더 본다. ws·M 은 예전 탐침만, M-mixed 는 PROBE_W3 까지만 본다(fingerprint 를 그대로 두려고).
+        let extra: &[&[&str]] = match self.arm {
             Arm::Ws | Arm::M => &[],
-            Arm::G | Arm::MMixed => &PROBE_W3,
+            Arm::G => &[&PROBE_W3, &PROBE_G],
+            Arm::MMixed => &[&PROBE_W3],
         };
         let (major, minor, update) = char::UNICODE_VERSION;
         let parts = [
@@ -752,7 +785,7 @@ impl Analyzer {
             hasher.update(part.as_bytes());
             hasher.update([0xFE]);
         }
-        for text in PROBE.iter().chain(extra) {
+        for text in PROBE.iter().chain(extra.iter().copied().flatten()) {
             for token in self.tokens(text)? {
                 hasher.update(token.text.as_bytes());
                 hasher.update([0xFF]);
@@ -997,6 +1030,43 @@ mod tests {
         }
     }
 
+    /// 보이지 않는 글자: 한글 채움 글자는 가로 공백처럼(접고, 토큰에 넣지 않는다), 이체자 선택자·방점은 없는 글자처럼
+    /// (연속열을 끊지 않고 토큰에 넣지 않는다) 다룬다.
+    #[test]
+    fn g_invisible_characters() {
+        let fold = pairs(&[("가나", 0)]);
+        for text in [
+            "가\u{3164}나",
+            "가\u{FFA0}나",
+            "가\u{115F}\u{1160}나",
+            "가 \u{3164} 나",
+            "가\u{302E}나",
+            "가\u{302E}\u{302F}나\u{302F}",
+        ] {
+            assert_eq!(g(text), fold, "{text:?}");
+        }
+        assert_eq!(g("漢\u{E0100}字"), pairs(&[("漢字", 0)]));
+        assert_eq!(g("漢\u{FE00}字"), pairs(&[("漢字", 0)]));
+        // 채움 글자는 줄바꿈처럼 끊지 않지만, 줄바꿈 경계는 그대로다.
+        assert_eq!(g("가\u{3164}\n나"), pairs(&[("가", 0), ("나", 1)]));
+        // 라틴·숫자에서도 같다: 채움 글자는 공백, 이체자 선택자는 없는 글자.
+        assert_eq!(g("a\u{3164}b"), pairs(&[("a", 0), ("b", 1)]));
+        assert_eq!(g("a\u{FE0F}b"), pairs(&[("ab", 0)]));
+        // 40바이트 한도는 없는 글자를 뺀 단어로 잰다.
+        let a39 = "a".repeat(39);
+        assert_eq!(g(&format!("{a39}\u{FE0F}")), pairs(&[(a39.as_str(), 0)]));
+        // 홀로 있으면 아무 토큰도 내지 않는다.
+        for text in [
+            "\u{3164}",
+            "\u{115F}\u{1160}",
+            "\u{FE0F}",
+            "😀\u{FE0F}",
+            "\u{302E}",
+        ] {
+            assert!(g(text).is_empty(), "{text:?}");
+        }
+    }
+
     #[test]
     fn g_character_classes() {
         for c in [
@@ -1004,8 +1074,33 @@ mod tests {
         ] {
             assert!(is_hangul(c), "{c:?}");
         }
-        for c in ['ㆍ', 'a', '1', '大', '㈜', '①'] {
+        for c in [
+            'ㆍ', 'a', '1', '大', '㈜', '①', '\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}',
+        ] {
             assert!(!is_hangul(c), "{c:?}");
+        }
+        for c in ['\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}'] {
+            assert!(is_hangul_filler(c) && c.is_alphanumeric(), "{c:?}");
+        }
+        for c in [
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{E0100}',
+            '\u{E01EF}',
+            '\u{302E}',
+            '\u{302F}',
+        ] {
+            assert!(is_g_ignorable(c), "{c:?}");
+        }
+        for c in [
+            '\u{FDFF}',
+            '\u{FE10}',
+            '\u{E00FF}',
+            '\u{E01F0}',
+            '\u{302D}',
+            '\u{3030}',
+        ] {
+            assert!(!is_g_ignorable(c), "{c:?}");
         }
         for c in ['大', '韓', '\u{3400}', '\u{F900}', '\u{20000}', '\u{2A700}'] {
             assert!(is_han(c), "{c:?}");
@@ -1096,7 +1191,7 @@ mod tests {
             [
                 "d6ac93d5398591d6",
                 "9acb9c10e7a99ea0",
-                "a359ffebae46096d",
+                "70693b1c8bd8cd9c",
                 "d5e308db7fe1f120"
             ]
         );

@@ -156,7 +156,7 @@ fn header_codes_and_unknown_codes() {
 /// 작은 고정 말뭉치의 G·M-mixed 색인 바이트(ws·M 은 `index.rs` 의 `index_bytes_are_pinned`).
 #[test]
 fn index_bytes_are_pinned() {
-    for (analyzer, expected) in [(g(), "eaf2d9e72eeb7cf5"), (mixed(), "d85444782e8010d9")] {
+    for (analyzer, expected) in [(g(), "ed04fc673dfa4558"), (mixed(), "d85444782e8010d9")] {
         for threads in [1, 3] {
             let bytes = index::build_bytes(analyzer, &CORPUS, threads).unwrap();
             assert_eq!(
@@ -169,11 +169,12 @@ fn index_bytes_are_pinned() {
     }
 }
 
-/// 한글 음절·한자·라틴과 경계(공백·줄바꿈·구두점)를 섞은 무작위 글.
+/// 한글 음절·한자·라틴과 경계(공백·줄바꿈·구두점), G 가 공백·없는 글자로 보는 글자(채움·이체자 선택자·방점)를
+/// 섞은 무작위 글.
 fn text_strategy() -> impl Strategy<Value = String> {
     let pieces = prop::sample::select(vec![
         "가", "나", "다", "재무", "제표", "검색", "엔진", "大韓", "法", "a", "B", "c1", " ", " ",
-        "  ", "\n", ", ", "ㆍ", "\t", "😀",
+        "  ", "\n", ", ", "ㆍ", "\t", "😀", "\u{3164}", "\u{FE0F}", "\u{302E}",
     ]);
     prop::collection::vec(pieces, 0..30).prop_map(|p| p.concat())
 }
