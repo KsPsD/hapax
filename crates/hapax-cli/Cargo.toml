@@ -18,7 +18,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hapax-core = { path = "../hapax-core", features = ["clap"] }
-sha2 = "0.10"
+sha2 = "0.11"
 
 [dev-dependencies]
 proptest = "1"
