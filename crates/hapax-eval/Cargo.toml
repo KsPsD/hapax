@@ -1,10 +1,11 @@
 [package]
 name = "hapax-eval"
 version = "0.1.0"
-description = "검색 평가기: TREC qrels·run, nDCG·Recall·MRR, 쌍대 bootstrap·무작위화 검정·Holm"
+description = "검색 평가기: TREC qrels·run, nDCG·Recall·MRR, paired bootstrap·randomization test·Holm"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

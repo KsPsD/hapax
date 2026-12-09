@@ -13,7 +13,7 @@ hapax-eval agree   --qrels a.qrels --qrels b.qrels [--json]
 | 명령 | 내는 것 |
 |---|---|
 | `eval` | run 마다 지표 평균. 기본 지표는 nDCG@10, Recall@20, Recall@100, MRR@10, Success@20, judged@10 이다. `--per-query` 를 주면 질의별 값을 TSV(run, qid, metric, value)로 남긴다 |
-| `compare` | 기준 run 대비 Δ, 쌍대 bootstrap 95% CI, 무작위화 검정 p, Holm 보정 p, σ_d, 검출 한계, 승격 판정. 기본 지표는 승격 규칙의 두 지표(nDCG@10, Recall@20)다 |
+| `compare` | 기준 run 대비 Δ, paired bootstrap 95% CI, randomization test p, Holm 보정 p, σ_d, MDE, 승격 판정. 기본 지표는 승격 규칙의 두 지표(nDCG@10, Recall@20)다 |
 | `agree` | 두 판정 집합(판정자 간 또는 같은 판정자의 재판정)의 일치도. 둘 다 판정한 (qid, docid) 쌍만 세고 일치율, Cohen κ(단순·선형 가중·이차 가중), 혼동표를 낸다 |
 
 지표는 `-m` 으로 고른다(`ndcg@10`, `recall@20`, `mrr@10`, `success@20`, `judged@10` …). run 이름은 파일 이름에서 확장자를 뗀 것이다.
@@ -31,17 +31,17 @@ hapax-eval agree   --qrels a.qrels --qrels b.qrels [--json]
 
 | 항목 | 방법 |
 |---|---|
-| 신뢰구간 | 질의별 차이의 쌍대 bootstrap 95% CI(`--bootstrap`, 기본 1만 회) |
-| 검정 | 부호 뒤집기 무작위화 검정. 질의 16개 이하면 전수, 넘으면 `--permutations` 개 표본으로 (극단 수+1)/(표본 수+1) |
+| 신뢰구간 | 질의별 차이의 paired bootstrap 95% CI(`--bootstrap`, 기본 1만 회) |
+| 검정 | sign-flip randomization test. 질의 16개 이하면 전수, 넘으면 `--permutations` 개 표본으로 (극단 수+1)/(표본 수+1) |
 | 다중 비교 | Holm 보정. 지표마다 run 묶음을 하나로 본다(묶음 크기는 `m` 열) |
-| 검출 한계 | δ ≈ 2.80·σ_d/√n (양측 5%, 검정력 80%) |
+| MDE | δ ≈ 2.80·σ_d/√n (양측 5%, 검정력 80%) |
 | 판정 | nDCG@10 개선 CI 하한 > 0, Holm p < 0.05, Recall@20 개선 CI 하한 > −`--margin`(기본 0.02) |
 
 - **공통 난수.** 모든 비교가 설정 시드(`--seed`) 하나에서 같은 bootstrap 재표집과 같은 부호 패턴을 쓴다.
   - 그래서 숫자는 질의별 차이와 설정에만 달려 있다. 인자 순서나 파일 이름을 바꿔도 같다.
   - bootstrap 횟수를 바꾸면 CI 는 달라져도 p 는 그대로다.
   - 난수열은 플랫폼과 무관하다. 다만 지표가 `log2` 를 거치므로 비트 단위 재현은 같은 플랫폼·툴체인에서만 보장한다.
-- **반올림 동점.** 무작위화 검정은 부동소수 반올림 폭 안의 차이를 동점으로 센다. 폭은 지표마다 오차 상한을 따로 두고 정한다.
+- **반올림 동점.** randomization test 는 부동소수 반올림 폭 안의 차이를 동점으로 센다. 폭은 지표마다 오차 상한을 따로 두고 정한다.
 - **경계에 있는 판정.** CI 하한이 0 근처이거나 p 가 α 근처면 시드를 바꿔 다시 돌리지 않는다. 대신 `--bootstrap`·`--permutations` 를 늘려 몬테카를로 오차를 줄인다. 시드를 바꿔 가며 고르는 것 자체가 다중 검정이다.
 - **오류로 멈추는 경우**
   - 기준과 run 들의 이름이 겹칠 때
