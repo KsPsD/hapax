@@ -7,12 +7,14 @@
 ```sh
 hapax-eval eval    --qrels qrels.tsv --run a.run --run b.run [--per-query q.tsv] [--json]
 hapax-eval compare --qrels qrels.tsv --base a.run --run b.run [-m ndcg@10 -m recall@20] [--json]
+hapax-eval agree   --qrels a.qrels --qrels b.qrels [--json]
 ```
 
 | 명령 | 내는 것 |
 |---|---|
 | `eval` | run 마다 지표 평균. 기본 지표는 nDCG@10, Recall@20, Recall@100, MRR@10, Success@20, judged@10 이다. `--per-query` 를 주면 질의별 값을 TSV(run, qid, metric, value)로 남긴다 |
 | `compare` | 기준 run 대비 Δ, 쌍대 bootstrap 95% CI, 무작위화 검정 p, Holm 보정 p, σ_d, 검출 한계, 승격 판정. 기본 지표는 승격 규칙의 두 지표(nDCG@10, Recall@20)다 |
+| `agree` | 두 판정 집합(판정자 간 또는 같은 판정자의 재판정)의 일치도. 둘 다 판정한 (qid, docid) 쌍만 세고 일치율, Cohen κ(단순·선형 가중·이차 가중), 혼동표를 낸다 |
 
 지표는 `-m` 으로 고른다(`ndcg@10`, `recall@20`, `mrr@10`, `success@20`, `judged@10` …). run 이름은 파일 이름에서 확장자를 뗀 것이다.
 

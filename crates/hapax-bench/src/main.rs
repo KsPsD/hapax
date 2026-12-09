@@ -15,9 +15,11 @@
 //! hapax-bench notes-index --corpus corpus.json --arm m
 //! hapax-bench notes-search --corpus corpus.json --arm m --topics topics.tsv --out m.run
 //! hapax-bench pool --corpus corpus.json --topics topics.tsv --run ws.run --run m.run --out-dir packets
+//! hapax-bench judge --packets packets --model opus --out judgments/opus   # 묶음마다 새 맥락의 claude -p
 //! ```
 
 mod baseline;
+mod judge;
 mod miracl;
 mod notes;
 mod pool;
@@ -163,6 +165,28 @@ enum Command {
         /// 출력 폴더(비공개): pool.tsv 와 질의별 <qid>.md
         #[arg(long)]
         out_dir: PathBuf,
+    },
+    /// 판정 묶음마다 새 맥락의 `claude -p`(도구·MCP 없음)로 0/1/2 판정을 받아 qrels 로 쓴다.
+    /// 이미 판정한 질의는 건너뛰어 끊긴 판정을 이어 간다
+    Judge {
+        /// `pool` 의 출력 폴더(pool.tsv 와 <qid>.md)
+        #[arg(long)]
+        packets: PathBuf,
+        /// claude 모델 이름(예: opus, fable, sonnet)
+        #[arg(long)]
+        model: String,
+        /// 출력 폴더(비공개): <qid>.qrels·<qid>.reasons.tsv·<qid>.json·all.qrels·summary.json
+        #[arg(long)]
+        out: PathBuf,
+        /// 이 질의만 판정한다(여러 번 줄 수 있다. 생략하면 전부)
+        #[arg(long = "qid")]
+        qids: Vec<String>,
+        /// 호출 실패나 풀과 다른 답이 나오면 몇 번까지 부를지
+        #[arg(long, default_value_t = 2)]
+        attempts: usize,
+        /// claude 실행 파일
+        #[arg(long, default_value = "claude")]
+        claude: String,
     },
 }
 
@@ -400,6 +424,38 @@ fn main() -> Result<()> {
             )?;
             write_run(&out, &format!("tantivy-{}", arm.name()), &results)?;
             println!("{}", serde_json::to_string(&stats)?);
+        }
+        Command::Judge {
+            packets,
+            model,
+            out,
+            qids,
+            attempts,
+            claude,
+        } => {
+            ensure_private(&out)?;
+            let summary = judge::run(&judge::Options {
+                packets: &packets,
+                out: &out,
+                model: &model,
+                claude: &claude,
+                attempts,
+                qids: &qids,
+            })?;
+            let wall: f64 = summary.queries.iter().map(|q| q.wall_secs).sum();
+            let cost: f64 = summary.queries.iter().map(|q| q.call.cost_usd).sum();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "model": summary.model,
+                    "rubric": summary.rubric,
+                    "judged_now": summary.judged_now,
+                    "skipped": summary.skipped,
+                    "pairs": summary.pairs,
+                    "wall_secs": wall,
+                    "cost_usd": cost,
+                })
+            );
         }
         Command::Pool {
             corpus,
