@@ -466,7 +466,10 @@ fn main() -> Result<()> {
             })?;
             // f64 의 sum() 은 빈 목록에서 -0 이 된다(전부 건너뛴 경우).
             let wall = summary.queries.iter().fold(0.0, |sum, q| sum + q.wall_secs);
-            let cost = summary.queries.iter().fold(0.0, |sum, q| sum + q.call.cost_usd);
+            let cost = summary
+                .queries
+                .iter()
+                .fold(0.0, |sum, q| sum + q.call.cost_usd);
             println!(
                 "{}",
                 serde_json::json!({
