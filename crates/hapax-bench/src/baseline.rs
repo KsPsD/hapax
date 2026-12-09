@@ -232,7 +232,8 @@ pub struct Condition {
     pub variant: String,
     /// 분석 지문([`analyzer_fingerprint`])
     pub analyzer: String,
-    /// 말뭉치 지문. 매니페스트의 sha256 들과 문서 구성 규칙([`crate::miracl::corpus_fingerprint`])
+    /// 말뭉치 지문. MIRACL 은 매니페스트의 sha256 들과 문서 구성 규칙([`crate::miracl::corpus_fingerprint`]),
+    /// 노트는 `notes:` 뒤에 얼린 사본의 sha256 이다
     pub corpus: String,
 }
 
