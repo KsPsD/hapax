@@ -338,8 +338,9 @@ done; done
 증분 재색인(말뭉치 사본에서만 — 사본을 실제로 고친다):
 
 ```sh
-rsync -a <말뭉치 루트>/ <사본>/ && touch <사본>/.hapax-incr-copy   # 표지 파일이 없으면 거부한다
-# 사본을 가리키는 말뭉치 설정과 캐시를 따로 둔다
+rsync -a <말뭉치 루트>/ <사본>/
+realpath <사본> > <사본>/.hapax-incr-copy   # 표지 파일의 내용이 사본 경로가 아니면 거부한다(빈 파일·touch 는 안 된다)
+# 사본을 가리키는 말뭉치 설정과 캐시를 따로 둔다(설정의 root 가 <사본>이 아니면 거부한다)
 export HAPAX_CONFIG_DIR=<임시 설정 폴더> HAPAX_CACHE=<임시 캐시>
 $B/hapax index --corpus <사본 이름> --arm ws && $B/hapax index --corpus <사본 이름> --arm m
 $B/hapax-bench cli-incremental --bin $B/hapax --corpus <사본 이름> --root <사본> --seed 11

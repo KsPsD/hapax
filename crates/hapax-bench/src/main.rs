@@ -41,7 +41,9 @@
 //! ```sh
 //! hapax-bench cli-latency --bin target/release/hapax --corpus notes --arm ws --topics topics.tsv \
 //!   --raw ~/.cache/hapax/w2-cli/notes-ws.jsonl
-//! # 말뭉치 사본(루트에 표지 파일 .hapax-incr-copy)을 실제로 고치며 증분 재색인을 잰다
+//! # 말뭉치 사본을 실제로 고치며 증분 재색인을 잰다. 사본 루트에 표지 파일(내용 = 사본 경로)이 있어야 하고,
+//! # notes-copy 설정의 root 가 그 사본이어야 한다
+//! realpath /tmp/notes-copy > /tmp/notes-copy/.hapax-incr-copy
 //! hapax-bench cli-incremental --bin target/release/hapax --corpus notes-copy --root /tmp/notes-copy
 //! ```
 
@@ -412,10 +414,10 @@ enum Command {
         /// `hapax` 바이너리
         #[arg(long)]
         bin: PathBuf,
-        /// 사본 말뭉치 이름(설정의 root 가 `--root` 여야 한다)
+        /// 사본 말뭉치 이름(설정의 root 가 `--root` 여야 한다 — 다르면 거부한다)
         #[arg(long)]
         corpus: String,
-        /// 사본 루트
+        /// 사본 루트. 표지 파일 `.hapax-incr-copy` 의 내용이 이 경로(canonicalize)여야 한다
         #[arg(long)]
         root: PathBuf,
         /// 잴 arm(여러 번)
