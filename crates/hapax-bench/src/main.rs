@@ -41,10 +41,13 @@
 //! ```sh
 //! hapax-bench cli-latency --bin target/release/hapax --corpus notes --arm ws --topics topics.tsv \
 //!   --raw ~/.cache/hapax/w2-cli/notes-ws.jsonl
+//! # 말뭉치 사본(루트에 표지 파일 .hapax-incr-copy)을 실제로 고치며 증분 재색인을 잰다
+//! hapax-bench cli-incremental --bin target/release/hapax --corpus notes-copy --root /tmp/notes-copy
 //! ```
 
 mod ab;
 mod baseline;
+mod cli_incremental;
 mod cli_latency;
 mod engine;
 mod judge;
@@ -402,6 +405,37 @@ enum Command {
         /// 표본 원자료 JSONL(비공개 위치)
         #[arg(long)]
         raw: Option<PathBuf>,
+    },
+    /// 말뭉치 **사본**을 실제로 고치며(수정·추가·삭제) `hapax` auto 왕복과 재색인 단계를 재고, 매번 `hapax index
+    /// --full` 과 바이트가 같은지 본다. 루트에 표지 파일 `.hapax-incr-copy` 가 없으면 거부한다. 화면에는 집계만 낸다
+    CliIncremental {
+        /// `hapax` 바이너리
+        #[arg(long)]
+        bin: PathBuf,
+        /// 사본 말뭉치 이름(설정의 root 가 `--root` 여야 한다)
+        #[arg(long)]
+        corpus: String,
+        /// 사본 루트
+        #[arg(long)]
+        root: PathBuf,
+        /// 잴 arm(여러 번)
+        #[arg(long = "arm", value_enum, default_values_t = [Arm::Ws, Arm::M])]
+        arms: Vec<Arm>,
+        /// 편집 종류(여러 번): modify-<n>·add·delete
+        #[arg(long = "edit", default_values_t = ["modify-1".to_owned(), "add".to_owned(),
+              "delete".to_owned(), "modify-10".to_owned(), "modify-100".to_owned()])]
+        edits: Vec<String>,
+        /// 편집마다 반복 수
+        #[arg(long, default_value_t = 5)]
+        trials: usize,
+        /// 파일 하나를 고친 뒤 `hapax index`(병합)·`--full` 의 최대 RSS 를 재는 횟수(arm 마다)
+        #[arg(long, default_value_t = 2)]
+        rss_runs: usize,
+        /// 검색 질의(결과에는 쓰지 않는다)
+        #[arg(long, default_value = "hapax")]
+        query: String,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
     },
 }
 
@@ -1127,6 +1161,35 @@ fn main() -> Result<()> {
                 raw: raw.as_deref(),
             };
             let summary = cli_latency::run(&options)?;
+            println!("{}", serde_json::to_string(&summary)?);
+        }
+        Command::CliIncremental {
+            bin,
+            corpus,
+            root,
+            arms,
+            edits,
+            trials,
+            rss_runs,
+            query,
+            seed,
+        } => {
+            let options = cli_incremental::Options {
+                bin: &bin,
+                corpus: &corpus,
+                root: &root,
+                cache: cache.join("corpora").join(&corpus),
+                arms: arms.iter().map(|a| a.name()).collect(),
+                edits: edits
+                    .iter()
+                    .map(|e| cli_incremental::Edit::parse(e))
+                    .collect::<Result<_>>()?,
+                trials,
+                rss_runs,
+                query: &query,
+                seed,
+            };
+            let summary = cli_incremental::run(&options)?;
             println!("{}", serde_json::to_string(&summary)?);
         }
     }
