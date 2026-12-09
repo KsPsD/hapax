@@ -7,7 +7,7 @@
 ```sh
 hapax-bench fetch                                   # 매니페스트대로 받고 크기·sha256 대조
 hapax-bench index  --arm m [--threads 4]            # 기준선 색인(ws | m)
-hapax-bench search --arm m --split dev [--k 100]    # → $CACHE/runs/miracl-ko-dev-m.run
+hapax-bench search --arm m --split dev [--k 100] [--out x.run]   # 기본 출력 $CACHE/runs/miracl-ko-dev-m.run
 hapax-bench query-stats --split dev                 # 분석기만 돌려 질의당 단어 수(색인 불필요)
 ```
 
@@ -55,5 +55,7 @@ hapax-bench query-stats --split dev                 # 분석기만 돌려 질의
   - 분석 지문은 분석 규칙 상수(정지 품사·구두점 범주·분해 방식 등), 스키마, Cargo.lock 의 tantivy·lindera·유니코드 범주표 판, 탐침 문장의 분석 결과, 분석 코드 개정 번호(`ANALYSIS_REVISION`)를 해시한다.
   - 말뭉치 지문은 파일 sha256 과 문서 구성 규칙(제목과 본문을 잇는 방식)을 해시한다.
   - 지문 값은 테스트로 고정돼 있다. 지문이 바뀌면 테스트가 깨지고, 그것이 색인을 다시 만들라는 신호다.
-  - 분석 코드의 논리만 바뀌고 위 값이 모두 그대로인 변화는 잡지 못한다. 그런 변경을 할 때는 개정 번호를 올린다.
+  - 잡지 못하는 것:
+    - 분석이나 말뭉치 읽기·문서 구성의 논리만 바뀌고 위 값이 모두 그대로인 변화. 그런 변경을 할 때는 개정 번호를 올린다.
+    - 툴체인. ws 의 영숫자 판정과 두 팔의 소문자화는 rustc 판에 딸린 유니코드 표를 쓴다. 결과 문서의 수치는 rustc 1.100(Unicode 18)으로 냈다.
 - **사전.** `m` 의 형태소 사전은 lindera 가 빌드 때 받아 바이너리에 넣는다(sha256 고정). 그래서 첫 빌드에 네트워크가 필요하다.

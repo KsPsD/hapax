@@ -198,13 +198,18 @@ fn punctuation_runs(text: &str) -> Vec<(bool, &str)> {
     runs
 }
 
+/// M 팔의 tantivy 분석기: 형태소 분석기가 공백으로 이어 낸 단어를 자르고 소문자로 바꾼다.
+/// 색인([`register`])과 질의·탐침([`query_terms`])이 이 함수 하나를 같이 써서, 한쪽만 바뀌는 일이 없게 한다.
+fn m_text_analyzer() -> TextAnalyzer {
+    TextAnalyzer::builder(WhitespaceTokenizer::default())
+        .filter(LowerCaser)
+        .build()
+}
+
 fn register(index: &Index) {
-    index.tokenizers().register(
-        Arm::M.tokenizer(),
-        TextAnalyzer::builder(WhitespaceTokenizer::default())
-            .filter(LowerCaser)
-            .build(),
-    );
+    index
+        .tokenizers()
+        .register(Arm::M.tokenizer(), m_text_analyzer());
 }
 
 fn schema(arm: Arm) -> Schema {
@@ -227,7 +232,7 @@ pub struct Condition {
     pub variant: String,
     /// 분석 지문([`analyzer_fingerprint`])
     pub analyzer: String,
-    /// 말뭉치 지문. MIRACL 은 매니페스트의 sha256 들과 문서 구성 규칙, 노트는 얼린 사본의 sha256 이다
+    /// 말뭉치 지문. 매니페스트의 sha256 들과 문서 구성 규칙([`crate::miracl::corpus_fingerprint`])
     pub corpus: String,
 }
 
@@ -240,8 +245,9 @@ struct IndexMeta {
 
 const META_FILE: &str = "hapax-index.json";
 
-/// 분석 코드의 논리를 바꾸면 올린다. 설정 상수·스키마·의존성 판·탐침 출력은 지문에 따로 들어가므로
-/// 그것들만 바뀐 경우에는 올리지 않아도 된다. 논리만 바뀌고 탐침 출력이 그대로인 변화는 이 번호로만 잡힌다.
+/// 색인 내용을 정하는 코드(분석 논리, 말뭉치 읽기·문서 구성)의 논리를 바꾸면 올린다. 설정 상수·스키마·
+/// 의존성 판·탐침 출력은 지문에 따로 들어가므로 그것들만 바뀐 경우에는 올리지 않아도 된다. 논리만 바뀌고
+/// 탐침 출력이 그대로인 변화는 이 번호로만 잡힌다. 분석 지문에 들어가므로 올리면 모든 색인이 낡은 것이 된다.
 pub const ANALYSIS_REVISION: u32 = 1;
 
 /// 분석기 탐침: 조사·어미·복합어·한자·영숫자·구두점·기호·이모지와, 정지 품사(관형사·접사·조사·어미)를 섞었다.
@@ -433,9 +439,7 @@ pub fn query_terms(arm: Arm, morph: Option<&Morph>, query: &str) -> Result<Vec<S
         Arm::Ws => tantivy::tokenizer::TokenizerManager::default()
             .get(arm.tokenizer())
             .context("tantivy 기본 분석기")?,
-        Arm::M => TextAnalyzer::builder(WhitespaceTokenizer::default())
-            .filter(LowerCaser)
-            .build(),
+        Arm::M => m_text_analyzer(),
     };
     let mut terms = Vec::new();
     let mut stream = analyzer.token_stream(&text);
