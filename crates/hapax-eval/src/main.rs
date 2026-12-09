@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use hapax_eval::compare::{GUARD, PRIMARY};
-use hapax_eval::{CompareConfig, Evaluation, Metric, Qrels, Report, Run, compare};
+use hapax_eval::{
+    Agreement, CompareConfig, Evaluation, Metric, Qrels, Report, Run, agreement, compare,
+};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -64,6 +66,14 @@ enum Command {
         /// Recall@20 비열등 한계, [0, 1)
         #[arg(long, default_value_t = 0.02)]
         margin: f64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 두 판정 집합의 일치도(판정자 간·자기 일치): 일치율, 단순·선형·이차 가중 Cohen κ, 혼동표
+    Agree {
+        /// 판정 집합(qrels) 두 개. 둘 다 판정한 (qid, docid) 쌍만 센다
+        #[arg(long = "qrels", required = true)]
+        qrels: Vec<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -139,6 +149,42 @@ fn main() -> Result<()> {
                 print_compare_table(&mut out, &report)?;
             }
         }
+        Command::Agree { qrels, json } => {
+            ensure!(qrels.len() == 2, "--qrels 는 정확히 두 번 준다");
+            let a = Qrels::from_path(&qrels[0])?;
+            let b = Qrels::from_path(&qrels[1])?;
+            let result = agreement(&a, &b);
+            ensure!(
+                result.pairs > 0,
+                "두 판정 집합에 공통 (qid, docid) 쌍이 없다"
+            );
+            let mut out = io::stdout().lock();
+            if json {
+                serde_json::to_writer_pretty(&mut out, &result)?;
+                writeln!(out)?;
+            } else {
+                print_agreement(&mut out, &result)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_agreement(out: &mut impl Write, r: &Agreement) -> Result<()> {
+    writeln!(
+        out,
+        "공통 쌍 {} (a 에만 {}, b 에만 {}) · 일치율 {} · κ {} · 선형 가중 κ {} · 이차 가중 κ {}",
+        r.pairs,
+        r.only_a,
+        r.only_b,
+        fmt_value(r.exact),
+        fmt_value(r.kappa),
+        fmt_value(r.kappa_linear),
+        fmt_value(r.kappa_quadratic)
+    )?;
+    writeln!(out, "혼동표 (a 등급, b 등급, 쌍 수):")?;
+    for (ga, gb, n) in &r.confusion {
+        writeln!(out, "  {ga:>3} {gb:>3} {n:>6}")?;
     }
     Ok(())
 }

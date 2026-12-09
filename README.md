@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/KsPsD/hapax/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KsPsD/hapax/actions/workflows/ci.yml)
 [![MSRV](https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust)](Cargo.toml)
-[![status](https://img.shields.io/badge/status-week%201%20of%204-blue)](#로드맵)
+[![status](https://img.shields.io/badge/status-week%202%20of%204-blue)](#로드맵)
 
 <sub><i>hapax legomenon</i> — 말뭉치에 딱 한 번 나오는 단어. 드문 단어일수록 정보량이 크다(IDF 의 직관).</sub>
 
@@ -16,7 +16,7 @@
 
 ---
 
-hapax 는 평문(마크다운 노트·문서) 말뭉치를 위한 어휘 검색 엔진이다. 기능을 늘리기보다 한 질문을 깊게 판다: **평문을 어떻게 색인하면 더 잘 찾는가.** 근거는 수식과 측정으로 대고, "더 잘 찾는다"는 고정된 질의·정답 세트의 숫자로만 말한다.
+hapax 는 평문(마크다운 노트·문서) 말뭉치를 위한 어휘 검색 엔진이다. 기능을 늘리기보다 한 질문을 깊게 판다: **평문을 어떻게 색인하면 더 잘 찾는가.** 근거는 수식과 측정으로 대고, "더 잘 찾는다"는 숫자로만 말한다. 최종 판정은 에이전트가 같은 과제를 더 적은 도구 호출·토큰으로 푸는지이고, 엔진을 손볼 때는 고정된 질의·정답 세트의 지표를 본다.
 
 - **평가기가 먼저다.** 엔진보다 평가기 [`hapax-eval`](crates/hapax-eval)을 먼저 만들었다. 모든 비교는 Δ, 95% CI, 검정 p, 검출 한계를 함께 낸다.
 - **다시 돌리면 같은 숫자가 나온다.** 공개 데이터는 리비전과 sha256 을 고정한다. 색인을 다시 만들어도 같은 `--k` 의 run 이 바이트 단위로 같고, run 은 sha256 으로 기록한다.
@@ -33,7 +33,8 @@ MIRACL 한국어 dev(213 질의)에서 잰 BM25 기준선이다. hapax 엔진은
 | tantivy BM25 | 형태소 (M) | **0.4203** | **0.6205** | **0.8268** | 124.5 MB | 6.6 ms |
 | Pyserini BM25 <sub>참고</sub> | Lucene Nori | 0.453 | — | 0.858 | — | — |
 
-- **형태소 분석이 실질 기준선이다.** M − ws 의 nDCG@10 Δ 는 +0.158(95% CI [+0.117, +0.199])이다. 정답을 100위 안에 하나도 넣지 못하는 질의가 41% 에서 9% 로 준다.
+- **MIRACL 에서는 형태소 분석이 실질 기준선이다.** M − ws 의 nDCG@10 Δ 는 +0.158(95% CI [+0.117, +0.199])이다. 정답을 100위 안에 하나도 넣지 못하는 질의가 41% 에서 9% 로 준다.
+- **개인 노트에서는 방향이 반대였다.** 노트 5,833개·실제 요구 질의 20개 파일럿에서 M − ws 는 nDCG@10 Δ −0.110(95% CI [−0.214, −0.009], p 0.056 으로 경계선)이다. 판정 조건을 바꾼 네 판정 모두 M 이 낮았다. 가설은 ko-dic 이 기술 노트의 외래어·제품명을 문맥마다 다르게 조각내는 것이다("노션" → "놀", "노션 페이지" → "노·션·페이지"). 판정 신뢰도·검출 한계와 함께 [results/w1-vault-pilot.md](results/w1-vault-pilot.md) 에 있다.
 - **Pyserini 와의 차이(0.033)** 는 대부분 BM25 매개변수(k1·b) 차이로 본다. 2주 차에 hapax BM25 로 확정한다.
 - 측정 환경: 4 vCPU ARM64, 질의는 단일 스레드로 따뜻한 캐시에서 쟀다. 수치·해석·재현 절차는 [results/w1-miracl-baselines.md](results/w1-miracl-baselines.md) 에 있다.
 
@@ -115,12 +116,12 @@ flowchart LR
 
 | 주 | 만드는 것 | 완료 판정 |
 |---|---|---|
-| **1** ◀ | `hapax-eval`, MIRACL-ko 적재, tantivy 기준선(어절·형태소), 비공개 노트 평가 파일럿 | 손계산 사례 일치, 기준선 nDCG@10 재현 ±0.005 |
-| 2 | 역색인(fst 사전·VByte·위치) + BM25 + oracle + `hapax search` CLI | oracle 과 top-k 100% 일치, CLI 1회 cold p95 < 1초 |
+| 1 | `hapax-eval`, MIRACL-ko 적재, tantivy 기준선(어절·형태소), 비공개 노트 평가 파일럿 | 손계산 사례 일치, 기준선 nDCG@10 재현 ±0.005, 판정 신뢰도·검출 한계 |
+| **2** ◀ | 에이전트 A/B 파일럿(rg 만 대 rg + 검색 도구) 먼저, 그다음 역색인(fst 사전·VByte·위치) + BM25 + oracle + `hapax search` CLI | A/B 의 도달률·호출 수·토큰 Δ, oracle 과 top-k 100% 일치, CLI 1회 cold p95 < 1초 |
 | 3 | 한국어 분석기 비교(어절·바이그램·형태소·RRF), 바뀐 파일을 질의 때 반영하는 오버레이, 여러 말뭉치 통계 합산 | 비교마다 Δ·95% CI |
-| 4 | BM25F(+ BM25+), 에이전트 A/B, 잠금 평가셋 최종 비교 | 최종 후보 대 tantivy+형태소 Δ·CI |
+| 4 | BM25F(+ BM25+), 에이전트 A/B 최종, 잠금 평가셋 최종 비교 | 최종 후보 대 기준선 Δ·CI, A/B Δ |
 
-1주 차 진행: 평가기 ✅ · MIRACL-ko 기준선 ✅ · 노트 평가 파일럿 ⏳
+1주 차: 평가기 ✅ · MIRACL-ko 기준선 ✅ · 노트 평가 파일럿 ✅
 
 ### 증명
 

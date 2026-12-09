@@ -105,6 +105,9 @@ fn case05_missing_query_counts_as_zero() {
     assert_eq!(e.qids, ["q1", "q2"]);
     assert_eq!(e.missing_from_run, ["q2"]);
     assert_close(e.mean(Metric::Ndcg(10)).unwrap(), 0.5);
+    // 빠진 질의의 값은 +0 이다(-0 이면 질의별 출력에 `-0` 으로 찍힌다).
+    let missing = e.column(Metric::Ndcg(10)).unwrap()[1];
+    assert!(missing == 0.0 && missing.is_sign_positive(), "{missing:?}");
 }
 
 /// 사례 6 — 정답이 없는 질의(q4)는 빼고, qrels 에 없는 질의(q3)는 무시한다.

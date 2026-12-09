@@ -6,18 +6,37 @@
 //! hapax-bench search --arm m --split dev             # run → $CACHE/runs/miracl-ko-dev-m.run
 //! hapax-eval eval --qrels $CACHE/miracl-ko/qrels/dev.tsv --run $CACHE/runs/miracl-ko-dev-m.run
 //! ```
+//!
+//! 비공개 노트 말뭉치 평가(출력은 모두 비공개 — `data/private/` 아래나 저장소 밖에만 쓴다):
+//!
+//! ```sh
+//! hapax-bench seeds --sessions <세션 기록 폴더> --root <말뭉치 경로 조각> --out seeds.jsonl
+//! hapax-bench notes-snapshot --corpus corpus.json   # 노트 폴더를 사본 하나로 얼린다
+//! hapax-bench notes-index --corpus corpus.json --arm m
+//! hapax-bench notes-search --corpus corpus.json --arm m --topics topics.tsv --out m.run
+//! hapax-bench pool --corpus corpus.json --topics topics.tsv --run ws.run --run m.run --out-dir packets
+//! hapax-bench judge --packets packets --model opus --out judgments/opus   # 묶음마다 새 맥락의 claude -p
+//! ```
 
 mod baseline;
+mod judge;
 mod miracl;
+mod notes;
+mod pool;
+mod seeds;
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::Result;
+use std::collections::{BTreeSet, HashMap};
+
+use sha2::Digest as _;
+
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use hapax_eval::trec::write_ranking;
+use hapax_eval::trec::{Run, write_ranking};
 
 use baseline::{Arm, Morph};
 use miracl::Split;
@@ -66,11 +85,186 @@ enum Command {
         #[arg(long)]
         keep_punct: bool,
     },
+    /// 글을 팔의 분석기로 돌려 색인 단어를 한 줄에 하나씩 보인다(디버깅용)
+    Analyze {
+        #[arg(long, value_enum)]
+        arm: Arm,
+        /// M 팔에서 구두점·기호로 시작하는 토큰을 남긴다
+        #[arg(long)]
+        keep_punct: bool,
+        /// 분석할 글(여러 개면 줄마다 따로)
+        #[arg(required = true)]
+        text: Vec<String>,
+    },
     /// 분석기만 돌려 질의당 단어 수를 본다(색인 불필요)
     QueryStats {
         #[arg(long, value_enum)]
         split: Split,
     },
+    /// 세션 기록(Claude Code jsonl)에서 말뭉치를 검색한 호출을 뽑는다 — 실제 정보 요구의 씨앗
+    Seeds {
+        /// 세션 기록 폴더(프로젝트 폴더들의 부모)
+        #[arg(long)]
+        sessions: PathBuf,
+        /// 말뭉치를 가리키는 경로 조각(검색 명령·Read 경로에서 찾는다)
+        #[arg(long)]
+        root: String,
+        /// 프로젝트 폴더 이름에 이 조각이 있는 것만 쓴다(여러 번, 생략하면 전부, `=이름` 은 정확히 일치)
+        #[arg(long = "project")]
+        projects: Vec<String>,
+        /// 프로젝트 폴더 이름에 이 조각이 있으면 건너뛴다(여러 번 줄 수 있다)
+        #[arg(long = "exclude-project")]
+        exclude_projects: Vec<String>,
+        /// 말뭉치 설정. 주면 그 제외 규칙(폴더·단어)으로 씨앗도 거른다
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+        /// 검색 뒤 몇 번의 도구 호출 안에서 연 파일을 모을지
+        #[arg(long, default_value_t = 30)]
+        lookahead: usize,
+        /// JSONL 출력(비공개)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 노트 말뭉치(설정 JSON)를 읽어 사본 하나로 얼린다 → $CACHE/notes/<이름>/snapshot.jsonl.
+    /// 색인·검색·판정 풀은 이 사본만 읽는다
+    NotesSnapshot {
+        #[arg(long)]
+        corpus: PathBuf,
+    },
+    /// 얼린 노트 사본을 기준선으로 색인한다 → $CACHE/notes/<이름>/index-<팔>/
+    NotesIndex {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long, value_enum)]
+        arm: Arm,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+    /// 노트 말뭉치 색인으로 질의 TSV(qid 탭 질의)를 돌려 TREC run 을 쓴다
+    NotesSearch {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long, value_enum)]
+        arm: Arm,
+        #[arg(long)]
+        topics: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        k: usize,
+        /// run 출력(비공개)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 판정 풀(run 들의 상위 depth 합집합 + 추가 문서, 질의마다 섞음)과 질의별 판정 묶음을 만든다
+    Pool {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long)]
+        topics: PathBuf,
+        #[arg(long = "run", required = true)]
+        runs: Vec<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        depth: usize,
+        /// 더 넣을 문서 TSV(qid 탭 말뭉치 루트 기준 경로)
+        #[arg(long)]
+        extra: Option<PathBuf>,
+        /// 판정자에게 보일 정보 요구 TSV(qid 탭 설명)
+        #[arg(long)]
+        needs: Option<PathBuf>,
+        /// 이 길이(문자)까지는 본문을 다 보인다. 더 길면 앞부분과 뒤쪽 발췌(질의 낱말 주변)를 보인다
+        #[arg(long, default_value_t = 20_000)]
+        max_chars: usize,
+        #[arg(long, default_value_t = 20_261_208)]
+        seed: u64,
+        /// 출력 폴더(비공개): pool.tsv 와 질의별 <qid>.md
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+    /// 판정 묶음마다 새 맥락의 `claude -p`(도구·MCP 없음)로 0/1/2 판정을 받아 qrels 로 쓴다.
+    /// 이미 판정한 질의는 건너뛰어 끊긴 판정을 이어 간다
+    Judge {
+        /// `pool` 의 출력 폴더(pool.tsv 와 <qid>.md)
+        #[arg(long)]
+        packets: PathBuf,
+        /// claude 모델 이름(예: opus, fable, sonnet)
+        #[arg(long)]
+        model: String,
+        /// 출력 폴더(비공개): <qid>.qrels·<qid>.reasons.tsv·<qid>.json·all.qrels·summary.json
+        #[arg(long)]
+        out: PathBuf,
+        /// 이 질의만 판정한다(여러 번 줄 수 있다. 생략하면 전부)
+        #[arg(long = "qid")]
+        qids: Vec<String>,
+        /// 호출 실패나 풀과 다른 답이 나오면 몇 번까지 부를지
+        #[arg(long, default_value_t = 2)]
+        attempts: usize,
+        /// claude 실행 파일(`/` 가 들어 있으면 지금 폴더 기준 경로)
+        #[arg(long, default_value = "claude")]
+        claude: String,
+    },
+}
+
+/// 경로를 절대 경로로 풀고, 이미 있는 가장 가까운 조상을 `canonicalize` 한다(심볼릭 링크·`..` 해소).
+/// 아직 없는 꼬리 부분에 `..` 가 있으면 오류다. 끊긴 심볼릭 링크도 "있는" 것으로 쳐서 풀다가 오류가 난다
+/// (없는 꼬리로 보면 그 링크를 따라 쓰는 파일이 엉뚱한 곳에 생긴다).
+fn resolve_path(path: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let components: Vec<Component<'_>> = absolute.components().collect();
+    let mut split = components.len();
+    while split > 1
+        && fs::symlink_metadata(components[..split].iter().collect::<PathBuf>()).is_err()
+    {
+        split -= 1;
+    }
+    let existing: PathBuf = components[..split].iter().collect();
+    let mut resolved = fs::canonicalize(&existing).with_context(|| {
+        format!(
+            "{} 를 풀지 못했다(끊긴 심볼릭 링크일 수 있다)",
+            existing.display()
+        )
+    })?;
+    for component in &components[split..] {
+        match component {
+            Component::Normal(name) => resolved.push(name),
+            Component::CurDir => {}
+            _ => bail!("{} 의 아직 없는 부분에 `..` 가 있다", path.display()),
+        }
+    }
+    Ok(resolved)
+}
+
+/// 비공개 출력(노트 본문·질의·판정·색인)이 git 작업 트리의 공개 경로에 떨어지는 것을 막는다.
+///
+/// 경로를 [`resolve_path`] 로 풀고, 그 위로 `.git`(폴더나 작업 트리의 파일)이 있는 첫 폴더를 작업 트리 루트로 본다.
+/// 작업 트리 안이면 `<루트>/data/private/` 아래만 허용한다(그 폴더는 `.gitignore` 에 있다). 어느 폴더에서 실행하든,
+/// `..`·심볼릭 링크를 거치든 같은 판정이다. 실수 방지용이다 — 파일을 다 쓴 뒤의 `git add` 까지 막지는 않는다.
+fn ensure_private(path: &Path) -> Result<()> {
+    let resolved = resolve_path(path)?;
+    let Some(root) = resolved.ancestors().find(|dir| dir.join(".git").exists()) else {
+        return Ok(());
+    };
+    ensure!(
+        resolved.starts_with(root.join("data").join("private")),
+        "{} 는 git 작업 트리 {} 안의 공개 경로다 — 비공개 출력은 그 저장소의 data/private/ 아래나 저장소 밖에 둔다",
+        path.display(),
+        root.display()
+    );
+    Ok(())
+}
+
+/// `notes-search` 가 run 옆에 쓰는 조건 파일(`<run>.cond.json`).
+fn run_condition_path(run: &Path) -> PathBuf {
+    let mut name = run.as_os_str().to_owned();
+    name.push(".cond.json");
+    PathBuf::from(name)
+}
+
+fn notes_dir(cache: &Path, config: &notes::CorpusConfig) -> PathBuf {
+    cache.join("notes").join(&config.name)
 }
 
 fn variant(arm: Arm, keep_punct: bool) -> String {
@@ -93,6 +287,15 @@ fn condition(arm: Arm, keep_punct: bool, morph: Option<&Morph>) -> Result<baseli
         variant: variant(arm, keep_punct),
         analyzer: baseline::analyzer_fingerprint(arm, morph)?,
         corpus: miracl::corpus_fingerprint()?,
+    })
+}
+
+/// 노트 사본 색인의 조건. 말뭉치 지문은 사본 파일의 sha256 이다.
+fn notes_condition(arm: Arm, morph: Option<&Morph>, snapshot: &str) -> Result<baseline::Condition> {
+    Ok(baseline::Condition {
+        variant: variant(arm, false),
+        analyzer: baseline::analyzer_fingerprint(arm, morph)?,
+        corpus: format!("notes:{snapshot}"),
     })
 }
 
@@ -155,6 +358,17 @@ fn main() -> Result<()> {
             );
             println!("{}", serde_json::to_string(&stats)?);
         }
+        Command::Analyze {
+            arm,
+            keep_punct,
+            text,
+        } => {
+            let morph = morph_for(arm, keep_punct)?;
+            for line in &text {
+                let terms = baseline::query_terms(arm, morph.as_ref(), line)?;
+                println!("{line}\t{}", terms.join(" | "));
+            }
+        }
         Command::QueryStats { split } => {
             let topics = miracl::read_topics(&data, split)?;
             for (arm, keep_punct) in [(Arm::Ws, false), (Arm::M, false), (Arm::M, true)] {
@@ -175,6 +389,268 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Command::Seeds {
+            sessions,
+            root,
+            projects,
+            exclude_projects,
+            corpus,
+            lookahead,
+            out,
+        } => {
+            ensure_private(&out)?;
+            let mut filter = seeds::Filter {
+                projects,
+                exclude_projects,
+                ..Default::default()
+            };
+            if let Some(corpus) = corpus {
+                let config = notes::CorpusConfig::from_path(&corpus)?;
+                filter.drop_if_contains = config.exclude_if_contains;
+                filter.exclude_dirs = config.exclude_dirs;
+            }
+            let (seeds, dropped) = seeds::extract(&sessions, &root, &filter, lookahead)?;
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut file = BufWriter::new(File::create(&out)?);
+            for seed in &seeds {
+                serde_json::to_writer(&mut file, seed)?;
+                writeln!(file)?;
+            }
+            file.flush()?;
+            let sessions_with_seeds = seeds
+                .iter()
+                .map(|s| (&s.project, &s.session))
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            eprintln!(
+                "씨앗 {}개(세션 {}개) → {} · 버림 {}",
+                seeds.len(),
+                sessions_with_seeds,
+                out.display(),
+                serde_json::to_string(&dropped)?
+            );
+        }
+        Command::NotesSnapshot { corpus } => {
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let base = notes_dir(&cache, &config);
+            ensure_private(&base)?;
+            let notes = notes::read(&config)?;
+            let fingerprint = notes::write_snapshot(&base, &notes)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "notes": notes.passages.len(),
+                    "excluded_by_dir": notes.excluded_by_dir,
+                    "excluded_by_content": notes.excluded_by_content,
+                    "redacted_lines": notes.redacted_lines,
+                    "skipped_non_utf8": notes.skipped_non_utf8,
+                    "skipped_links": notes.skipped_links,
+                    "snapshot": fingerprint,
+                })
+            );
+        }
+        Command::NotesIndex {
+            corpus,
+            arm,
+            threads,
+        } => {
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let base = notes_dir(&cache, &config);
+            ensure_private(&base)?;
+            let snapshot = notes::read_snapshot(&base)?;
+            let morph = morph_for(arm, false)?;
+            let condition = notes_condition(arm, morph.as_ref(), &snapshot.fingerprint)?;
+            let stats = baseline::build(
+                &base.join(format!("index-{}", arm.name())),
+                arm,
+                &snapshot.passages,
+                morph.as_ref(),
+                threads,
+                &condition,
+            )?;
+            println!("{}", serde_json::to_string(&stats)?);
+        }
+        Command::NotesSearch {
+            corpus,
+            arm,
+            topics,
+            k,
+            out,
+        } => {
+            ensure_private(&out)?;
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let base = notes_dir(&cache, &config);
+            let fingerprint = notes::fingerprint(&base.join(notes::SNAPSHOT_FILE))?;
+            let topics = pool::read_unique_pairs(&topics)?;
+            let morph = morph_for(arm, false)?;
+            let condition = notes_condition(arm, morph.as_ref(), &fingerprint)?;
+            let (results, stats) = baseline::search(
+                &base.join(format!("index-{}", arm.name())),
+                arm,
+                morph.as_ref(),
+                &topics,
+                k,
+                &condition,
+            )?;
+            write_run(&out, &format!("tantivy-{}", arm.name()), &results)?;
+            // run 이 어느 사본·분석에서 나왔는지 옆에 적는다. pool 이 이걸로 사본과 짝을 확인한다.
+            fs::write(
+                run_condition_path(&out),
+                serde_json::to_string_pretty(
+                    &serde_json::json!({ "condition": condition, "k": k }),
+                )?,
+            )?;
+            println!("{}", serde_json::to_string(&stats)?);
+        }
+        Command::Judge {
+            packets,
+            model,
+            out,
+            qids,
+            attempts,
+            claude,
+        } => {
+            ensure_private(&out)?;
+            let summary = judge::run(&judge::Options {
+                packets: &packets,
+                out: &out,
+                model: &model,
+                claude: &claude,
+                attempts,
+                qids: &qids,
+            })?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "model": summary.model,
+                    "rubric": summary.rubric,
+                    "cli_versions": summary.cli_versions,
+                    "models": summary.models,
+                    "judged_now": summary.judged_now,
+                    "skipped": summary.skipped,
+                    "judged": summary.judged,
+                    "pending": summary.pending,
+                    "pairs": summary.pairs,
+                    "wall_secs": summary.wall_secs,
+                    "cost_usd": summary.cost_usd,
+                    "thinking_tokens": summary.thinking_tokens,
+                    "failed_attempts": summary.failed_attempts,
+                    "failed_cost_usd": summary.failed_cost_usd,
+                })
+            );
+        }
+        Command::Pool {
+            corpus,
+            topics,
+            runs,
+            depth,
+            extra,
+            needs,
+            max_chars,
+            seed,
+            out_dir,
+        } => {
+            ensure_private(&out_dir)?;
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let notes = notes::read_snapshot(&notes_dir(&cache, &config))?;
+            let docs: HashMap<String, pool::Doc<'_>> = notes
+                .paths
+                .iter()
+                .zip(&notes.passages)
+                .map(|((docid, path), passage)| {
+                    (
+                        docid.clone(),
+                        pool::Doc {
+                            path,
+                            text: &passage.text,
+                        },
+                    )
+                })
+                .collect();
+            let topics = pool::read_unique_pairs(&topics)?;
+            let qids: Vec<String> = topics.iter().map(|(qid, _)| qid.clone()).collect();
+            // run 은 지금 사본으로 만든 것이어야 한다. 사본을 다시 뜬 뒤 옛 run 으로 풀을 만들면
+            // 순위는 옛 본문, 판정은 새 본문이 된다.
+            let corpus_now = format!("notes:{}", notes.fingerprint);
+            let mut run_files = Vec::new();
+            for path in &runs {
+                let cond_path = run_condition_path(path);
+                let cond: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(&cond_path).with_context(|| {
+                        format!(
+                            "{} 가 없다 — notes-search 로 run 을 다시 만들어라",
+                            cond_path.display()
+                        )
+                    })?)?;
+                let corpus_of_run = cond["condition"]["corpus"].as_str().unwrap_or("");
+                ensure!(
+                    corpus_of_run == corpus_now,
+                    "{} 는 다른 사본({corpus_of_run})에서 나온 run 이다. 지금 사본은 {corpus_now}",
+                    path.display()
+                );
+                let bytes = fs::read(path)?;
+                run_files.push(serde_json::json!({
+                    "file": path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    "sha256": format!("{:x}", sha2::Sha256::digest(&bytes)),
+                    "condition": cond["condition"],
+                }));
+            }
+            let runs = runs
+                .iter()
+                .map(|path| Run::from_path(path))
+                .collect::<Result<Vec<_>>>()?;
+            let mut extra_docs = Vec::new();
+            if let Some(path) = extra {
+                let mut unknown_qids = BTreeSet::new();
+                let mut missing = 0usize;
+                for (qid, relative) in pool::read_pairs(&path)? {
+                    if !qids.contains(&qid) {
+                        unknown_qids.insert(qid);
+                        continue;
+                    }
+                    let docid = notes::docid(&relative);
+                    if docs.contains_key(&docid) {
+                        extra_docs.push((qid, docid));
+                    } else {
+                        missing += 1;
+                    }
+                }
+                ensure!(
+                    unknown_qids.is_empty(),
+                    "추가 문서의 qid {unknown_qids:?} 가 질의 목록에 없다"
+                );
+                ensure!(
+                    missing == 0,
+                    "추가 문서 {missing}개가 지금 사본에 없다(경로가 틀렸거나 말뭉치에서 빠진 노트)"
+                );
+            }
+            let needs: HashMap<String, String> = match needs {
+                Some(path) => pool::read_unique_pairs(&path)?.into_iter().collect(),
+                None => HashMap::new(),
+            };
+            let (built, stats) = pool::build(&runs, &qids, depth, &extra_docs, seed);
+            pool::write(&out_dir, &built, &topics, &needs, &docs, max_chars)?;
+            let meta = serde_json::json!({
+                "snapshot": notes.fingerprint,
+                "depth": depth,
+                "seed": seed,
+                "max_chars": max_chars,
+                "excerpt_radius": pool::EXCERPT_RADIUS,
+                "max_excerpts": pool::MAX_EXCERPTS,
+                "runs": run_files,
+                "pool": stats,
+            });
+            fs::write(
+                out_dir.join("pool.json"),
+                serde_json::to_string_pretty(&meta)?,
+            )?;
+            println!(
+                "{}",
+                serde_json::json!({ "pool": stats, "snapshot": notes.fingerprint })
+            );
+        }
     }
     Ok(())
 }
@@ -194,4 +670,47 @@ fn write_run(path: &Path, tag: &str, results: &[(String, baseline::Hits)]) -> Re
     }
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 가짜 저장소(`.git` 폴더 + data/private)에서 공개 경로로 새는 길을 막는지 본다.
+    #[cfg(unix)]
+    #[test]
+    fn private_outputs_cannot_reach_public_paths() {
+        let base = std::env::temp_dir().join(format!("hapax-private-{}", std::process::id()));
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("data/private")).unwrap();
+        fs::create_dir_all(repo.join("crates/x")).unwrap();
+        fs::create_dir_all(base.join("outside")).unwrap();
+        assert!(ensure_private(&repo.join("data/private/a/b.jsonl")).is_ok());
+        assert!(ensure_private(&base.join("outside/new/c.jsonl")).is_ok());
+        assert!(ensure_private(&repo.join("results/x.jsonl")).is_err());
+        // 하위 폴더 기준 경로, `..` 로 빠져나가기, 아직 없는 꼬리의 `..`.
+        assert!(ensure_private(&repo.join("crates/x/../../results/x")).is_err());
+        assert!(ensure_private(&repo.join("data/private/../../results/x")).is_err());
+        assert!(ensure_private(&repo.join("data/private/new/../../x")).is_err());
+        // data/private 안의 심볼릭 링크가 공개 경로를 가리키는 경우.
+        fs::create_dir_all(repo.join("results")).unwrap();
+        std::os::unix::fs::symlink(repo.join("results"), repo.join("data/private/link")).unwrap();
+        assert!(ensure_private(&repo.join("data/private/link/x.jsonl")).is_err());
+        // 끊긴 링크(대상이 아직 없다)를 거쳐 공개 경로에 쓰는 경우.
+        std::os::unix::fs::symlink(
+            repo.join("results/dangle.jsonl"),
+            repo.join("data/private/dangle.jsonl"),
+        )
+        .unwrap();
+        assert!(ensure_private(&repo.join("data/private/dangle.jsonl")).is_err());
+        std::os::unix::fs::symlink(repo.join("gone"), repo.join("data/private/gone")).unwrap();
+        assert!(ensure_private(&repo.join("data/private/gone/x.jsonl")).is_err());
+        // 작업 트리의 `.git` 이 파일이어도(worktree) 루트로 본다.
+        let worktree = base.join("worktree");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join(".git"), "gitdir: elsewhere\n").unwrap();
+        assert!(ensure_private(&worktree.join("cache/notes")).is_err());
+        fs::remove_dir_all(&base).unwrap();
+    }
 }

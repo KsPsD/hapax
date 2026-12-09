@@ -106,7 +106,9 @@ pub fn dcg(gains: impl IntoIterator<Item = f64>) -> f64 {
         .into_iter()
         .enumerate()
         .map(|(i, g)| g / (i as f64 + 2.0).log2())
-        .sum()
+        // f64 의 `sum()` 은 -0.0 에서 시작해 빈 순위의 DCG 가 -0 이 된다(질의별 출력에 `-0` 으로 찍힌다).
+        // 0.0 에서 접는다. 이득이 음이 아니므로 비어 있지 않은 순위의 값은 비트 단위로 같다.
+        .fold(0.0, |sum, x| sum + x)
 }
 
 impl fmt::Display for Metric {
