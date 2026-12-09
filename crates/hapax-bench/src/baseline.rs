@@ -9,22 +9,11 @@
 //! 점수의 마지막 비트와 근접 동점 순서는 질의당 결과 수 k 에도 달려 있다(Block-WAND 가 문턱에 따라 절 점수를
 //! 다른 순서로 더하는 탓으로 본다). 그래서 run 은 (코드, 데이터, k)가 같을 때 바이트 단위로 같다.
 
-use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use clap::ValueEnum;
-use lindera::analysis::token_filter::BoxTokenFilter;
-use lindera::analysis::token_filter::korean_decompound::{
-    KoreanDecompoundMode, KoreanDecompoundTokenFilter,
-};
-use lindera::analysis::token_filter::korean_stop_tags::KoreanStopTagsTokenFilter;
-use lindera::analysis::tokenizer::Tokenizer as LinderaTokenizer;
-use lindera::dictionary::load_dictionary;
-use lindera::mode::Mode;
-use lindera::segmenter::Segmenter;
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
@@ -33,169 +22,18 @@ use tantivy::query::{BooleanQuery, Occur, Query, TermQuery};
 use tantivy::schema::{FAST, IndexRecordOption, Schema, TextFieldIndexing, TextOptions};
 use tantivy::tokenizer::{LowerCaser, TextAnalyzer, WhitespaceTokenizer};
 use tantivy::{Index, IndexWriter, Term, doc};
-use unicode_general_category::{GeneralCategory as Gc, get_general_category};
+
+/// 분석기 arm 과 형태소 분석기는 엔진(`hapax-core`)과 같이 쓴다.
+pub use hapax_core::analysis::{Arm, Morph};
 
 use crate::miracl::Passage;
 
-/// Lucene Nori `KoreanPartOfSpeechStopFilter.DEFAULT_STOP_TAGS`(어미·조사·감탄사·부사·관형사·접사 등).
-pub const NORI_STOP_TAGS: [&str; 30] = [
-    "EP", "EF", "EC", "ETN", "ETM", "IC", "JKS", "JKC", "JKG", "JKO", "JKB", "JKV", "JKQ", "JX",
-    "JC", "MAG", "MAJ", "MM", "SP", "SSC", "SSO", "SC", "SE", "XPN", "XSA", "XSN", "XSV", "UNA",
-    "NA", "VSV",
-];
-
-/// Lucene Nori `KoreanTokenizer.isPunctuation`. Nori 는 기본으로(`discardPunctuation`) 토큰의 **첫 UTF-16 단위**가
-/// 이 판정에 걸리면 토큰을 버린다. 기본 다국어 평면 밖 글자(이모지 등)는 첫 단위가 서로게이트라 Java 의
-/// `Character.getType` 이 SURROGATE 를 내므로 구두점이 아니다. ㆍ(U+318D, 아래아)는 Nori 의 특례다.
-/// 범주표는 유니코드 16.0 이다(Lucene 9 를 도는 JDK 21 은 15.0 — 그 사이 새로 정해진 글자만 다를 수 있다).
-pub fn is_punctuation(c: char) -> bool {
-    if c == '\u{318D}' {
-        return true;
+/// arm 의 tantivy 토크나이저 이름.
+fn tokenizer(arm: Arm) -> &'static str {
+    match arm {
+        Arm::Ws => "default",
+        Arm::M => "hapax_m",
     }
-    if u32::from(c) > 0xFFFF {
-        return false;
-    }
-    NORI_PUNCT_CATEGORIES.contains(&get_general_category(c))
-}
-
-/// [`is_punctuation`] 이 구두점으로 보는 유니코드 일반 범주 16개(Nori 와 같은 목록).
-pub const NORI_PUNCT_CATEGORIES: [Gc; 16] = [
-    Gc::SpaceSeparator,
-    Gc::LineSeparator,
-    Gc::ParagraphSeparator,
-    Gc::Control,
-    Gc::Format,
-    Gc::DashPunctuation,
-    Gc::OpenPunctuation,
-    Gc::ClosePunctuation,
-    Gc::ConnectorPunctuation,
-    Gc::OtherPunctuation,
-    Gc::MathSymbol,
-    Gc::CurrencySymbol,
-    Gc::ModifierSymbol,
-    Gc::OtherSymbol,
-    Gc::InitialPunctuation,
-    Gc::FinalPunctuation,
-];
-
-/// 분석기 팔.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Arm {
-    /// tantivy 기본 토크나이저(영숫자 경계로 자르기 + 40바이트 이상 제거 + 소문자). 한국어는 어절 단위가 된다.
-    Ws,
-    /// lindera ko-dic 형태소 + 복합어·활용형 분해(Nori `discard`) + Nori 기본 품사 제외 + Nori 구두점 제외 + 소문자.
-    M,
-}
-
-impl Arm {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Ws => "ws",
-            Self::M => "m",
-        }
-    }
-
-    fn tokenizer(self) -> &'static str {
-        match self {
-            Self::Ws => "default",
-            Self::M => "hapax_m",
-        }
-    }
-}
-
-/// 형태소 분석기(M 팔). 표면형을 공백으로 이어 붙여 tantivy 공백 토크나이저에 넘긴다.
-pub struct Morph {
-    tokenizer: LinderaTokenizer,
-    discard_punct: bool,
-}
-
-impl Morph {
-    /// `discard_punct` 면 첫 글자가 [`is_punctuation`] 인 토큰을 버린다 — Nori 기본 동작이다.
-    pub fn new(discard_punct: bool) -> Result<Self> {
-        let dictionary =
-            load_dictionary("embedded://ko-dic").map_err(|e| anyhow!("ko-dic 사전 적재: {e}"))?;
-        let segmenter = Segmenter::new(Mode::Normal, dictionary, None);
-        let mut tokenizer = LinderaTokenizer::new(segmenter);
-        tokenizer.append_token_filter(BoxTokenFilter::from(KoreanDecompoundTokenFilter::new(
-            KoreanDecompoundMode::Discard,
-            KoreanDecompoundTokenFilter::default_types(),
-        )));
-        let tags: HashSet<String> = NORI_STOP_TAGS.iter().map(|t| t.to_string()).collect();
-        tokenizer.append_token_filter(BoxTokenFilter::from(KoreanStopTagsTokenFilter::new(tags)));
-        Ok(Self {
-            tokenizer,
-            discard_punct,
-        })
-    }
-
-    pub fn analyze(&self, text: &str) -> Result<String> {
-        let mut out = String::with_capacity(text.len());
-        self.push_terms(text, &mut out)?;
-        Ok(out)
-    }
-
-    /// Nori 를 따라 토큰을 거른다.
-    /// - 미등록어는 구두점 경계에서 끊는다. Nori 는 미등록어를 구두점 여부가 바뀌는 곳에서 끊는데, lindera(mecab 방식)는
-    ///   문자 부류만 보고 묶어서 `ㆍ교량` 같은 토큰을 낸다. 구두점 아닌 조각은 다시 분석하고(그 조각엔 구두점이 없으니
-    ///   한 번만 되돌아온다), 구두점 조각은 버린다(`discard_punct` 가 꺼져 있으면 단어로 남긴다).
-    /// - 그 밖의 토큰은 첫 글자가 구두점이면 버린다.
-    fn push_terms(&self, text: &str, out: &mut String) -> Result<()> {
-        let tokens = self
-            .tokenizer
-            .tokenize(text)
-            .map_err(|e| anyhow!("lindera 분석: {e}"))?;
-        for token in &tokens {
-            let surface: &str = &token.surface;
-            let mixed = surface.chars().any(is_punctuation) && !surface.chars().all(is_punctuation);
-            if token.word_id.is_unknown() && mixed {
-                for (punct, run) in punctuation_runs(surface) {
-                    if !punct {
-                        self.push_terms(run, out)?;
-                    } else if !self.discard_punct {
-                        push_term(out, run);
-                    }
-                }
-                continue;
-            }
-            if self.discard_punct && surface.chars().next().is_some_and(is_punctuation) {
-                continue;
-            }
-            for piece in surface.split_whitespace() {
-                push_term(out, piece);
-            }
-        }
-        Ok(())
-    }
-}
-
-fn push_term(out: &mut String, term: &str) {
-    if !out.is_empty() {
-        out.push(' ');
-    }
-    out.push_str(term);
-}
-
-/// 글자열을 구두점 여부가 같은 가장 긴 조각들로 나눈다: (구두점인가, 조각).
-fn punctuation_runs(text: &str) -> Vec<(bool, &str)> {
-    let mut runs = Vec::new();
-    let mut start = 0;
-    let mut current = None;
-    for (i, c) in text.char_indices() {
-        let punct = is_punctuation(c);
-        match current {
-            Some(previous) if previous != punct => {
-                runs.push((previous, &text[start..i]));
-                start = i;
-                current = Some(punct);
-            }
-            None => current = Some(punct),
-            _ => {}
-        }
-    }
-    if let Some(punct) = current {
-        runs.push((punct, &text[start..]));
-    }
-    runs
 }
 
 /// M 팔의 tantivy 분석기: 형태소 분석기가 공백으로 이어 낸 단어를 자르고 소문자로 바꾼다.
@@ -209,14 +47,14 @@ fn m_text_analyzer() -> TextAnalyzer {
 fn register(index: &Index) {
     index
         .tokenizers()
-        .register(Arm::M.tokenizer(), m_text_analyzer());
+        .register(tokenizer(Arm::M), m_text_analyzer());
 }
 
 fn schema(arm: Arm) -> Schema {
     let mut builder = Schema::builder();
     builder.add_u64_field("ord", FAST);
     let indexing = TextFieldIndexing::default()
-        .set_tokenizer(arm.tokenizer())
+        .set_tokenizer(tokenizer(arm))
         .set_index_option(IndexRecordOption::WithFreqs);
     builder.add_text_field(
         "body",
@@ -265,19 +103,8 @@ fn recipe(arm: Arm, morph: Option<&Morph>) -> Result<String> {
     Ok(match arm {
         // ws 의 규칙(자르기·40바이트·소문자)은 tantivy 소스에 있으므로 tantivy 판이 대신한다.
         Arm::Ws => "ws;tokenizer=tantivy:default".to_owned(),
-        Arm::M => {
-            let morph = morph.context("M 팔에는 형태소 분석기가 필요하다")?;
-            let mut types: Vec<String> = KoreanDecompoundTokenFilter::default_types()
-                .into_iter()
-                .collect();
-            types.sort();
-            format!(
-                "m;dict=embedded:ko-dic;segmenter=normal;decompound=discard{types:?};\
-                 stop_tags={NORI_STOP_TAGS:?};discard_punct={};punct=U+318D+bmp+{NORI_PUNCT_CATEGORIES:?};\
-                 unknown_split=punct;join=whitespace;lowercase",
-                morph.discard_punct
-            )
-        }
+        // M 의 규칙 서술은 형태소 분석기가 낸다(엔진의 분석 fingerprint 도 같은 글을 쓴다).
+        Arm::M => morph.context("M 팔에는 형태소 분석기가 필요하다")?.recipe(),
     })
 }
 
@@ -439,7 +266,7 @@ impl<'a> LineAnalyzer<'a> {
     pub fn new(arm: Arm, morph: Option<&'a Morph>) -> Result<Self> {
         let analyzer = match arm {
             Arm::Ws => tantivy::tokenizer::TokenizerManager::default()
-                .get(arm.tokenizer())
+                .get(tokenizer(arm))
                 .context("tantivy 기본 분석기")?,
             Arm::M => {
                 ensure!(morph.is_some(), "M 팔에는 형태소 분석기가 필요하다");
@@ -489,7 +316,7 @@ pub fn query_terms(arm: Arm, morph: Option<&Morph>, query: &str) -> Result<Vec<S
     };
     let mut analyzer = match arm {
         Arm::Ws => tantivy::tokenizer::TokenizerManager::default()
-            .get(arm.tokenizer())
+            .get(tokenizer(arm))
             .context("tantivy 기본 분석기")?,
         Arm::M => m_text_analyzer(),
     };
@@ -629,19 +456,6 @@ mod tests {
         assert!(kept.iter().any(|t| t == "?"), "{kept:?}");
     }
 
-    /// Nori `isPunctuation` 과 같은 판정: 유니코드 구두점·기호·공백·제어 범주와 ㆍ, 기본 평면 밖은 아님.
-    #[test]
-    fn punctuation_follows_nori() {
-        for c in [
-            '?', '.', '·', 'ㆍ', '・', '×', '÷', '★', '—', '…', '\u{200B}', '$', '^',
-        ] {
-            assert!(is_punctuation(c), "{c:?} 는 구두점");
-        }
-        for c in ['가', 'ㄱ', 'a', '1', '①', '大', '😀', '\u{1F4A9}'] {
-            assert!(!is_punctuation(c), "{c:?} 는 구두점 아님");
-        }
-    }
-
     /// 탐침 문장의 분석 결과. Nori 가 버리는 ㆍ·・·×·÷·★·… 가 남지 않고, lindera 가 `ㆍ교량` 으로 묶은 미등록어도
     /// 구두점 경계에서 끊겨 `교량` 이 산다. 이모지는 Nori 처럼 남는다(기본 평면 밖).
     /// 한자는 남는다 — Nori 의 한자 독음 변환(`KoreanReadingFormFilter`)은 옮기지 않았다.
@@ -699,14 +513,121 @@ mod tests {
         assert!(deps.contains("unicode-general-category 1."));
     }
 
+    /// tantivy 분석기(베이스라인의 색인·질의 경로)가 내는 (단어, 위치) 열.
+    fn tantivy_tokens(arm: Arm, morph: Option<&Morph>, text: &str) -> Vec<(String, u32)> {
+        let (input, mut analyzer) = match arm {
+            Arm::Ws => (
+                text.to_owned(),
+                tantivy::tokenizer::TokenizerManager::default()
+                    .get(tokenizer(Arm::Ws))
+                    .unwrap(),
+            ),
+            Arm::M => (morph.unwrap().analyze(text).unwrap(), m_text_analyzer()),
+        };
+        let mut stream = analyzer.token_stream(&input);
+        let mut out = Vec::new();
+        while stream.advance() {
+            let token = stream.token();
+            out.push((token.text.clone(), token.position as u32));
+        }
+        out
+    }
+
+    fn engine_tokens(analyzer: &hapax_core::analysis::Analyzer, text: &str) -> Vec<(String, u32)> {
+        analyzer
+            .tokens(text)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.text, t.position))
+            .collect()
+    }
+
+    fn engine(arm: Arm) -> &'static hapax_core::analysis::Analyzer {
+        use std::sync::OnceLock;
+        static WS: OnceLock<hapax_core::analysis::Analyzer> = OnceLock::new();
+        static M: OnceLock<hapax_core::analysis::Analyzer> = OnceLock::new();
+        let cell = match arm {
+            Arm::Ws => &WS,
+            Arm::M => &M,
+        };
+        cell.get_or_init(|| hapax_core::analysis::Analyzer::new(arm).unwrap())
+    }
+
+    fn morph() -> &'static Morph {
+        use std::sync::OnceLock;
+        static MORPH: OnceLock<Morph> = OnceLock::new();
+        MORPH.get_or_init(|| Morph::new(true).unwrap())
+    }
+
+    /// 엔진 탐침: 베이스라인 탐침과, ws 의 경계 조건(39·40·41바이트, ASCII 아닌 대문자·특수 소문자, 결합 문자,
+    /// 숫자 범주, 밑줄·하이픈, 여러 공백 문자).
+    const ENGINE_PROBES: [&str; 9] = [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccccccccccccccccccccc",
+        "ÉCOLE İstanbul ΣΟΦΟΣ Straße ǅungla ẞ Ⅻ ⅻ",
+        "가나다라마바사아자차카타파 가나다라마바사아자차카타파하",
+        "e\u{301}cole naïve café\u{0301} x\u{20DD}",
+        "snake_case kebab-case dot.name 3.14 1,000 ①②③ ١٢٣ ௰",
+        "tab\tnl\nvt\u{B}nbsp\u{A0}ideo\u{3000}zw\u{200B}end",
+        "😀😀 a😀b 中文字符 日本語のテキスト",
+        "İİİİİİİİİİİİİİİİİİİİ",
+        "",
+    ];
+
     #[test]
-    fn punctuation_runs_split_at_every_change() {
-        assert_eq!(punctuation_runs("ㆍ교량"), [(true, "ㆍ"), (false, "교량")]);
-        assert_eq!(
-            punctuation_runs("a…b"),
-            [(false, "a"), (true, "…"), (false, "b")]
-        );
-        assert!(punctuation_runs("").is_empty());
+    fn engine_ws_tokens_equal_tantivy() {
+        for text in PROBE.iter().chain(&ENGINE_PROBES) {
+            assert_eq!(
+                engine_tokens(engine(Arm::Ws), text),
+                tantivy_tokens(Arm::Ws, None, text),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_m_tokens_equal_baseline() {
+        for text in PROBE.iter().chain(&ENGINE_PROBES) {
+            assert_eq!(
+                engine_tokens(engine(Arm::M), text),
+                tantivy_tokens(Arm::M, Some(morph()), text),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// 무작위 글 조각: 아무 글자, 40바이트 경계 근처의 영숫자 덩어리, 한글, 대소문자 특례, 공백·구두점.
+    fn text_strategy() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let piece = prop_oneof![
+            any::<char>().prop_map(String::from),
+            "[A-Za-z0-9]{1,45}",
+            "[가-힣]{1,16}",
+            "[ΑΣΩİIẞǅⅫ]{1,12}",
+            "[ \t\n\u{B}\u{A0}\u{3000},.!?·ㆍ_-]{1,3}",
+        ];
+        proptest::collection::vec(piece, 0..24).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+        #[test]
+        fn engine_ws_equals_tantivy_on_random_text(text in text_strategy()) {
+            proptest::prop_assert_eq!(
+                engine_tokens(engine(Arm::Ws), &text),
+                tantivy_tokens(Arm::Ws, None, &text)
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        #[test]
+        fn engine_m_equals_baseline_on_random_text(text in text_strategy()) {
+            proptest::prop_assert_eq!(
+                engine_tokens(engine(Arm::M), &text),
+                tantivy_tokens(Arm::M, Some(morph()), &text)
+            );
+        }
     }
 
     #[test]
