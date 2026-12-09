@@ -787,7 +787,8 @@ fn random_value(seed: u64, len: usize) -> String {
 
 /// 비밀 줄(판 3)은 색인에도 출력에도 없다. 값으로 질의해도, 그 줄의 다른 낱말로 질의해도 hit 가 없고, 모든 문서를
 /// 맞히는 질의의 snippet·헤딩 경로에도 값이 없다. 앞의 넷(라벨 아래 값, 펜스 안 값, URL 인코딩 Bearer, 따옴표 값)과
-/// 새 넷(한 줄의 클라이언트 시크릿 둘, 웹훅 경로의 무작위 조각, 문장 안 무작위 값, `AWS_SECRET_ACCESS_KEY=`)이다.
+/// 새 넷(한 줄의 클라이언트 시크릿 둘, 웹훅 경로의 무작위 조각, 문장 안 무작위 값, `AWS_SECRET_ACCESS_KEY=`),
+/// 2차 재확인에서 나온 둘(표 한 칸의 값, URL 쿼리 값)이다.
 #[test]
 fn secret_lines_are_neither_indexed_nor_shown() {
     let f = Fixture::new();
@@ -801,6 +802,8 @@ fn secret_lines_are_neither_indexed_nor_shown() {
     let hook_value = random_value(15, 24);
     let inline_value = random_value(16, 40);
     let aws_value = random_value(17, 40);
+    let table_value = random_value(18, 24);
+    let query_value = random_value(19, 24);
     f.write(
         "label.md",
         format!("# 접속\n공통 rust\nAPI token:\n{label_value}\n다음 rust 줄\n"),
@@ -835,6 +838,14 @@ fn secret_lines_are_neither_indexed_nor_shown() {
         "aws.md",
         format!("rust 공통 환경\nAWS_SECRET_ACCESS_KEY={aws_value}\n"),
     );
+    f.write(
+        "table.md",
+        format!("rust 공통 표\n| 이름 | 값 |\n|---|---|\n| zebra | {table_value} |\n"),
+    );
+    f.write(
+        "query.md",
+        format!("rust 공통 콜백\n[x](https://h.example/cb?code={query_value}&zebra=1)\n"),
+    );
     let values = [
         label_value,
         fence_value,
@@ -845,6 +856,8 @@ fn secret_lines_are_neither_indexed_nor_shown() {
         &hook_value,
         &inline_value,
         &aws_value,
+        &table_value,
+        &query_value,
     ];
     for arm in ["ws", "m"] {
         for value in values {
@@ -861,7 +874,7 @@ fn secret_lines_are_neither_indexed_nor_shown() {
             }
         }
         // 줄의 다른 낱말로도 그 줄은 찾을 수 없다.
-        for word in ["authorization", "클라이언트", "hooks", "어제"] {
+        for word in ["authorization", "클라이언트", "hooks", "어제", "zebra"] {
             let r = f.search(word, &["--arm", arm]);
             assert!(
                 r["hits"].as_array().unwrap().is_empty(),
@@ -880,7 +893,7 @@ fn secret_lines_are_neither_indexed_nor_shown() {
         ]);
         let text = String::from_utf8(out.stdout).unwrap();
         let r: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(r["hits"].as_array().unwrap().len(), 8, "{arm}");
+        assert_eq!(r["hits"].as_array().unwrap().len(), 10, "{arm}");
         let human = String::from_utf8(
             f.ok(&["search", "rust 공통", "--corpus", "t", "--arm", arm])
                 .stdout,
@@ -890,9 +903,9 @@ fn secret_lines_are_neither_indexed_nor_shown() {
             assert!(!text.contains(value), "{arm}: {text}");
             assert!(!human.contains(value), "{arm}");
         }
-        // core 는 `AWS_SECRET_ACCESS_KEY=` 줄만 잡는다(열쇠 낱말 secret·access_key). 나머지 일곱은 CLI 판정이다.
+        // core 는 `AWS_SECRET_ACCESS_KEY=` 줄만 잡는다(열쇠 낱말 secret·access_key). 나머지 아홉은 CLI 판정이다.
         assert_eq!(f.manifest(arm)["counts"]["redacted_lines"], 1);
-        assert_eq!(f.manifest(arm)["counts"]["redacted_lines_extra"], 7);
+        assert_eq!(f.manifest(arm)["counts"]["redacted_lines_extra"], 9);
     }
 }
 

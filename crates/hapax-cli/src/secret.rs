@@ -51,6 +51,7 @@ use std::path::Path;
 use hapax_core::corpus::{Filter, looks_secret};
 
 /// 이 판정의 판. 규칙을 바꾸면(결과가 달라지면) 올린다. manifest 에 적고, 다르면 색인이 낡았다고 본다.
+/// 테스트 `pinned_flags` 가 합성 줄 목록의 판정 결과를 고정해 둔다. 그 테스트가 깨지면 이 값도 올린다.
 pub const SECRET_RULES_REVISION: u32 = 3;
 
 /// 영문 열쇠 낱말(소문자). 낱말 경계로 맞춘다: 앞뒤가 ASCII 영숫자가 아니어야 한다. `_`·`-` 는 띄어쓰기로 본다
@@ -764,6 +765,167 @@ mod tests {
         assert!(!at(&["메모:", "짧은 값 abc123"], 1));
         assert!(!at(&["", LETTERS], 1));
     }
+
+    /// 규칙마다 걸리는 줄과 안 걸리는 줄. 무작위 값은 고정 시드로 만든다. (줄, 걸리나, 무엇을 보나)
+    fn pinned_lines() -> Vec<(String, bool, &'static str)> {
+        let v = test_value;
+        let plain = "abcdefghijklmnop0123456789"; // 혼합이지만 무작위는 아니다(대문자 없음)
+        let mut lines: Vec<(String, bool, &'static str)> = vec![
+            // 1 core
+            (format!("password: {plain}"), true, "core: 열쇠 + 혼합 연속"),
+            (format!("AWS_SECRET_ACCESS_KEY={}", v(1, 40)), true, "core"),
+            ("token 이라는 낱말만 있는 줄".into(), false, "core: 값 없음"),
+            // 2 무작위 조각
+            (
+                format!("문장 가운데 {} 값", v(2, 40)),
+                true,
+                "무작위: 문장 안",
+            ),
+            (
+                format!(
+                    "https://hooks.example.com/services/T0AAAAAAA/B0BBBBBBB/{}",
+                    v(3, 24)
+                ),
+                true,
+                "무작위: 경로 조각",
+            ),
+            (
+                format!("Authorization: Bearer {}", v(4, 32)),
+                true,
+                "무작위: Bearer",
+            ),
+            (format!("| zebra | {} |", v(5, 24)), true, "무작위: 표 칸"),
+            (
+                format!("[x](https://h.example/cb?code={}&zebra=1)", v(6, 24)),
+                true,
+                "무작위: URL 쿼리 값",
+            ),
+            (
+                format!("짧은 값 {} 은 남는다", &v(7, 24)[..23]),
+                false,
+                "무작위: 24자 미만",
+            ),
+            (
+                "/home/u/proj/crates/hapax-core/src/analysis.rs".into(),
+                false,
+                "경로",
+            ),
+            ("https://github.com/org/repo/pull/123".into(), false, "URL"),
+            (
+                "변수 CamelCaseIdentifierWithNumbers2026Value 를 고쳤다".into(),
+                false,
+                "무작위: CamelCase 는 전환 비율이 낮다",
+            ),
+            // 3 같은 줄 라벨
+            (format!("api key {plain}"), true, "같은 줄: 영문"),
+            (
+                format!("CLIENT-ID {plain}"),
+                true,
+                "같은 줄: `-` 는 띄어쓰기",
+            ),
+            (format!("앱 키 {plain}"), true, "같은 줄: 한국어"),
+            (format!("키: {plain}"), true, "같은 줄: `키:` 낱말"),
+            (
+                "보통 줄(위의 `키:` 가 아래 줄의 라벨이 되지 않게)".into(),
+                false,
+                "보통",
+            ),
+            (format!("keyboard {plain}"), false, "같은 줄: 낱말 경계"),
+            (
+                format!("키워드 {plain}"),
+                false,
+                "같은 줄: `키` 는 낱말 전체만",
+            ),
+            (
+                "key: report-2026-12-09-notes.md".into(),
+                false,
+                "같은 줄: 파일 이름 꼴",
+            ),
+            // 4 맨 값
+            (plain.into(), true, "맨 값"),
+            (
+                "- `snake_case_value_2026_abcdef`".into(),
+                true,
+                "맨 값: 목록·백틱",
+            ),
+            (
+                "2026-12-09-W2-cli-review-notes.md".into(),
+                false,
+                "맨 값: 파일 이름 꼴",
+            ),
+            ("ab12".repeat(10), false, "맨 값: 소문자 16진(커밋 해시)"),
+            (
+                "../relative/path/to/some/file2026".into(),
+                false,
+                "맨 값: 경로 꼴",
+            ),
+            // 5 윗줄 라벨
+            ("접속 토큰:".into(), false, "라벨 줄"),
+            (format!("값은 {plain}"), true, "윗줄: 바로 위"),
+            ("secret 은 아래에".into(), false, "라벨 줄"),
+            (String::new(), false, "빈 줄"),
+            ("```".into(), false, "펜스"),
+            (format!("값 {plain}"), true, "윗줄: 빈 줄·펜스 건너뜀"),
+            ("```".into(), false, "펜스"),
+            ("설정:".into(), false, "`:` 만 있는 줄"),
+            (format!("값은 {plain}"), false, "윗줄: 열쇠 낱말 없음"),
+            ("token 설명".into(), false, "라벨 줄"),
+            (
+                format!(
+                    "이 문장은 꽤 길어서 값 {plain} 이 줄의 절반이 안 되는 줄이다 정말로 그렇게 아주 많이 길다"
+                ),
+                false,
+                "윗줄: 값이 50% 미만",
+            ),
+            ("password 안내".into(), false, "라벨 줄"),
+            ("보통 줄 하나".into(), false, "보통"),
+            (
+                format!("값은 {plain}"),
+                false,
+                "윗줄: 가장 가까운 윗줄에 열쇠 없음",
+            ),
+            ("tokenizer 를 바꾼 파일".into(), false, "낱말 경계"),
+            (
+                "crates/hapax-core/src/lexicon.rs".into(),
+                false,
+                "윗줄: tokenizer 는 열쇠 아님",
+            ),
+            ("그냥 평범한 한국어 문장이다.".into(), false, "보통"),
+        ];
+        lines.push((
+            format!("{}{}", "가".repeat(3), v(8, 24)),
+            true,
+            "무작위: 한글에 붙은 값",
+        ));
+        lines
+    }
+
+    /// 판정 결과 고정. 줄마다 기대값을 보고, 결과 비트열의 sha256 을 고정한다.
+    #[test]
+    fn pinned_flags() {
+        use sha2::Digest;
+        let cases = pinned_lines();
+        let lines: Vec<&str> = cases.iter().map(|(l, _, _)| l.as_str()).collect();
+        let got = flags(&lines);
+        for ((line, want, what), got) in cases.iter().zip(&got) {
+            assert_eq!(got, want, "{what}: {line:?}");
+        }
+        let bits: String = got.iter().map(|&b| if b { '1' } else { '0' }).collect();
+        let lines_hash =
+            hapax_core::analysis::hex(&sha2::Sha256::digest(lines.join("\n").as_bytes()));
+        let bits_hash = hapax_core::analysis::hex(&sha2::Sha256::digest(bits.as_bytes()));
+        // 이 값이 바뀌면 SECRET_RULES_REVISION 도 올린다. 입력 줄을 바꿨으면 둘 다 다시 고정한다.
+        assert_eq!(
+            (lines_hash.as_str(), bits_hash.as_str()),
+            (PINNED_LINES_SHA256, PINNED_FLAGS_SHA256),
+            "{bits}"
+        );
+    }
+
+    const PINNED_LINES_SHA256: &str =
+        "0bf558933576743046530ea3c88bc6ae68a1fe5b0170688af91c6bc9af95f36c";
+    const PINNED_FLAGS_SHA256: &str =
+        "be20b94cdc3153616f87d2dbfc34ad9c9825eb02686e768b41ea2b01251653b5";
 
     #[test]
     fn ordinary_lines_are_kept() {
