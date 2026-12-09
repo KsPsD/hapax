@@ -1,6 +1,6 @@
 # hapax-bench
 
-공개 벤치마크(MIRACL-ko)를 받아 검증하고, tantivy BM25 베이스라인으로 TREC run 을 만든다.
+공개 벤치마크(MIRACL-ko)를 받아 검증하고, tantivy BM25 베이스라인과 hapax 엔진([`hapax-core`](../hapax-core))으로 TREC run 을 만든다.
 
 ## 사용
 
@@ -9,6 +9,12 @@ hapax-bench fetch                                   # 매니페스트대로 받�
 hapax-bench index  --arm m [--threads 4]            # 베이스라인 색인(ws | m)
 hapax-bench search --arm m --split dev [--k 100] [--out x.run]   # 기본 출력 $CACHE/runs/miracl-ko-dev-m.run
 hapax-bench query-stats --split dev                 # 분석기만 돌려 질의당 단어 수(색인 불필요)
+
+# hapax 엔진
+hapax-bench core-index  --arm m [--threads 4]       # → $CACHE/miracl-ko/core-m.idx, 다시 열어 불변조건 확인
+hapax-bench core-search --arm m --split dev --k1 0.9 --b 0.4 [--k 100] [--out x.run]
+hapax-bench core-oracle-check --arm m --split train --split dev --queries 0 \
+            --k1 1.2 --b 0.75 --k1 0.9 --b 0.4      # 엔진 top-100 = oracle top-100 (docid·점수 비트)
 ```
 
 모든 명령은 `--cache <폴더>` 를 받는다.
@@ -24,6 +30,15 @@ hapax-bench query-stats --split dev                 # 분석기만 돌려 질의
 - `m` 의 구두점 제외는 Nori `KoreanTokenizer.isPunctuation` 을 옮긴 것이다. `--keep-punct` 를 주면 구두점을 남긴다.
 - 정의와 결과는 [results/w1-miracl-baselines.md](../../results/w1-miracl-baselines.md) 에 있다. Nori 와 다른 점도 거기 적었다.
 
+## hapax 엔진
+
+- 문서 글과 순서는 베이스라인과 같다(`제목\n본문`, 매니페스트 순서). docid 는 그 순번이다.
+- `core-index` 는 색인을 쓰고(임시 파일 → fsync → rename) 다시 열어 `check_invariants` 를 돈다. 출력 JSON 에 시간(분석·누적·쓰기)과 구역별 크기가 있다.
+  - 색인 헤더의 말뭉치 fingerprint 는 입력 열의 sha256 이다. MIRACL 에서 이 값은 매니페스트와 문서 구성 규칙으로 정해지므로 `engine.rs` 의 `MIRACL_INPUT` 에 말뭉치 fingerprint 와 짝으로 고정했다. `core-search` 는 말뭉치를 다시 읽지 않고 이 값과 분석 fingerprint 로 낡은 색인을 거른다.
+- `core-search` 의 지연은 단일 스레드에서 질의 분석·검색·외부 id 회수를 합친 시간이다. 한 바퀴 데운 뒤 두 번째 바퀴를 잰다(베이스라인 `search` 와 같다). 색인 열기(체크섬 확인 포함)는 `open_secs` 로 따로 낸다.
+  - `--tantivy-lengths` 는 실험용이다. 채점 길이를 tantivy 의 1바이트 fieldnorm 으로 양자화해, 베이스라인과의 차이 가운데 그 몫만 떼어 잰다.
+- `core-oracle-check` 는 말뭉치를 다시 분석해 질의 단어의 tf·df·dl 을 센 oracle 과, 색인 파일을 읽는 엔진의 top-k 를 (docid, 점수 비트)까지 대조한다. df 와 (N, Σ dl) 도 맞춘다. 다르면 첫 어긋남을 보이고 실패한다. `--queries 0` 은 고른 분할의 질의 전부다.
+
 ## 캐시
 
 데이터·색인·run 은 저장소 밖 캐시에 둔다. 위치는 아래 순서로 처음 정해진 것을 쓴다.
@@ -38,7 +53,8 @@ hapax-bench query-stats --split dev                 # 분석기만 돌려 질의
 ├── miracl-ko/
 │   ├── corpus/  topics/  qrels/    # fetch 가 받은 원본(sha256 대조)
 │   ├── index-ws/                   # index 가 만든 색인
-│   └── index-m/
+│   ├── index-m/
+│   └── core-ws.idx  core-m.idx     # core-index 가 만든 hapax 엔진 색인(파일 하나)
 └── runs/miracl-ko-<split>-<arm>.run
 ```
 
