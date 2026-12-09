@@ -379,12 +379,18 @@ fn rebuild(
     };
     let walk_ms = start.elapsed().as_secs_f64() * 1e3;
     let read_start = Instant::now();
-    let collected = collect(corpus, &current)?;
+    let Collected {
+        docs,
+        files,
+        counts,
+    } = collect(corpus, &current)?;
     let read_ms = read_start.elapsed().as_secs_f64() * 1e3;
 
     let index_path = corpus.index_path(arm);
     let mut builder = Builder::new(analyzer, threads)?;
-    builder.add(&collected.docs)?;
+    builder.add(&docs)?;
+    // 글은 누적이 끝나면 쓸 데가 없다. 쓰기(정렬·사전)가 메모리를 가장 많이 쓰는 때라 먼저 버린다.
+    drop(docs);
     let stats = builder.write(&index_path)?;
     let manifest_start = Instant::now();
     let manifest = Manifest {
@@ -397,8 +403,8 @@ fn rebuild(
         index_checksum: stats.checksum.clone(),
         created_at: now_rfc3339(),
         docs: stats.docs,
-        counts: collected.counts.clone(),
-        files: collected.files,
+        counts: counts.clone(),
+        files,
     };
     let manifest_path = corpus.manifest_path(arm);
     manifest.write(&manifest_path)?;
@@ -409,7 +415,7 @@ fn rebuild(
         arm: arm.name(),
         docs: stats.docs,
         files: loaded.manifest.files.len(),
-        counts: collected.counts,
+        counts,
         index_bytes: stats.bytes.total,
         manifest_bytes: file_len(&manifest_path),
         threads: stats.threads,
