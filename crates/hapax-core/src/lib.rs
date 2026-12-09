@@ -1,0 +1,29 @@
+//! hapax 검색 엔진 핵심.
+//!
+//! - [`analysis`]: 글 → 토큰 열. ws(tantivy `default` 와 같은 토큰 열)와 M(lindera ko-dic + Nori 기본값).
+//! - [`vbyte`]: u32 VByte 부호화.
+//! - [`index`]: 단일 파일 역색인(fst 사전 + VByte 포스팅·위치 + 정확한 문서 길이)의 빌드와 읽기.
+//! - [`search`]: TAAT 전수 누적 BM25 와 상위 k 선택.
+//! - [`oracle`]: 압축·사전 없이 토큰 열에서 바로 채점하는 대조용 구현.
+//!
+//! ```no_run
+//! use hapax_core::analysis::{Analyzer, Arm};
+//! use hapax_core::index::{self, Index};
+//! use hapax_core::search::{Bm25, Searcher};
+//!
+//! let analyzer = Analyzer::new(Arm::Ws)?;
+//! let docs = [("d1", "형태소 분석기"), ("d2", "BM25 검색 엔진")];
+//! index::build(&analyzer, &docs, 1, "x.idx".as_ref())?;
+//! let index = Index::open("x.idx".as_ref())?;
+//! let mut searcher = Searcher::new(&index, Bm25::new(0.9, 0.4)?);
+//! for hit in searcher.search(&analyzer.terms("검색")?, 10)? {
+//!     println!("{} {}", index.external_id(hit.doc)?, hit.score);
+//! }
+//! # anyhow::Ok(())
+//! ```
+
+pub mod analysis;
+pub mod index;
+pub mod oracle;
+pub mod search;
+pub mod vbyte;

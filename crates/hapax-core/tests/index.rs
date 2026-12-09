@@ -1,0 +1,293 @@
+//! 색인·검색의 불변조건과 oracle 대조.
+
+use std::sync::OnceLock;
+
+use hapax_core::analysis::{Analyzer, Arm};
+use hapax_core::index::{self, HEADER_LEN, Index};
+use hapax_core::oracle::Oracle;
+use hapax_core::search::{Bm25, Hit, Searcher};
+use proptest::prelude::*;
+
+fn ws() -> &'static Analyzer {
+    static WS: OnceLock<Analyzer> = OnceLock::new();
+    WS.get_or_init(|| Analyzer::new(Arm::Ws).unwrap())
+}
+
+fn m() -> &'static Analyzer {
+    static M: OnceLock<Analyzer> = OnceLock::new();
+    M.get_or_init(|| Analyzer::new(Arm::M).unwrap())
+}
+
+const CORPUS: [(&str, &str); 6] = [
+    ("d0", "형태소 분석기는 검색을 돕는다. 검색 검색 검색!"),
+    ("d1", "BM25 는 단어 빈도와 문서 길이로 점수를 낸다"),
+    ("d2", ""),
+    ("d3", "Rust 로 만든 검색 엔진 hapax, rust RUST"),
+    (
+        "d4",
+        "긴 문서: 검색 엔진 색인 사전 포스팅 위치 간격 VByte 체크섬 원자 교체 검색",
+    ),
+    ("d5", "!!! ... ???"),
+];
+
+fn bytes(analyzer: &Analyzer, docs: &[(&str, &str)]) -> Vec<u8> {
+    index::build_bytes(analyzer, docs, 2).unwrap()
+}
+
+fn oracle(analyzer: &Analyzer, docs: &[(&str, &str)]) -> Oracle {
+    let tokens: Vec<_> = docs
+        .iter()
+        .map(|(_, text)| analyzer.tokens(text).unwrap())
+        .collect();
+    Oracle::from_docs(tokens.iter().map(Vec::as_slice))
+}
+
+fn same_hits(engine: &[Hit], oracle: &[Hit]) -> bool {
+    engine.len() == oracle.len()
+        && engine
+            .iter()
+            .zip(oracle)
+            .all(|(a, b)| a.doc == b.doc && a.score.to_bits() == b.score.to_bits())
+}
+
+#[test]
+fn invariants_hold_and_header_matches_input() {
+    for analyzer in [ws(), m()] {
+        let index = Index::from_bytes(bytes(analyzer, &CORPUS)).unwrap();
+        let report = index.check_invariants().unwrap();
+        let oracle = oracle(analyzer, &CORPUS);
+        assert_eq!(index.num_docs(), 6);
+        assert_eq!(index.arm(), analyzer.arm());
+        assert_eq!(index.total_tokens(), oracle.total_tokens());
+        assert_eq!(report.total_tokens, oracle.total_tokens());
+        for doc in 0..6 {
+            assert_eq!(index.doc_len(doc), oracle.doc_len(doc));
+            assert_eq!(index.external_id(doc).unwrap(), CORPUS[doc as usize].0);
+        }
+        assert_eq!(index.doc_len(2), 0);
+        assert_eq!(index.doc_len(5), 0);
+        assert!(index.external_id(6).is_err());
+        assert_eq!(
+            index.header().analysis,
+            analyzer.fingerprint().unwrap(),
+            "헤더에 분석 fingerprint"
+        );
+        let bytes = report.bytes;
+        assert_eq!(
+            bytes.header
+                + bytes.terms_fst
+                + bytes.postings
+                + bytes.doc_lens
+                + bytes.id_offsets
+                + bytes.ids,
+            bytes.total
+        );
+        assert_eq!(
+            bytes.postings_heads + bytes.doc_blocks + bytes.position_blocks,
+            bytes.postings
+        );
+    }
+}
+
+/// ws 의 "검색" 은 d0 에 3번(위치 4·5·6 — "검색을" 은 다른 어절), d3 에 1번, d4 에 2번 나온다.
+#[test]
+fn postings_and_positions_decode() {
+    let index = Index::from_bytes(bytes(ws(), &CORPUS)).unwrap();
+    let postings = index.term("검색").unwrap().unwrap();
+    assert_eq!(postings.df, 3);
+    let decoded = postings.decode_all().unwrap();
+    assert_eq!(
+        decoded,
+        [(0, vec![4, 5, 6]), (3, vec![3]), (4, vec![2, 13])]
+    );
+    assert!(index.term("없는단어").unwrap().is_none());
+    // 대소문자는 접힌다.
+    assert_eq!(
+        index.term("rust").unwrap().unwrap().decode_all().unwrap(),
+        [(3, vec![0, 6, 7])]
+    );
+}
+
+#[test]
+fn same_input_gives_same_bytes() {
+    for analyzer in [ws(), m()] {
+        let a = bytes(analyzer, &CORPUS);
+        let b = index::build_bytes(analyzer, &CORPUS, 1).unwrap();
+        assert_eq!(a, b, "스레드 수와 상관없이 같은 바이트");
+    }
+}
+
+#[test]
+fn file_write_is_atomic_and_matches_bytes() {
+    let dir = std::env::temp_dir().join(format!("hapax-core-write-{}", std::process::id()));
+    let path = dir.join("x.idx");
+    let stats = index::build(ws(), &CORPUS, 2, &path).unwrap();
+    let on_disk = std::fs::read(&path).unwrap();
+    assert_eq!(on_disk, bytes(ws(), &CORPUS));
+    assert_eq!(stats.bytes.total, on_disk.len() as u64);
+    let header = index::read_header(&path).unwrap();
+    assert_eq!(header.docs, 6);
+    index::ensure_header(&header, Arm::Ws, &ws().fingerprint().unwrap()).unwrap();
+    assert!(index::ensure_header(&header, Arm::M, &header.analysis).is_err());
+    assert!(index::ensure_header(&header, Arm::Ws, &[0; 32]).is_err());
+    // 임시 파일이 남지 않는다.
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["x.idx"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 어느 바이트를 뒤집어도 열지 않는다. magic 밖이면 체크섬 오류다.
+#[test]
+fn any_flipped_byte_is_rejected() {
+    let good = bytes(ws(), &CORPUS);
+    assert!(Index::from_bytes(good.clone()).is_ok());
+    for i in 0..good.len() {
+        let mut bad = good.clone();
+        bad[i] ^= 0x01;
+        let err = Index::from_bytes(bad).err().map(|e| format!("{e:#}"));
+        let err = err.unwrap_or_else(|| panic!("바이트 {i} 를 뒤집었는데 열렸다"));
+        if i >= 8 {
+            assert!(err.contains("체크섬"), "바이트 {i}: {err}");
+        }
+    }
+    // 잘린 파일
+    assert!(Index::from_bytes(good[..HEADER_LEN - 1].to_vec()).is_err());
+    assert!(Index::from_bytes(good[..good.len() - 1].to_vec()).is_err());
+    assert!(Index::from_bytes(Vec::new()).is_err());
+}
+
+#[test]
+fn edge_queries() {
+    let index = Index::from_bytes(bytes(ws(), &CORPUS)).unwrap();
+    let mut searcher = Searcher::new(&index, Bm25::new(1.2, 0.75).unwrap());
+    // 빈 질의, 사전에 없는 단어만 있는 질의.
+    assert!(searcher.search(&[], 10).unwrap().is_empty());
+    assert!(
+        searcher
+            .search(&ws().terms("!!! ???").unwrap(), 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        searcher
+            .search(&["없는단어".to_owned()], 10)
+            .unwrap()
+            .is_empty()
+    );
+    // k > N: 맞는 문서만 모두 낸다. k = 0: 없다.
+    let terms = ws().terms("검색 엔진 rust").unwrap();
+    let all = searcher.search(&terms, 1_000).unwrap();
+    assert_eq!(
+        all.iter().map(|h| h.doc).collect::<Vec<_>>().len(),
+        3,
+        "{all:?}"
+    );
+    assert!(searcher.search(&terms, 0).unwrap().is_empty());
+    // 같은 질의를 다시 돌려도 같다(누적기 초기화).
+    assert_eq!(searcher.search(&terms, 1_000).unwrap(), all);
+    // 없는 단어가 섞여도 점수가 같다.
+    let mut mixed = terms.clone();
+    mixed.insert(1, "없는단어".to_owned());
+    assert_eq!(searcher.search(&mixed, 1_000).unwrap(), all);
+    // 중복은 가중치에 곱해진다: "검색 검색" 은 "검색" 의 두 배.
+    let one = searcher.search(&["검색".to_owned()], 10).unwrap();
+    let two = searcher
+        .search(&["검색".to_owned(), "검색".to_owned()], 10)
+        .unwrap();
+    for (a, b) in one.iter().zip(&two) {
+        assert_eq!(a.doc, b.doc);
+        assert_eq!(b.score, 2.0 * a.score);
+    }
+}
+
+#[test]
+fn empty_corpus() {
+    let docs: [(&str, &str); 0] = [];
+    let index = Index::from_bytes(bytes(ws(), &docs)).unwrap();
+    assert_eq!(index.num_docs(), 0);
+    assert_eq!(index.num_terms(), 0);
+    index.check_invariants().unwrap();
+    let mut searcher = Searcher::new(&index, Bm25::new(1.2, 0.75).unwrap());
+    assert!(searcher.search(&["a".to_owned()], 10).unwrap().is_empty());
+}
+
+#[test]
+fn engine_matches_oracle_on_fixed_corpus() {
+    for analyzer in [ws(), m()] {
+        let index = Index::from_bytes(bytes(analyzer, &CORPUS)).unwrap();
+        let oracle = oracle(analyzer, &CORPUS);
+        for (k1, b) in [(1.2, 0.75), (0.9, 0.4), (0.0, 0.0), (2.0, 1.0)] {
+            let params = Bm25::new(k1, b).unwrap();
+            let mut searcher = Searcher::new(&index, params);
+            for query in [
+                "검색",
+                "검색 엔진 검색",
+                "BM25 점수 문서 길이",
+                "rust hapax",
+                "형태소 분석기는 검색을 어떻게 돕나요?",
+                "없는",
+            ] {
+                let terms = analyzer.terms(query).unwrap();
+                for k in [1, 2, 3, 10] {
+                    let engine = searcher.search(&terms, k).unwrap();
+                    let expected = oracle.search(&terms, params, k).unwrap();
+                    assert!(
+                        same_hits(&engine, &expected),
+                        "{:?} {query:?} k={k} ({k1}, {b}): {engine:?} != {expected:?}",
+                        analyzer.arm()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 작은 낱말 집합으로 무작위 말뭉치를 만든다. 낱말이 적어 동점·긴 포스팅·한 문서 안 반복이 자주 생긴다.
+fn corpus_strategy() -> impl Strategy<Value = Vec<String>> {
+    let words = prop::sample::select(vec![
+        "가", "나", "다", "검색", "엔진", "a", "B", "c1", "Rust", "rust", "😀", "x_y", "...",
+    ]);
+    let doc = prop::collection::vec(words, 0..30).prop_map(|w| w.join(" "));
+    prop::collection::vec(doc, 0..40)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    /// 엔진 top-k = oracle top-k (docid, 점수 비트까지). 불변조건과 결정성도 같이 본다.
+    #[test]
+    fn engine_matches_oracle_on_random_corpus(
+        texts in corpus_strategy(),
+        queries in prop::collection::vec(
+            prop::collection::vec(prop::sample::select(vec!["가", "나", "검색", "엔진", "a", "b", "rust", "없음", "😀", "x"]), 0..6),
+            1..6,
+        ),
+        k in 1usize..12,
+        k1 in 0.0f64..3.0,
+        b in 0.0f64..=1.0,
+    ) {
+        let ids: Vec<String> = (0..texts.len()).map(|i| format!("doc-{i}")).collect();
+        let docs: Vec<(&str, &str)> = ids.iter().map(String::as_str).zip(texts.iter().map(String::as_str)).collect();
+        let raw = bytes(ws(), &docs);
+        prop_assert_eq!(&raw, &index::build_bytes(ws(), &docs, 1).unwrap());
+        let index = Index::from_bytes(raw).unwrap();
+        index.check_invariants().unwrap();
+        let oracle = oracle(ws(), &docs);
+        prop_assert_eq!(index.total_tokens(), oracle.total_tokens());
+        let params = Bm25::new(k1, b).unwrap();
+        let mut searcher = Searcher::new(&index, params);
+        for query in &queries {
+            let terms = ws().terms(&query.join(" ")).unwrap();
+            let engine = searcher.search(&terms, k).unwrap();
+            let expected = oracle.search(&terms, params, k).unwrap();
+            prop_assert!(same_hits(&engine, &expected), "{:?}: {:?} != {:?}", terms, engine, expected);
+            for term in &terms {
+                let df = index.term(term).unwrap().map_or(0, |p| p.df);
+                prop_assert_eq!(df, oracle.df(term));
+            }
+        }
+    }
+}
