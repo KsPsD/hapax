@@ -102,13 +102,18 @@ enum Command {
     /// 두 판정에서 등급이 갈린 쌍을 `qid<TAB>docid` 로 쓴다(`hapax-bench pool --depth 0 --extra` 의 입력).
     /// 한쪽에만 있는 쌍이 있거나 쌍이 없으면 오류다
     Disagree {
-        /// `hapax-bench judge` 출력 폴더 두 개(all.qrels·summary.json). 같은 묶음을 같은 조건(사본·기준·플래그·
-        /// CLI 판·환경·발췌 규칙·질의별 묶음 지문)으로 판정했는지 견주고, 다르면 멈춘다
+        /// `hapax-bench judge` 출력 폴더 두 개(all.qrels·summary.json). 서로 다른 판정자(실제 모델)가 같은 묶음을
+        /// 같은 조건(사본·기준·플래그·CLI 판·환경·발췌 규칙·질의별 묶음 지문)으로 판정했는지 견주고, 다르면 멈춘다.
+        /// 같은 판정자의 재판정 일치도는 `agree` 로 잰다
         #[arg(long = "judged")]
         judged: Vec<PathBuf>,
         /// 판정 집합(qrels) 두 개. 판정 조건은 견주지 않는다(--judged 대신 쓸 때만)
         #[arg(long = "qrels", conflicts_with = "judged")]
         qrels: Vec<PathBuf>,
+        /// 덜 판정한 질의(summary.json 의 pending)가 있는 판정 폴더도 받는다(없으면 멈춘다). 받아도 폴더별 수를
+        /// 표준 출력에 쓴다. --judged 에만 쓴다
+        #[arg(long)]
+        allow_pending: bool,
         /// 갈린 쌍 TSV
         #[arg(long)]
         out: PathBuf,
@@ -116,13 +121,18 @@ enum Command {
     /// 두 판정(A·B)을 합친다: 같으면 그 등급, 갈리면 셋째 판정(C)과 세 등급의 중앙값. 합친 qrels 옆에
     /// `<out>.meta.json`(입력 sha256·판정 조건·쌍 수)을 쓴다
     Median {
-        /// `hapax-bench judge` 출력 폴더 A·B, 그리고 갈린 쌍의 셋째 판정 C(갈린 쌍이 없으면 생략). A·B 는 같은
-        /// 묶음·조건이어야 하고, C 는 A 와 같은 조건이며 그 묶음이 `pool --like` 로 A 의 묶음을 가리켜야 한다
+        /// `hapax-bench judge` 출력 폴더 A·B, 그리고 갈린 쌍의 셋째 판정 C(갈린 쌍이 없으면 생략). A·B 는 서로
+        /// 다른 판정자가 같은 묶음·조건으로 판정한 것이어야 하고, C 는 A·B 와 다른 판정자(실제 모델)이면서 A 와 같은
+        /// 조건이며 그 묶음이 `pool --like` 로 A 의 묶음을 가리켜야 한다
         #[arg(long = "judged")]
         judged: Vec<PathBuf>,
         /// 판정 집합(qrels) A·B(·C). 판정 조건은 견주지 않는다(--judged 대신 쓸 때만)
         #[arg(long = "qrels", conflicts_with = "judged")]
         qrels: Vec<PathBuf>,
+        /// 덜 판정한 질의(summary.json 의 pending)가 있는 판정 폴더도 받는다(없으면 멈춘다). 받아도 폴더별 수를
+        /// 표준 출력에 쓴다. --judged 에만 쓴다
+        #[arg(long)]
+        allow_pending: bool,
         /// 합친 qrels
         #[arg(long)]
         out: PathBuf,
@@ -140,12 +150,19 @@ fn load_judgments(
     if judged.is_empty() {
         ensure!(counts.contains(&qrels.len()), "{usage}");
         eprintln!(
-            "판정 조건을 확인하지 않았다 — --qrels 는 qrels 파일만 읽는다. 판정 폴더를 --judged 로 주면 사본·기준·플래그·CLI 판·환경·발췌 규칙·묶음을 견준다"
+            "판정 조건을 확인하지 않았다 — --qrels 는 qrels 파일만 읽는다(두 파일이 바이트까지 같은지만 본다). 판정 폴더를 --judged 로 주면 사본·기준·플래그·CLI 판·환경·발췌 규칙·묶음을 견준다"
         );
         qrels.iter().map(|path| judged::read_qrels(path)).collect()
     } else {
         ensure!(counts.contains(&judged.len()), "{usage}");
         judged.iter().map(|dir| judged::read_folder(dir)).collect()
+    }
+}
+
+/// `--allow-pending` 으로 받은 덜 판정한 질의 수를 표준 출력에 쓴다(조용히 빠지지 않게).
+fn print_pending(pending: Option<String>) {
+    if let Some(list) = pending {
+        println!("덜 판정한 질의(pending): {list} — --allow-pending 이라 그 질의 없이 진행한다");
     }
 }
 
@@ -273,7 +290,16 @@ fn main() -> Result<()> {
                 print_agreement(&mut out, &result)?;
             }
         }
-        Command::Disagree { judged, qrels, out } => {
+        Command::Disagree {
+            judged,
+            qrels,
+            allow_pending,
+            out,
+        } => {
+            ensure!(
+                !allow_pending || !judged.is_empty(),
+                "--allow-pending 은 판정 폴더(--judged)에만 쓴다 — --qrels 는 판정 조건(pending)을 모른다"
+            );
             let inputs = load_judgments(
                 &judged,
                 &qrels,
@@ -281,9 +307,14 @@ fn main() -> Result<()> {
                 "--judged(또는 --qrels)는 정확히 두 번 준다",
             )?;
             let (a, b) = (&inputs[0], &inputs[1]);
+            // 순서: 같은 판정자 → pending → 같은 묶음. 한쪽만 덜 판정했으면 묶음 검사가 "한쪽에만 있는 질의"로
+            // 멈추는데, 처방은 묶음을 다시 만드는 것이 아니라 마저 판정하는 것이다(PR #12 리뷰).
+            judged::check_two_judges(a, b, ("A", "B"))?;
+            let pending = judged::check_pending(&inputs, allow_pending)?;
             if let (Some(ca), Some(cb)) = (&a.condition, &b.condition) {
                 judged::check_same_packets(ca, cb)?;
             }
+            print_pending(pending);
             let found = merge::disagreements(&a.qrels, &b.qrels)?;
             write_file(&out, |file| merge::write_pairs(file, &found.split))?;
             println!(
@@ -294,19 +325,37 @@ fn main() -> Result<()> {
                 out.display()
             );
         }
-        Command::Median { judged, qrels, out } => {
+        Command::Median {
+            judged,
+            qrels,
+            allow_pending,
+            out,
+        } => {
+            ensure!(
+                !allow_pending || !judged.is_empty(),
+                "--allow-pending 은 판정 폴더(--judged)에만 쓴다 — --qrels 는 판정 조건(pending)을 모른다"
+            );
             let inputs = load_judgments(
                 &judged,
                 &qrels,
                 2..=3,
                 "--judged(또는 --qrels)는 A·B 두 번, 셋째 판정이 있으면 세 번 준다",
             )?;
+            // 순서: 같은 판정자(A·B, C 가 있으면 A·C·B·C) → pending → 같은 묶음 → 셋째(disagree 와 같은 까닭).
+            judged::check_two_judges(&inputs[0], &inputs[1], ("A", "B"))?;
+            if let Some(c) = inputs.get(2) {
+                // 셋째 판정자가 A 나 B 와 같은 모델이면 갈린 쌍의 중앙값이 그쪽으로 기운다.
+                judged::check_two_judges(&inputs[0], c, ("A", "C"))?;
+                judged::check_two_judges(&inputs[1], c, ("B", "C"))?;
+            }
+            let pending = judged::check_pending(&inputs, allow_pending)?;
             if let (Some(ca), Some(cb)) = (&inputs[0].condition, &inputs[1].condition) {
                 judged::check_same_packets(ca, cb)?;
                 if let Some(cc) = inputs.get(2).and_then(|c| c.condition.as_ref()) {
                     judged::check_third(ca, cc)?;
                 }
             }
+            print_pending(pending);
             let merged = merge::median(
                 &inputs[0].qrels,
                 &inputs[1].qrels,
@@ -316,6 +365,7 @@ fn main() -> Result<()> {
             // 무엇을 합쳤는지: 입력 파일 sha256, 판정 폴더의 조건(모델 포함), 쌍 수.
             let meta = json!({
                 "checked": !judged.is_empty(),
+                "allow_pending": allow_pending,
                 "inputs": inputs
                     .iter()
                     .zip(["A", "B", "C"])

@@ -160,7 +160,8 @@ pub const MAX_EXCERPTS: usize = 3;
 /// - `v1`: 질의 낱말이 나오는 곳을 문서 순서로 앞에서부터 고른다. 파일럿 공식 묶음(Opus 공식 판정이 본 것)을
 ///   만든 규칙이라, 그 묶음을 바이트 그대로 다시 만들 수 있게 남긴다. 흔한 낱말이 앞에 몰려 있으면 자리를 다 차지한다.
 /// - `v2`: 앞부분에 보이지 않는 낱말마다 한 자리를 먼저 고르고(뒤쪽 출현이 적은 낱말부터), 남은 자리를 문서 순서로
-///   채운다(결정 011 의 3, PR #10 리뷰). 그래도 담지 못한 낱말은 머리말에 적는다. 문구도 약하게 고쳤다 — 찾는 것은
+///   채운다(결정 011 의 3, PR #10 리뷰). 고른 창에 걸친 낱말은 그 창을 늘려 담고, 맞닿은 창은 한 덩어리로 잇는다
+///   (PR #10 재확인). 그래도 담지 못한 낱말은 머리말에 적는다. 문구도 약하게 고쳤다 — 찾는 것은
 ///   어절 원문 조각이라 "질의 낱말이 없다"고 단정할 수 없다. 자세한 것은 [`v2_windows`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Excerpt {
@@ -227,7 +228,10 @@ pub fn render(text: &str, query: &str, max_chars: usize, rule: Excerpt) -> Strin
         .collect();
     let (windows, missed) = match rule {
         Excerpt::V1 => (v1_windows(&folded, &words, max_chars), Vec::new()),
-        Excerpt::V2 => v2_windows(&folded, &words, max_chars),
+        Excerpt::V2 => {
+            let picked = v2_windows(&folded, &words, max_chars);
+            (picked.chunks, picked.missed)
+        }
     };
     let (none, some) = match rule {
         Excerpt::V1 => ("그 뒤에는 질의 낱말이 없다", "질의 낱말이 나오는 곳"),
@@ -293,23 +297,45 @@ fn v1_windows(folded: &[char], words: &[Vec<char>], max_chars: usize) -> Vec<(us
     windows
 }
 
-/// v2 의 발췌 창(문서 순서)과, 뒤에 나오지만 어느 창에도 다 담지 못한 낱말(질의 순서의 번호).
+/// v2 가 고른 발췌.
+struct V2Excerpts {
+    /// 보일 덩어리(맞닿은 창을 이은 것, 문서 순서).
+    chunks: Vec<(usize, usize)>,
+    /// 잇기 전 창(문서 순서). 자리 수([`MAX_EXCERPTS`])는 이것으로 센다. 시험이 자리 수 불변식을 보는 데 쓴다.
+    #[cfg_attr(not(test), expect(dead_code, reason = "시험만 읽는다"))]
+    windows: Vec<(usize, usize)>,
+    /// 뒤에 나오지만 어느 덩어리에도 다 담지 못한 낱말(질의 순서의 번호).
+    missed: Vec<usize>,
+}
+
+/// v2 의 발췌 창과 덩어리, 담지 못한 낱말.
 ///
 /// 1. **대상 낱말**: 앞 `max_chars` 자 안에 다 보이는 낱말은 뺀다. 앞부분 끝에 걸친 출현은 뒤쪽 출현으로 친다
 ///    (낱말 길이 − 1 자 앞부터 찾고, 그 창은 낱말 첫 글자부터 시작해 낱말을 다 보인다).
 /// 2. **순서**: 뒤쪽 출현이 적은 낱말부터, 같으면 질의 순서. 질의에 같은 낱말이 또 있으면 한 번만 본다.
-/// 3. **낱말마다** 출현을 앞에서부터 본다. (가) 이미 고른 창 안에 다 들어 있으면 그 낱말은 보인다. (나) 그 출현의
-///    창이 어느 창과도 겹치지 않으면 고른다. (다) 겹치면, 겹치는 창의 끝(앞쪽 창)이나 시작(뒤쪽 창)까지 줄여도
-///    낱말이 다 남을 때 줄인 창을 고른다. (라) 셋 다 아니면 다음 출현을 본다. 창이 [`MAX_EXCERPTS`] 개가 되면 멈춘다.
+/// 3. **낱말마다** 세 번 돈다. 앞 단계에서 끝나면 뒤 단계는 하지 않는다.
+///    - ① **보임**: 출현 하나라도 이미 고른 창들 안에 다 들어 있으면 그 낱말은 보인다. 맞닿은 창은 한 덩어리로
+///      보이므로(5) 이어진 창에 걸쳐 있어도 보인다.
+///    - ② **늘리기**: 고른 창 **하나에만** 걸친 출현(창 안에서 시작해 끝 밖으로 나가거나, 창 앞에서 시작해 안에서
+///      끝남)이 있으면, 문서 순서로 첫 것에 맞춰 그 창의 끝(또는 시작)을 출현까지 늘린다. 새 창을 만들지 않으므로 창이
+///      [`MAX_EXCERPTS`] 개여도 한다. 창 둘 이상에 걸친 출현(두 창 사이 틈에 걸침)은 늘리지 않는다. 창 하나에만 걸친
+///      출현은 늘어나는 부분이 출현 안이라, 늘린 창이 다른 창과 겹칠 수 없다.
+///    - ③ **새 창**: 창이 [`MAX_EXCERPTS`] 개 미만이면 출현을 앞에서부터 본다. 고른 창에 걸친 출현은 건너뛴다(제
+///      창은 그 창과 겹치고, 줄이면 낱말이 잘린다). (가) 그 출현의 창이 어느 창과도 겹치지 않으면 고른다. (나)
+///      겹치면, 겹치는 창의 끝(앞쪽 창)이나 시작(뒤쪽 창)까지 줄여도 낱말이 다 남을 때 줄인 창을 고른다.
+///      걸친 것이 아닌 출현은 낱말이 [`EXCERPT_RADIUS`] 자 이하면 (가)·(나) 가운데 하나가 늘 된다.
 /// 4. 남은 자리는 v1 처럼 문서 순서로, 고른 창 어느 것과도 겹치지 않는 출현의 창으로 채운다.
+/// 5. **잇기**: 앞 창의 끝이 뒤 창의 시작과 같으면 한 덩어리로 잇는다. 줄인 창은 이웃 창과 맞닿게 놓이는데,
+///    따로 보이면 그 사이가 생략된 것처럼 읽힌다. 자리 수는 잇기 전의 창으로 센다.
 ///
-/// v1·첫 v2 는 낱말의 자리가 앞서 고른 창과 겹치기만 하면 건너뛰고, 앞부분에 이미 보이는 낱말에도 자리를 줘서,
-/// 뒤에 다른 자리가 있는 낱말도 빠질 수 있었다(PR #10 리뷰).
-fn v2_windows(
-    folded: &[char],
-    words: &[Vec<char>],
-    max_chars: usize,
-) -> (Vec<(usize, usize)>, Vec<usize>) {
+/// 그래서 창이 [`MAX_EXCERPTS`] 개 미만인데 담지 못한 낱말은, 출현마다 창 둘 이상에 걸쳐 있다.
+///
+/// - v1·첫 v2 는 낱말의 자리가 앞서 고른 창과 겹치기만 하면 건너뛰고, 앞부분에 이미 보이는 낱말에도 자리를 줘서,
+///   뒤에 다른 자리가 있는 낱말도 빠질 수 있었다(PR #10 리뷰).
+/// - 창 끝에 걸친 낱말은 늘리기 전에는 다른 출현이 없으면 빠졌다(PR #10 재확인).
+/// - 출현마다 보임·늘리기·새 창을 차례로 보던 때는, 뒤 출현이 이미 보이거나 늘려 담을 수 있는 낱말도 앞 출현으로
+///   새 창을 받아 다른 낱말의 자리를 먹었다(PR #12 리뷰).
+fn v2_windows(folded: &[char], words: &[Vec<char>], max_chars: usize) -> V2Excerpts {
     let total = folded.len();
     let mut distinct: Vec<usize> = Vec::new();
     for (i, word) in words.iter().enumerate() {
@@ -332,11 +358,20 @@ fn v2_windows(
             (at + EXCERPT_RADIUS).min(total),
         )
     };
+    // 창끼리 겹치지 않으므로, 출현의 글자를 앞에서부터 덮는 창을 이어 따라가면 된다(맞닿은 창은 한 덩어리로 보인다).
     let shows = |windows: &[(usize, usize)], at: usize, len: usize| {
-        windows.iter().any(|&(s, e)| s <= at && at + len <= e)
+        let mut next = at;
+        while next < at + len {
+            match windows.iter().find(|&&(s, e)| s <= next && next < e) {
+                Some(&(_, e)) => next = e,
+                None => return false,
+            }
+        }
+        true
     };
-    let overlaps = |windows: &[(usize, usize)], (start, end): (usize, usize)| {
-        windows.iter().any(|&(s, e)| start < e && s < end)
+    let overlap = |(s, e): (usize, usize), (start, end): (usize, usize)| start < e && s < end;
+    let overlaps = |windows: &[(usize, usize)], candidate: (usize, usize)| {
+        windows.iter().any(|&window| overlap(window, candidate))
     };
     let mut targets: Vec<usize> = distinct
         .iter()
@@ -345,15 +380,47 @@ fn v2_windows(
         .collect();
     // 안정 정렬이라 출현 수가 같으면 질의 순서 그대로다.
     targets.sort_by_key(|&i| positions[i].len());
+    // 출현 [at, at+len) 과 겹치는 창의 번호.
+    let crossed = |windows: &[(usize, usize)], at: usize, len: usize| -> Vec<usize> {
+        (0..windows.len())
+            .filter(|&k| overlap(windows[k], (at, at + len)))
+            .collect()
+    };
     let mut windows: Vec<(usize, usize)> = Vec::new();
     for &i in &targets {
-        if windows.len() == MAX_EXCERPTS {
-            break;
-        }
         let len = words[i].len();
-        for &at in &positions[i] {
-            if shows(&windows, at, len) {
-                break;
+        let places = &positions[i];
+        // ① 보임
+        if places.iter().any(|&at| shows(&windows, at, len)) {
+            continue;
+        }
+        // ② 늘리기: 창 하나에만 걸친 첫 출현
+        let one = places
+            .iter()
+            .find_map(|&at| match crossed(&windows, at, len)[..] {
+                [k] => Some((k, at)),
+                _ => None,
+            });
+        if let Some((k, at)) = one {
+            let (s, e) = windows[k];
+            let grown = (s.min(at), e.max(at + len));
+            debug_assert!(
+                windows
+                    .iter()
+                    .enumerate()
+                    .all(|(j, &other)| j == k || !overlap(other, grown)),
+                "창 하나에만 걸친 출현으로 늘린 창은 다른 창과 겹치지 않는다"
+            );
+            windows[k] = grown;
+            continue;
+        }
+        // ③ 새 창
+        if windows.len() == MAX_EXCERPTS {
+            continue;
+        }
+        for &at in places {
+            if !crossed(&windows, at, len).is_empty() {
+                continue;
             }
             let (start, end) = window(at);
             if !overlaps(&windows, (start, end)) {
@@ -386,6 +453,13 @@ fn v2_windows(
         }
     }
     windows.sort_unstable();
+    let mut chunks: Vec<(usize, usize)> = Vec::new();
+    for &(s, e) in &windows {
+        match chunks.last_mut() {
+            Some(last) if last.1 == s => last.1 = e,
+            _ => chunks.push((s, e)),
+        }
+    }
     let missed = distinct
         .into_iter()
         .filter(|&i| {
@@ -393,10 +467,14 @@ fn v2_windows(
                 && !positions[i].is_empty()
                 && !positions[i]
                     .iter()
-                    .any(|&at| shows(&windows, at, words[i].len()))
+                    .any(|&at| shows(&chunks, at, words[i].len()))
         })
         .collect();
-    (windows, missed)
+    V2Excerpts {
+        chunks,
+        windows,
+        missed,
+    }
 }
 
 /// `out_dir` 에 `pool.tsv`(qid\tdocid, 섞인 순서)와 질의별 `<qid>.md` 를 쓴다. 긴 본문은 `rule` 로 발췌한다.
@@ -622,11 +700,16 @@ mod tests {
         );
         let v2 = render(&text, "알파 베타", 10, Excerpt::V2);
         // 베타(출현 2)가 먼저 [1100, 1900) 을 받고, 알파 1000자째의 창은 그 시작까지 줄여 [600, 1100) 이 된다.
-        // 남은 한 자리는 문서 순서로 알파 3000자째다.
-        for start in [600, 1100, 2600] {
+        // 남은 한 자리는 문서 순서로 알파 3000자째다. 맞닿은 두 창은 [600, 1900) 한 덩어리로 보인다(PR #10 재확인:
+        // 따로 보이면 `[… 1100자째부터 …]` 가 문장 중간에 끼어 그 사이가 생략된 것처럼 읽힌다).
+        for start in [600, 2600] {
             assert!(v2.contains(&format!("[… {start}자째부터 …]")), "{start}");
         }
-        assert_eq!(v2.matches("[… ").count(), 3);
+        assert!(!v2.contains("[… 1100자째부터 …]"));
+        assert_eq!(v2.matches("[… ").count(), 2);
+        assert!(v2.contains("2군데의 발췌다)"));
+        let chunk: String = text.chars().skip(600).take(1300).collect();
+        assert!(v2.contains(&format!("[… 600자째부터 …]\n{chunk}\n\n[… 2600자째부터")));
         assert!(v2.contains("베타") && v2.contains("알파"));
         assert!(!v2.contains(MISSED));
         // v1 은 베타를 보이지 못한다(파일럿 재현을 위해 그대로 둔다).
@@ -636,6 +719,253 @@ mod tests {
         let v2 = render(&text, "감마 델타", 10, Excerpt::V2);
         assert!(v2.contains("감마") && v2.contains("델타"), "{v2}");
         assert!(!v2.contains(MISSED));
+    }
+
+    #[test]
+    fn v2_grows_a_window_to_hold_a_word_crossing_its_edge() {
+        // PR #10 재확인 반례: 에이 1000자째의 창은 [600, 1400) 이고 씨이(1399–1400자째)는 그 끝에 걸친다. 씨이의
+        // 제 창은 에이 창과 겹치고 줄이면 낱말이 잘려, 다른 출현이 없으면 자리가 남아도 빠졌다.
+        let text = placed(10_000, &[(1000, "에이"), (1399, "씨이"), (2202, "비이")]);
+        let v2 = render(&text, "에이 비이 씨이", 10, Excerpt::V2);
+        // 새 창을 만들지 않고 에이 창의 끝을 씨이 끝(1401)까지 늘린다.
+        let grown: String = text.chars().skip(600).take(801).collect();
+        assert!(
+            v2.contains(&format!("[… 600자째부터 …]\n{grown}\n\n")),
+            "{v2}"
+        );
+        assert!(grown.ends_with("씨이"));
+        assert!(v2.contains("2군데의 발췌다)"), "{v2}");
+        assert!(!v2.contains(MISSED), "{v2}");
+        // 반대쪽: 창 앞에서 시작해 안에서 끝나는 낱말(599–600자째)은 창 시작을 낱말 시작까지 당긴다.
+        let text = placed(10_000, &[(1000, "에이"), (599, "씨이")]);
+        let v2 = render(&text, "에이 씨이", 10, Excerpt::V2);
+        assert!(v2.contains("[… 599자째부터 …]\n씨이"), "{v2}");
+        assert!(
+            v2.contains("1군데의 발췌다)") && !v2.contains(MISSED),
+            "{v2}"
+        );
+        // 맞닿은 두 창(에이 [600, 1400)·비이 [1400, 2200))의 이음매에 걸친 낱말은 이은 덩어리에 다 보인다.
+        let text = placed(10_000, &[(1000, "에이"), (1800, "비이"), (1399, "씨이")]);
+        let v2 = render(&text, "에이 비이 씨이", 10, Excerpt::V2);
+        assert!(v2.contains("[… 600자째부터 …]"), "{v2}");
+        assert!(
+            v2.contains("1군데의 발췌다)") && !v2.contains(MISSED),
+            "{v2}"
+        );
+        // 두 창 사이 틈(1400–1401자째)에 걸친 낱말은 어느 창을 늘려도 다른 창과 겹치므로 늘리지 않고 다음 출현으로 간다.
+        let blocked = [(1000, "에이"), (1802, "비이"), (1399, "씨이씨이")];
+        let text = placed(10_000, &blocked);
+        let v2 = render(&text, "에이 비이 씨이씨이", 10, Excerpt::V2);
+        assert!(v2.contains(&format!("{MISSED}: 씨이씨이)")), "{v2}");
+        let text = placed(
+            10_000,
+            &[blocked[0], blocked[1], blocked[2], (5000, "씨이씨이")],
+        );
+        let v2 = render(&text, "에이 비이 씨이씨이", 10, Excerpt::V2);
+        assert!(
+            v2.contains("[… 4600자째부터 …]") && !v2.contains(MISSED),
+            "{v2}"
+        );
+        // 창이 다 찼어도(셋) 늘리기는 한다 — 창 수가 늘지 않는다.
+        let text = placed(
+            10_000,
+            &[
+                (1000, "하나"),
+                (3000, "두울"),
+                (5000, "세엣"),
+                (5399, "네엣"),
+            ],
+        );
+        let v2 = render(&text, "하나 두울 세엣 네엣", 10, Excerpt::V2);
+        assert!(
+            v2.contains("3군데의 발췌다)") && !v2.contains(MISSED),
+            "{v2}"
+        );
+        // v1 은 그대로다: 걸친 낱말을 담지 않는다.
+        let text = placed(10_000, &[(1000, "에이"), (1399, "씨이"), (2202, "비이")]);
+        let v1 = render(&text, "에이 비이 씨이", 10, Excerpt::V1);
+        assert!(v1.contains(&format!(
+            "[… 600자째부터 …]\n{}\n\n",
+            &grown[..grown.len() - "이".len()]
+        )));
+    }
+
+    /// 무작위 글 하나에서 v2 의 불변식을 본다.
+    ///
+    /// - 덩어리: 3개 이하, 문서 순서, 서로 겹치지도 맞닿지도 않는다(맞닿으면 이었어야 한다), 덩어리마다 질의 낱말
+    ///   하나가 온전히 들어 있다. 덩어리는 창을 이은 것이다.
+    /// - 담지 못했다고 적은 낱말은 어느 덩어리에도 온전히 없고, 적지 않은 대상 낱말(앞부분에 없고 뒤에 출현이 있는
+    ///   낱말)은 어느 덩어리에 온전히 보인다.
+    /// - 창이 3개 미만인데 담지 못한 낱말은, 출현마다 창 둘 이상에 걸쳐 있다(창 하나에만 걸친 출현은 늘려 담고,
+    ///   걸치지 않은 출현은 새 창이나 줄인 창으로 담는다).
+    fn check_v2(text: &[char], query: &[Vec<char>], max_chars: usize) {
+        let picked = v2_windows(text, query, max_chars);
+        let (chunks, windows) = (&picked.chunks, &picked.windows);
+        assert!(windows.len() <= MAX_EXCERPTS, "{windows:?}");
+        for pair in windows.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "{windows:?}");
+        }
+        let mut joined: Vec<(usize, usize)> = Vec::new();
+        for &(s, e) in windows {
+            match joined.last_mut() {
+                Some(last) if last.1 == s => last.1 = e,
+                _ => joined.push((s, e)),
+            }
+        }
+        assert_eq!(&joined, chunks);
+        for pair in chunks.windows(2) {
+            assert!(pair[0].1 < pair[1].0, "{chunks:?}");
+        }
+        let shown = |word: &[char]| {
+            chunks
+                .iter()
+                .any(|&(s, e)| !find(&text[s..e], word, 0).is_empty())
+        };
+        for &(s, e) in chunks {
+            assert!(s < e && e <= text.len(), "{chunks:?}");
+            assert!(
+                query
+                    .iter()
+                    .any(|word| !find(&text[s..e], word, 0).is_empty()),
+                "{chunks:?}"
+            );
+        }
+        for word in query {
+            let missed = picked.missed.iter().any(|&i| query[i] == *word);
+            let places = find(text, word, max_chars.saturating_sub(word.len() - 1));
+            let target = find(&text[..max_chars], word, 0).is_empty() && !places.is_empty();
+            if !missed {
+                assert!(!target || shown(word), "{chunks:?} {word:?}");
+                continue;
+            }
+            assert!(target && !shown(word), "{chunks:?} {word:?}");
+            if windows.len() < MAX_EXCERPTS {
+                for at in places {
+                    let crossed = windows
+                        .iter()
+                        .filter(|&&(s, e)| at < e && s < at + word.len())
+                        .count();
+                    assert!(crossed >= 2, "{windows:?} {word:?} {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v2_chunks_are_apart_in_order_and_each_holds_a_word() {
+        // 무작위 글(낱말이 서로 겹치거나 앞부분 끝에 걸치기도 한다)에서 [`check_v2`] 의 불변식을 본다.
+        let vocab = ["가나", "나다", "다라마", "라마"];
+        let mut rng = SplitMix64::new(20_261_210);
+        let mut pick = |n: usize| rng.below(n as u64) as usize;
+        for _ in 0..5000 {
+            let total = 300 + pick(3000);
+            let mut text = vec!['ㅎ'; total];
+            for _ in 0..pick(12) {
+                let word: Vec<char> = vocab[pick(vocab.len())].chars().collect();
+                let at = pick(total - word.len());
+                text[at..at + word.len()].copy_from_slice(&word);
+            }
+            let query: Vec<Vec<char>> = (0..1 + pick(4))
+                .map(|_| vocab[pick(vocab.len())].chars().collect())
+                .collect();
+            check_v2(&text, &query, pick(200));
+        }
+        // 창 끝 근처: 낱말 몇을 띄엄띄엄 두고, 다른 낱말을 그 창 끝(± 반경)에 걸치거나 바로 붙여 둔다.
+        let mut rng = SplitMix64::new(20_261_211);
+        let mut pick = |n: usize| rng.below(n as u64) as usize;
+        for _ in 0..5000 {
+            let total = 2000 + pick(6000);
+            let mut text = vec!['ㅎ'; total];
+            let mut anchors = Vec::new();
+            for _ in 0..1 + pick(3) {
+                let word: Vec<char> = vocab[pick(vocab.len())].chars().collect();
+                let at = 200 + pick(total - 210);
+                text[at..at + word.len()].copy_from_slice(&word);
+                anchors.push(at);
+            }
+            for _ in 0..1 + pick(4) {
+                let word: Vec<char> = vocab[pick(vocab.len())].chars().collect();
+                let anchor = anchors[pick(anchors.len())];
+                let edge = if pick(2) == 0 {
+                    anchor + EXCERPT_RADIUS
+                } else {
+                    anchor.saturating_sub(EXCERPT_RADIUS)
+                };
+                let at = (edge + pick(word.len() + 2)).saturating_sub(word.len());
+                if at + word.len() <= total {
+                    text[at..at + word.len()].copy_from_slice(&word);
+                }
+            }
+            let query: Vec<Vec<char>> = (0..1 + pick(4))
+                .map(|_| vocab[pick(vocab.len())].chars().collect())
+                .collect();
+            check_v2(&text, &query, pick(200));
+        }
+    }
+
+    #[test]
+    fn v2_does_not_give_a_new_place_to_a_word_that_is_shown_or_can_be_grown_into() {
+        // PR #12 리뷰(Opus) 반례: 출현마다 보임·늘리기·새 창을 차례로 보면, 비이의 앞 출현(2000)이 새 창을 받아
+        // 디이가 빠졌다. 비이의 뒤 출현(5100)은 에이 창 안에 이미 보인다.
+        let mut words = vec![
+            (5000, "에이"),
+            (2000, "비이"),
+            (5100, "비이"),
+            (8000, "씨이"),
+            (9500, "씨이"),
+            (6500, "디이"),
+            (9900, "디이"),
+        ];
+        let text = placed(10_000, &words);
+        let v2 = render(&text, "에이 비이 씨이 디이", 10, Excerpt::V2);
+        for start in [4600, 6100, 7600] {
+            assert!(v2.contains(&format!("[… {start}자째부터 …]")), "{v2}");
+        }
+        assert!(!v2.contains("[… 1600자째부터 …]"), "{v2}");
+        assert!(
+            v2.contains("3군데의 발췌다)") && !v2.contains(MISSED),
+            "{v2}"
+        );
+        // 늘리기 판: 비이의 뒤 출현(5399)이 에이 창 끝에 걸치면 새 창 대신 에이 창을 늘린다.
+        words[2] = (5399, "비이");
+        let text = placed(10_000, &words);
+        let v2 = render(&text, "에이 비이 씨이 디이", 10, Excerpt::V2);
+        let grown: String = text.chars().skip(4600).take(801).collect();
+        assert!(grown.ends_with("비이"));
+        assert!(
+            v2.contains(&format!("[… 4600자째부터 …]\n{grown}\n\n")),
+            "{v2}"
+        );
+        for start in [6100, 7600] {
+            assert!(v2.contains(&format!("[… {start}자째부터 …]")), "{v2}");
+        }
+        assert!(
+            v2.contains("3군데의 발췌다)") && !v2.contains(MISSED),
+            "{v2}"
+        );
+        // 보임이 늘리기보다 먼저다: 씨이(1399)는 맞닿은 두 창(에이 [600, 1400)·비이 [1400, 1900))의 이음매에
+        // 걸쳐 이미 보인다. 창 둘에 걸쳐 늘리기로는 알 수 없으니, 보임을 먼저 보지 않으면 씨이의 다른 출현(5000)이
+        // 마지막 자리를 받아 디이가 빠진다.
+        let text = placed(
+            10_000,
+            &[
+                (1000, "에이"),
+                (1500, "비이"),
+                (1399, "씨이"),
+                (5000, "씨이"),
+                (7000, "디이"),
+                (9000, "디이"),
+            ],
+        );
+        let v2 = render(&text, "에이 비이 씨이 디이", 10, Excerpt::V2);
+        for start in [600, 6600] {
+            assert!(v2.contains(&format!("[… {start}자째부터 …]")), "{v2}");
+        }
+        assert!(!v2.contains("[… 4600자째부터 …]"), "{v2}");
+        assert!(
+            v2.contains("2군데의 발췌다)") && !v2.contains(MISSED),
+            "{v2}"
+        );
     }
 
     #[test]

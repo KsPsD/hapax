@@ -1078,7 +1078,10 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
         );
     }
     let claude = pin_claude(options.claude)?;
-    let cli_version = crate::judge::claude_version(&claude);
+    // 판 확인도 실험 호출(A 조건)과 같은 비운 환경으로 부른다(부모 환경이 claude 실행 파일에 가지 않게).
+    let mut version = Command::new(&claude);
+    set_child_env(&mut version, options.env_pass, None, Some(&zdotdir))?;
+    let cli_version = crate::judge::version_of(version);
     ensure!(
         cli_version != "?",
         "`{} --version` 이 실패했다 — claude 실행 파일을 확인하라",
@@ -2299,7 +2302,7 @@ mod tests {
     /// 자기와 자식의 pid 를 `pids` 에 적는다)을 흉내 내고, 받은 환경을 `env.log` 에 적는다.
     const FAKE_CLAUDE: &str = r##"#!/bin/sh
 d=$(dirname "$0")
-[ "$1" = "--version" ] && { cat "$d/version"; exit 0; }
+[ "$1" = "--version" ] && { echo "${HOME:-unset} ${DISABLE_AUTOUPDATER:-unset} ${ZDOTDIR:+zdot}" >> "$d/version.env"; cat "$d/version"; exit 0; }
 tools=""; perm=""; prev=""
 for a in "$@"; do
   case "$prev" in
@@ -2404,6 +2407,11 @@ echo "$result"
                 "Read,Grep,Glob,Bash unset /c.json 1 onpath 1 zdot",
                 "Read,Grep,Glob,Bash unset /c.json 1 onpath 1 zdot",
             ]
+        );
+        // 판 확인(`--version`)도 A 조건과 같은 비운 환경으로 부른다(PR #10 재확인).
+        assert_eq!(
+            fs::read_to_string(dir.join("version.env")).unwrap(),
+            "unset 1 zdot\n"
         );
         let log = read_log(&out.join("p1.r1.b.meta.json")).unwrap();
         assert_eq!(
