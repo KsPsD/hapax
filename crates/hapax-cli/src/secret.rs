@@ -192,21 +192,30 @@ pub fn title(file: &Path) -> String {
 }
 
 /// 색인할 글: core `note_text` 의 규칙(제외·BOM·제목 줄·core 비밀 줄)에 이 판정을 더한다. 내용 제외 규칙에 걸리면
-/// `None`, 아니면 (글, core 가 뺀 줄 수, 이 판정이 더 뺀 줄 수).
+/// `None`, 아니면 (글, core 판정이 뺀 줄 수, 이 판정이 더 뺀 줄 수).
+///
+/// `note_text` 를 부르지 않고 한 번에 만든다(줄을 두 번 나누고 판정하지 않게). 제외는 같은 조건의
+/// `Filter::excluded_by_content` 로 보고, core 판정에 걸리는 줄은 모두 이 판정에도 걸리므로 결과가 같다.
 pub fn index_text(filter: &Filter, file: &Path, body: &str) -> Option<(String, usize, usize)> {
-    let (_, core_redacted) = filter.note_text(file, body)?;
+    if filter.excluded_by_content(file, body.as_bytes()) {
+        return None;
+    }
     let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     let text = format!("{}\n{body}", title(file));
     let lines: Vec<&str> = text.lines().collect();
     let secret = flags(&lines);
-    let kept: Vec<&str> = lines
-        .iter()
-        .zip(&secret)
-        .filter(|&(_, &s)| !s)
-        .map(|(l, _)| *l)
-        .collect();
-    let total = secret.iter().filter(|&&s| s).count();
-    Some((kept.join("\n"), core_redacted, total - core_redacted))
+    let mut kept = Vec::with_capacity(lines.len());
+    let (mut core, mut extra) = (0usize, 0usize);
+    for (line, &s) in lines.iter().zip(&secret) {
+        if !s {
+            kept.push(*line);
+        } else if looks_secret(line) {
+            core += 1;
+        } else {
+            extra += 1;
+        }
+    }
+    Some((kept.join("\n"), core, extra))
 }
 
 #[cfg(test)]
@@ -310,6 +319,21 @@ mod tests {
         assert_eq!((core, extra), (1, 1));
         // core 와 같은 제외 규칙
         assert!(index_text(&filter, Path::new("/r/a.md"), "ACME 언급").is_none());
+        assert!(index_text(&filter, Path::new("/r/acme-x.md"), "본문").is_none());
+        // 이 판정에 더 걸리는 줄이 없으면 core `note_text` 와 같다.
+        for body in [
+            "\u{feff}첫 줄\r\n둘째 줄\r\n",
+            "앞\npassword: Xy7pQ2rT9vW4zK8mN3bL\n뒤",
+            "",
+            "\n\n",
+        ] {
+            let (text, core, extra) = index_text(&filter, Path::new("/r/a/n.md"), body).unwrap();
+            assert_eq!(
+                Some((text, core)),
+                filter.note_text(Path::new("/r/a/n.md"), body)
+            );
+            assert_eq!(extra, 0);
+        }
         // 파일 이름 줄도 문맥이 된다: 이름이 라벨이면 첫 본문 줄의 값이 빠진다.
         let (text, _, extra) = index_text(&filter, Path::new("/r/api token.md"), LETTERS).unwrap();
         assert_eq!((text.as_str(), extra), ("api token", 1));
