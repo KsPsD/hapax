@@ -13,7 +13,7 @@
 
 ```sh
 hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
-hapax index  --corpus <이름> [--arm ws|m] [--threads 4] [--json]   # 무조건 다시 색인
+hapax index  --corpus <이름> [--arm ws|m] [--threads N] [--json]   # 무조건 다시 색인
 hapax status --corpus <이름> [--json]                              # arm 마다 색인 유무·문서 수·낡은 정도·색인 시각
 ```
 
@@ -24,6 +24,7 @@ hapax status --corpus <이름> [--json]                              # arm 마�
 | `-k` | 20 | hit 수. 1–50 이고 넘으면 오류다 |
 | `--refresh` | `auto` | 낡은 색인을 어떻게 다룰지(아래 "신선도") |
 | `--explain` | 끔 | hit 마다 질의 단어별 `{term, count, df, idf, tf, contribution}` |
+| `--threads` | 코어 수(8 까지) | 재색인 분석 스레드 수(`search`·`index`). 누적은 한 스레드다 |
 
 기본값을 고른 근거:
 

@@ -60,8 +60,9 @@ enum Command {
         /// hit 마다 질의 단어별 점수(df·idf·tf·몫)를 낸다
         #[arg(long)]
         explain: bool,
-        /// 재색인 분석 스레드 수
-        #[arg(long, default_value_t = 4)]
+        /// 재색인 분석 스레드 수(기본: 코어 수, 8 까지)
+        #[arg(long, default_value_t = store::default_threads(),
+              value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=256))]
         threads: usize,
         /// 단계별 시간을 stderr 에 한 줄 JSON 으로 낸다(측정용)
         #[arg(long, hide = true)]
@@ -73,7 +74,9 @@ enum Command {
         corpus: String,
         #[arg(long, value_enum, default_value_t = Arm::Ws)]
         arm: Arm,
-        #[arg(long, default_value_t = 4)]
+        /// 분석 스레드 수(기본: 코어 수, 8 까지)
+        #[arg(long, default_value_t = store::default_threads(),
+              value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=256))]
         threads: usize,
         /// 결과를 한 줄 JSON 으로 낸다
         #[arg(long)]

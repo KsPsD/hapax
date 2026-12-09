@@ -430,6 +430,14 @@ pub fn prepare(
     }
 }
 
+/// 재색인 분석 스레드 수 기본값: `available_parallelism()`, 상한 8. 분석은 코어 수에 거의 비례해 빨라지지만
+/// 누적은 한 스레드라 그 위로는 얻는 것이 적고, 질의 중의 재색인이 기계를 다 차지하지 않게 한다.
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+}
+
 /// 명시적 재색인: 배타 잠금을 잡고 무조건 다시 만든다.
 pub fn index(
     corpus: &Corpus,
