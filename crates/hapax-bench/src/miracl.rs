@@ -143,7 +143,7 @@ fn matches_manifest(path: &Path, entry: &Entry) -> Result<bool> {
     Ok(format!("{:x}", hasher.finalize()) == entry.sha256)
 }
 
-/// 말뭉치 파일 sha256(매니페스트 순서)의 지문. 색인 조건에 넣는다.
+/// 말뭉치 지문: 말뭉치 파일 sha256(매니페스트 순서)과 문서 구성 규칙([`compose`] 의 탐침 출력). 색인 조건에 넣는다.
 pub fn corpus_fingerprint() -> Result<String> {
     let mut hasher = Sha256::new();
     for entry in manifest()?.iter().filter(|e| e.path.starts_with("corpus/")) {
@@ -152,7 +152,14 @@ pub fn corpus_fingerprint() -> Result<String> {
         hasher.update(entry.sha256.as_bytes());
         hasher.update([0]);
     }
+    hasher.update(b"compose\0");
+    hasher.update(compose("T", "X").as_bytes());
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// 패시지의 제목과 본문을 색인할 한 필드로 합친다.
+pub fn compose(title: &str, text: &str) -> String {
+    format!("{title}\n{text}")
 }
 
 /// 패시지 하나. 본문은 "제목\n본문" 으로 한 필드에 넣는다.
@@ -189,7 +196,7 @@ pub fn read_corpus(dir: &Path) -> Result<Vec<Passage>> {
             );
             passages.push(Passage {
                 docid: raw.docid,
-                text: format!("{}\n{}", raw.title, raw.text),
+                text: compose(&raw.title, &raw.text),
             });
         }
     }
@@ -220,6 +227,17 @@ pub fn qrels_path(dir: &Path, split: Split) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 말뭉치 지문은 매니페스트와 문서 구성 규칙에서 나온다. 둘 중 하나가 바뀌면 이 값이 깨진다 — 색인을
+    /// 다시 만들어야 한다는 신호다.
+    #[test]
+    fn corpus_fingerprint_is_pinned() {
+        assert_eq!(compose("제목", "본문"), "제목\n본문");
+        assert_eq!(
+            corpus_fingerprint().unwrap(),
+            "b4a6455fac7784d70c48161a36f26fd8b2c4215b8ed5b255ba5e66e86070aacb"
+        );
+    }
 
     #[test]
     fn manifest_is_well_formed() {

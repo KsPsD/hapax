@@ -57,8 +57,8 @@ cargo run -p hapax-bench --release -- search --arm m --split dev    # TREC run
 ```
 
 - 데이터·색인·run 은 저장소 밖 캐시(`--cache` → `$HAPAX_CACHE` → `$XDG_CACHE_HOME/hapax` → `~/.cache/hapax`)에 둔다. 받기는 `curl` 을 쓴다.
-- 색인은 쓰기 스레드 하나·세그먼트 하나로 만들어 빌드마다 같다(점수와 동점 순서까지). `--threads` 는 형태소 분석 스레드 수다.
-- 색인 폴더에 만든 조건(팔, 분석기 탐침 지문, 말뭉치 sha256 지문)을 적고 `search` 가 지금 코드와 대조한다. lindera·사전·tantivy 판이 분석을 바꿨는데 색인을 다시 만들지 않았으면 오류로 멈춘다.
+- 색인은 쓰기 스레드 하나·세그먼트 하나로 만들어 빌드마다 같다(점수와 동점 순서까지, 같은 `--k` 에서). `--threads` 는 형태소 분석 스레드 수다.
+- 색인 폴더에 만든 조건(팔, 분석 지문, 말뭉치 지문)을 적고 `search` 가 지금 코드와 대조해, 다르면 오류로 멈춘다. 분석 지문은 분석 규칙 상수(정지 품사·구두점 범주 등), 스키마, Cargo.lock 의 tantivy·lindera 판, 탐침 문장의 분석 결과, 분석 코드 개정 번호를 해시한다. 말뭉치 지문은 파일 sha256 과 문서 구성 규칙을 해시한다. 분석 코드의 논리만 바뀌고 이 값들이 모두 그대로인 변화는 잡지 못한다. 그런 변경은 개정 번호를 올린다.
 - M 팔의 형태소 사전(mecab-ko-dic 2.1.1)은 lindera 가 빌드 때 받아 바이너리에 넣는다(sha256 고정). 그래서 첫 빌드에 네트워크가 필요하다.
 - 두 팔의 정의·결과·재현 절차는 [results/w1-miracl-baselines.md](results/w1-miracl-baselines.md) 에 있다.
 
