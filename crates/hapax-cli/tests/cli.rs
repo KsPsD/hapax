@@ -690,6 +690,18 @@ fn heading_paths() {
         "---\ntitle: x\n# 이것도 아니다\n---\n본문 target\n",
     );
     f.write("plain.md", "헤딩 없는 target 파일\n");
+    // 리뷰 재현: setext 절 아래 hit 와 HTML 주석 안의 `#` 줄.
+    f.write(
+        "setext.md",
+        format!(
+            "# 문서\n\nSetext Section\n---\n{}본문 target\n",
+            "채움 줄\n".repeat(80)
+        ),
+    );
+    f.write(
+        "comment.md",
+        "<!--\n# html comment heading\n-->\n본문 target\n",
+    );
     let r = f.search("target", &[]);
     let by = |name: &str| {
         r["hits"]
@@ -708,6 +720,11 @@ fn heading_paths() {
     assert_eq!(by("fence.md")["heading_path"], serde_json::json!(["진짜"]));
     assert_eq!(by("front.md")["heading_path"], serde_json::json!([]));
     assert_eq!(by("plain.md")["heading_path"], serde_json::json!([]));
+    assert_eq!(
+        by("setext.md")["heading_path"],
+        serde_json::json!(["문서", "Setext Section"])
+    );
+    assert_eq!(by("comment.md")["heading_path"], serde_json::json!([]));
 }
 
 #[test]
@@ -911,6 +928,26 @@ fn boundaries() {
             .status
             .success()
     );
+}
+
+/// 리뷰 재현: 헤딩 한 줄이 10만 자여도 hit 가 사라지지 않는다(헤딩 200자, 경로 1 KiB 로 자른다).
+#[test]
+fn a_huge_heading_does_not_empty_the_response() {
+    let f = Fixture::new();
+    f.write(
+        "huge.md",
+        format!("# {}\nhugezebra line\n", "H".repeat(100_000)),
+    );
+    f.write("other.md", "zebra 다른 노트\n");
+    let r = f.search("hugezebra zebra", &["-k", "3"]);
+    assert_eq!(r["truncated"], false);
+    let hits = r["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{r}");
+    assert!(hits[0]["path"].as_str().unwrap().ends_with("/huge.md"));
+    let heading = hits[0]["heading_path"][0].as_str().unwrap();
+    assert_eq!(heading.chars().count(), 200);
+    assert!(heading.ends_with('…'));
+    assert_eq!(hits[0]["snippet"], "hugezebra line");
 }
 
 #[test]

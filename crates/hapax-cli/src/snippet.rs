@@ -23,10 +23,16 @@
 //!
 //! # 헤딩 경로
 //!
-//! 창 시작 줄과 그 위에 있는 ATX 헤딩(`#`–`######`, 들여쓰기 3칸까지, `#` 뒤에 공백·탭이나 줄 끝)의 스택이다.
-//! 코드 펜스(``` · ~~~, 3개 이상, 들여쓰기 3칸까지, 같은 글자로 같은 길이 이상이어야 닫힌다) 안의 `#` 줄과
-//! YAML frontmatter(첫 줄 `---` 부터 다음 `---` 까지, 닫히지 않으면 frontmatter 가 아니다)는 헤딩이 아니다.
-//! 비밀 줄은 헤딩으로 쓰지 않는다(경로로 새어 나가지 않게).
+//! 창 시작 줄과 그 위에 있는 헤딩의 스택이다.
+//!
+//! - ATX 헤딩: `#`–`######`, 들여쓰기 3칸까지, `#` 뒤에 공백·탭이나 줄 끝.
+//! - setext 헤딩: 한 줄 문단(앞이 문서 처음·빈 줄·헤딩·펜스·주석) 바로 아래 `=` 줄(1단계)이나 `-` 줄(2단계).
+//!   목록 항목·인용·들여쓴 코드 줄은 글 줄이 아니다.
+//! - 헤딩이 아닌 곳: 코드 펜스(``` · ~~~, 3개 이상, 들여쓰기 3칸까지, 같은 글자로 같은 길이 이상이어야 닫힌다) 안,
+//!   HTML 주석(`<!--` 로 시작하는 줄부터 `-->` 가 든 줄까지) 안, YAML frontmatter(첫 줄 `---` 부터 다음 `---` 까지,
+//!   닫히지 않으면 frontmatter 가 아니다). frontmatter 의 닫는 `---` 는 setext 밑줄이 아니다.
+//! - 비밀 줄은 헤딩으로 쓰지 않는다(경로로 새어 나가지 않게).
+//! - 헤딩 글 하나는 200자, 경로 전체는 1 KiB(UTF-8)로 자르고 자른 끝에 `…` 를 붙인다.
 //!
 //! # 비밀 줄
 //!
@@ -435,7 +441,107 @@ fn fence_closes(line: &str, (c, len): (char, usize)) -> bool {
     run >= len && rest[run..].trim_matches([' ', '\t']).is_empty()
 }
 
-/// `first`(0부터) 줄과 그 위의 헤딩 스택.
+/// setext 밑줄(`=` 줄은 1단계, `-` 줄은 2단계)이면 단계. 들여쓰기 3칸까지, 같은 글자만, 끝 공백 허용.
+fn setext_underline(line: &str) -> Option<usize> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = line[indent..].trim_end_matches([' ', '\t']);
+    let c = rest.chars().next()?;
+    match c {
+        '=' | '-' if rest.chars().all(|x| x == c) => Some(if c == '=' { 1 } else { 2 }),
+        _ => None,
+    }
+}
+
+/// HTML 주석 여는 줄(들여쓰기 3칸까지 `<!--` 로 시작)이면 그 줄 안에서 닫히는가.
+fn comment_open(line: &str) -> Option<bool> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let rest = line[indent..].strip_prefix("<!--")?;
+    (indent <= 3).then(|| rest.contains("-->"))
+}
+
+/// setext 헤딩의 글 줄이 될 수 있는 문단 줄인가. 빈 줄, 들여쓴 코드(4칸), ATX 헤딩, 펜스, 밑줄 모양, 인용, 목록
+/// 항목, HTML 주석은 아니다.
+fn paragraph_line(line: &str) -> bool {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if line.trim().is_empty() || indent > 3 {
+        return false;
+    }
+    let rest = &line[indent..];
+    if atx_heading(line).is_some()
+        || fence_open(line).is_some()
+        || setext_underline(line).is_some()
+        || comment_open(line).is_some()
+        || rest.starts_with('>')
+    {
+        return false;
+    }
+    let marker_then_space = |after: &str| after.is_empty() || after.starts_with([' ', '\t']);
+    if let Some(after) = rest.strip_prefix(['-', '*', '+'])
+        && marker_then_space(after)
+    {
+        return false;
+    }
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if (1..=9).contains(&digits)
+        && let Some(after) = rest[digits..].strip_prefix(['.', ')'])
+        && marker_then_space(after)
+    {
+        return false;
+    }
+    true
+}
+
+/// 헤딩 글 하나의 글자(char) 상한(`…` 포함).
+pub const MAX_HEADING_CHARS: usize = 200;
+/// 헤딩 경로 전체의 바이트(UTF-8) 상한(`…` 포함).
+pub const MAX_HEADING_PATH_BYTES: usize = 1024;
+
+/// 헤딩 글마다 [`MAX_HEADING_CHARS`] 로, 경로 전체를 [`MAX_HEADING_PATH_BYTES`] 로 자른다. 자른 끝에는 `…` 를 붙인다.
+/// 경로 상한에 걸리면 그 헤딩을 남은 바이트에 맞춰 자르고 그 아래 헤딩은 버린다. 그래서 아주 긴 헤딩 하나가 응답
+/// 상한(64 KiB)을 넘겨 hit 를 모두 밀어내는 일이 없다.
+fn cap_headings(titles: Vec<String>) -> Vec<String> {
+    let clip = |text: &str, fits: &dyn Fn(usize, usize) -> bool| -> String {
+        let mut out = String::new();
+        for (n, c) in text.chars().enumerate() {
+            if !fits(n + 1, out.len() + c.len_utf8()) {
+                break;
+            }
+            out.push(c);
+        }
+        out.push(ELLIPSIS);
+        out
+    };
+    let mut out = Vec::with_capacity(titles.len());
+    let mut room = MAX_HEADING_PATH_BYTES;
+    for title in titles {
+        let title = if title.chars().count() > MAX_HEADING_CHARS {
+            clip(&title, &|chars, _| chars < MAX_HEADING_CHARS)
+        } else {
+            title
+        };
+        if title.len() <= room {
+            room -= title.len();
+            out.push(title);
+            continue;
+        }
+        if room >= ELLIPSIS.len_utf8() {
+            let budget = room - ELLIPSIS.len_utf8();
+            out.push(clip(&title, &|_, bytes| bytes <= budget));
+        }
+        break;
+    }
+    out
+}
+
+/// `first`(0부터) 줄과 그 위의 헤딩 스택. 글은 [`cap_headings`] 로 자른다.
+///
+/// - ATX 헤딩과 setext 헤딩(빈 줄·문서 처음·헤딩·펜스·주석 뒤의 한 줄 문단 + `=`·`-` 밑줄)을 본다.
+/// - 코드 펜스 안, HTML 주석(`<!--` 로 시작하는 줄부터 `-->` 가 있는 줄까지) 안, frontmatter 는 보지 않는다.
+///   frontmatter 의 닫는 `---` 는 밑줄이 아니다.
+/// - 비밀 줄인 헤딩(setext 면 글 줄)은 넣지 않는다.
 fn heading_path(text: &str, lines: &[Line], secret: &[bool], first: usize) -> Vec<String> {
     let content = |i: usize| &text[lines[i].start..lines[i].end];
     let is_marker = |i: usize| content(i).trim_end_matches([' ', '\t']) == "---";
@@ -447,26 +553,64 @@ fn heading_path(text: &str, lines: &[Line], secret: &[bool], first: usize) -> Ve
         i = close + 1;
     }
     let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut push = |level: usize, title: String| {
+        while stack.last().is_some_and(|(top, _)| *top >= level) {
+            stack.pop();
+        }
+        stack.push((level, title));
+    };
     let mut fence: Option<(char, usize)> = None;
+    let mut comment = false;
+    // 앞 줄이 블록을 끝냈는가(문서 처음·빈 줄·헤딩·펜스·주석). 그 뒤의 한 줄 문단만 setext 글 줄이 된다.
+    let mut after_block = true;
     while i <= first && i < lines.len() {
         let line = content(i);
+        i += 1;
         if let Some(open) = fence {
             if fence_closes(line, open) {
                 fence = None;
+                after_block = true;
             }
-        } else if let Some(open) = fence_open(line) {
-            fence = Some(open);
-        } else if !secret[i]
-            && let Some((level, title)) = atx_heading(line)
-        {
-            while stack.last().is_some_and(|(top, _)| *top >= level) {
-                stack.pop();
-            }
-            stack.push((level, title));
+            continue;
         }
-        i += 1;
+        if comment {
+            if line.contains("-->") {
+                comment = false;
+                after_block = true;
+            }
+            continue;
+        }
+        if let Some(closed) = comment_open(line) {
+            comment = !closed;
+            after_block = true;
+            continue;
+        }
+        if let Some(open) = fence_open(line) {
+            fence = Some(open);
+            continue;
+        }
+        if let Some((level, title)) = atx_heading(line) {
+            if !secret[i - 1] {
+                push(level, title);
+            }
+            after_block = true;
+            continue;
+        }
+        if after_block
+            && i < lines.len()
+            && paragraph_line(line)
+            && let Some(level) = setext_underline(content(i))
+        {
+            if !secret[i - 1] {
+                push(level, line.trim_matches([' ', '\t']).to_owned());
+            }
+            i += 1; // 밑줄
+            after_block = true;
+            continue;
+        }
+        after_block = line.trim().is_empty();
     }
-    stack.into_iter().map(|(_, title)| title).collect()
+    cap_headings(stack.into_iter().map(|(_, title)| title).collect())
 }
 
 #[cfg(test)]
@@ -647,6 +791,84 @@ mod tests {
                 .heading_path
                 .is_empty()
         );
+    }
+
+    fn path_at(text: &str, line: usize) -> Vec<String> {
+        let lines = lines(text);
+        let secret = vec![false; lines.len()];
+        heading_path(text, &lines, &secret, line - 1)
+    }
+
+    #[test]
+    fn setext_headings() {
+        assert_eq!(path_at("제목\n===\n본문", 3), ["제목"]);
+        assert_eq!(
+            path_at("제목\n===\n본문", 1),
+            ["제목"],
+            "창이 글 줄에서 시작"
+        );
+        assert_eq!(path_at("A\n===\n\nB\n---\n본문\n\nC\n=\n끝", 6), ["A", "B"]);
+        assert_eq!(path_at("A\n===\n\nB\n---\n본문\n\nC\n=\n끝", 10), ["C"]);
+        assert_eq!(path_at("# A\n하위\n--- \n본문", 4), ["A", "하위"]);
+        assert_eq!(
+            path_at("  들여쓴 제목  \n   ====\n본문", 3),
+            ["들여쓴 제목"]
+        );
+        // 여러 줄 문단, 목록, 인용, 들여쓴 코드, 빈 줄 뒤 `---`(구분선)는 헤딩이 아니다.
+        assert!(path_at("문단 첫 줄\n둘째 줄\n---\n본문", 4).is_empty());
+        assert!(path_at("- 목록\n---\n본문", 3).is_empty());
+        assert!(path_at("1. 목록\n===\n본문", 3).is_empty());
+        assert!(path_at("> 인용\n---\n본문", 3).is_empty());
+        assert!(path_at("    코드\n---\n본문", 3).is_empty());
+        assert!(path_at("본문\n\n---\n끝", 4).is_empty());
+        assert!(path_at("제목\n= =\n본문", 3).is_empty());
+        // frontmatter 의 닫는 `---` 는 밑줄이 아니다.
+        assert!(path_at("---\ntitle: x\n---\n본문", 4).is_empty());
+        assert_eq!(path_at("---\ntitle: x\n---\n제목\n---\n본문", 6), ["제목"]);
+        // 펜스 안은 헤딩이 아니다.
+        assert!(path_at("```\n가짜\n===\n```\n본문", 5).is_empty());
+        // 비밀 글 줄
+        let text = "Q9xV2mK7pL4tR8wZ3nB6yH1c\n===\n본문";
+        let lines = lines(text);
+        let secret = secret_lines(text, "t", &lines);
+        assert!(heading_path(text, &lines, &secret, 2).is_empty());
+    }
+
+    #[test]
+    fn html_comments_hide_headings() {
+        assert_eq!(path_at("<!--\n# 숨김\n-->\n# 보임\n본문", 5), ["보임"]);
+        assert_eq!(path_at("<!-- 메모 -->\n# A\n본문", 3), ["A"]);
+        assert_eq!(
+            path_at("# A\n<!-- 여러\n# 숨김\n제목\n===\n끝 -->\n본문", 7),
+            ["A"]
+        );
+        // 주석 뒤 한 줄 문단 + 밑줄은 헤딩이다.
+        assert_eq!(path_at("<!-- x -->\n제목\n---\n본문", 4), ["제목"]);
+        // 닫히지 않은 주석은 끝까지 간다.
+        assert_eq!(path_at("# A\n<!--\n# 숨김\n본문", 4), ["A"]);
+        // 줄 가운데의 `<!--` 는 주석을 열지 않는다(문단 안 인라인).
+        assert_eq!(path_at("글 <!-- x\n# B\n본문", 3), ["B"]);
+    }
+
+    #[test]
+    fn headings_are_capped() {
+        let long = "가".repeat(100_000);
+        let text = format!("# {long}\n본문");
+        let path = path_at(&text, 2);
+        assert_eq!(path.len(), 1);
+        assert_eq!(path[0].chars().count(), MAX_HEADING_CHARS);
+        assert!(path[0].ends_with(ELLIPSIS));
+        assert!(long.starts_with(path[0].trim_end_matches(ELLIPSIS)));
+        // 경로 전체는 1 KiB 다: 200자 한글(600 바이트) 헤딩 넷이면 둘째에서 자르고 나머지는 버린다.
+        let h = "나".repeat(300);
+        let text = format!("# {h}\n## {h}\n### {h}\n#### {h}\n본문");
+        let path = path_at(&text, 5);
+        assert_eq!(path.len(), 2, "{path:?}");
+        let total: usize = path.iter().map(String::len).sum();
+        assert!(total <= MAX_HEADING_PATH_BYTES, "{total}");
+        assert!(path.iter().all(|t| t.ends_with(ELLIPSIS)));
+        // 짧은 헤딩은 그대로다.
+        assert_eq!(path_at("# a\n## b\n본문", 3), ["a", "b"]);
     }
 
     proptest::proptest! {
