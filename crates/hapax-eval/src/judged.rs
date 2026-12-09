@@ -2,7 +2,7 @@
 //!
 //! 잠금셋 판정(결정 017)은 판정자 A·B 의 판정을 합치고, 갈린 쌍만 셋째 판정자 C 가 다시 판정한다. 조건이 다른
 //! 판정을 조용히 섞지 않게(결정 011) 합치기 전에 다음을 견준다.
-//! - 모든 폴더: 사본·기준 지문·플래그·CLI 판·환경·발췌 규칙.
+//! - 모든 폴더: 사본·기준 지문·플래그·CLI 판·환경·발췌 규칙·묶음 나누기 한도(나뉜 판정과 안 나뉜 판정을 섞지 않는다).
 //! - A·B: 같은 묶음이어야 한다. 묶음 `pool.json`·`pool.tsv` 의 sha256 과, 질의마다 판정자에게 준 글의 지문.
 //! - C: 묶음이 다르다(갈린 쌍만 든 묶음). 대신 C 묶음의 `like`(`hapax-bench pool --like` 기록)가 A 의 묶음을
 //!   가리켜야 한다.
@@ -50,6 +50,8 @@ pub struct Condition {
     pub cli_versions: Vec<String>,
     pub env: String,
     pub excerpt: String,
+    /// 묶음 나누기 한도(`max_packet_chars`). 이 칸이 없는 요약은 나누기 전의 판정이라 0(나누지 않음)이다.
+    pub max_packet_chars: usize,
     pub snapshot: Option<String>,
     pub pool_json_sha256: Option<String>,
     pub pool_tsv_sha256: String,
@@ -92,6 +94,8 @@ struct SummaryFile {
     cli_versions: Vec<String>,
     env: String,
     excerpt: String,
+    #[serde(default)]
+    max_packet_chars: usize,
     snapshot: Option<String>,
     pool_json_sha256: Option<String>,
     pool_tsv_sha256: String,
@@ -170,6 +174,7 @@ pub fn read_folder(dir: &Path) -> Result<Judged> {
         cli_versions: file.cli_versions,
         env: file.env,
         excerpt: file.excerpt,
+        max_packet_chars: file.max_packet_chars,
         snapshot: file.snapshot,
         pool_json_sha256: file.pool_json_sha256,
         pool_tsv_sha256: file.pool_tsv_sha256,
@@ -192,6 +197,11 @@ fn common_differences(a: &Condition, b: &Condition, la: &str, lb: &str) -> Vec<S
         ("CLI 판", a.cli_versions.join("+"), b.cli_versions.join("+")),
         ("환경", a.env.clone(), b.env.clone()),
         ("발췌 규칙", a.excerpt.clone(), b.excerpt.clone()),
+        (
+            "묶음 나누기 한도(max_packet_chars)",
+            a.max_packet_chars.to_string(),
+            b.max_packet_chars.to_string(),
+        ),
     ];
     fields
         .into_iter()
@@ -388,6 +398,7 @@ mod tests {
             cli_versions: vec!["1.0".into()],
             env: "allowlist".into(),
             excerpt: "v2".into(),
+            max_packet_chars: 0,
             snapshot: Some("s".into()),
             pool_json_sha256: Some("pj".into()),
             pool_tsv_sha256: "pt".into(),
@@ -426,6 +437,25 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("한쪽에만 있는 질의 1개(예: q1)"), "{error}");
+        // 나뉜 판정과 안 나뉜 판정은 섞지 않는다(셋째 판정도 같은 한도여야 한다).
+        let split = Condition {
+            max_packet_chars: 150_000,
+            ..b.clone()
+        };
+        let error = check_same_packets(&a, &split).unwrap_err().to_string();
+        assert!(
+            error.contains("묶음 나누기 한도(max_packet_chars): A 0 · B 150000"),
+            "{error}"
+        );
+        let third = Condition {
+            like: Some(Packets {
+                pool_json_sha256: "pj".into(),
+                pool_tsv_sha256: "pt".into(),
+            }),
+            ..split
+        };
+        let error = check_third(&a, &third).unwrap_err().to_string();
+        assert!(error.contains("A 0 · C 150000"), "{error}");
     }
 
     fn judged(condition: Condition, sha: &str) -> Judged {
@@ -603,6 +633,25 @@ mod tests {
             (condition.pairs, condition.prompts["q1"].as_str()),
             (2, "p")
         );
+        assert_eq!(
+            condition.max_packet_chars, 0,
+            "칸이 없으면 나누지 않은 판정"
+        );
+        let split = full.replacen(
+            r#""excerpt":"v2""#,
+            r#""excerpt":"v2","max_packet_chars":60000"#,
+            1,
+        );
+        fs::write(dir.join("summary.json"), split).unwrap();
+        assert_eq!(
+            read_folder(&dir)
+                .unwrap()
+                .condition
+                .unwrap()
+                .max_packet_chars,
+            60_000
+        );
+        fs::write(dir.join("summary.json"), full).unwrap();
         assert_eq!(judged.qrels_sha256.len(), 64);
         fs::write(dir.join("all.qrels"), "q1 0 a 1\n").unwrap();
         let error = format!("{:#}", read_folder(&dir).unwrap_err());

@@ -299,3 +299,50 @@ fn pending_stop_also_names_condition_and_packet_differences() {
     assert!(!Path::new(&merged).exists());
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// 나뉜 판정(묶음 나누기 한도 > 0)과 안 나뉜 판정은 합치지 않는다. 한도가 같으면 나뉜 폴더 둘도 받는다.
+#[test]
+fn split_and_unsplit_judgments_do_not_mix() {
+    let root = std::env::temp_dir().join(format!("hapax-eval-split-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let with_limit = |dir: &Path, limit: usize| {
+        let path = dir.join("summary.json");
+        let mut summary: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        summary["max_packet_chars"] = limit.into();
+        fs::write(&path, summary.to_string()).unwrap();
+    };
+    let a = folder(&root, "a", "opus", "q1 0 a 2\nq1 0 b 0\n", 0);
+    let b = folder(&root, "b", "haiku", "q1 0 a 2\nq1 0 b 1\n", 0);
+    with_limit(&a, 150_000);
+    let path = |p: &PathBuf| p.to_str().unwrap().to_owned();
+    let out = path(&root.join("split.tsv"));
+    let mixed = eval(&[
+        "disagree",
+        "--judged",
+        &path(&a),
+        "--judged",
+        &path(&b),
+        "--out",
+        &out,
+    ]);
+    assert!(!mixed.status.success());
+    assert!(
+        text(&mixed.stderr).contains("묶음 나누기 한도(max_packet_chars): A 150000 · B 0"),
+        "{}",
+        text(&mixed.stderr)
+    );
+    with_limit(&b, 150_000);
+    let both = eval(&[
+        "disagree",
+        "--judged",
+        &path(&a),
+        "--judged",
+        &path(&b),
+        "--out",
+        &out,
+    ]);
+    assert!(both.status.success(), "{}", text(&both.stderr));
+    assert!(text(&both.stdout).starts_with("쌍 2 · 갈린 쌍 1"));
+    fs::remove_dir_all(&root).unwrap();
+}
