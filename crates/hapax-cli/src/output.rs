@@ -1,5 +1,9 @@
 //! 응답: 한 줄 JSON(`--json`, 64 KiB 상한)과 사람용 출력.
+//!
+//! 사람용 출력은 터미널에 그대로 나가므로 노트 글·헤딩·경로의 제어 문자를 보이는 꼴로 바꾼다([`visible`]).
+//! JSON 은 serde 가 제어 문자를 이스케이프하므로 글을 바꾸지 않는다(snippet 이 원본 바이트 그대로라는 계약).
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use anyhow::Result;
@@ -29,6 +33,31 @@ pub struct Response {
     /// 64 KiB 상한 때문에 뒤쪽 hit 를 버렸다.
     pub truncated: bool,
     pub hits: Vec<HitOut>,
+}
+
+/// 제어 문자를 `cat -v` 꼴로 바꾼다. `\n`·`\t` 는 둔다. C0 은 `^@`–`^_`, DEL 은 `^?`, C1(U+0080–U+009F)은
+/// `M-^@`–`M-^_` 다. 터미널 이스케이프(`ESC [ …`)가 화면을 바꾸지 못하게 한다.
+pub fn visible(text: &str) -> Cow<'_, str> {
+    let control = |c: char| c.is_control() && c != '\n' && c != '\t';
+    if !text.chars().any(control) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c as u32 {
+            _ if !control(c) => out.push(c),
+            0x7F => out.push_str("^?"),
+            code @ 0x80..=0x9F => {
+                out.push_str("M-^");
+                out.push(char::from(u8::try_from(code - 0x80 + 0x40).unwrap_or(b'?')));
+            }
+            code => {
+                out.push('^');
+                out.push(char::from(u8::try_from(code + 0x40).unwrap_or(b'?')));
+            }
+        }
+    }
+    Cow::Owned(out)
 }
 
 impl Response {
@@ -74,26 +103,31 @@ impl Response {
             out.push_str("결과 없음\n");
         }
         for hit in &self.hits {
-            let _ = write!(out, "{:.2}  {}", hit.score, hit.path);
+            let _ = write!(out, "{:.2}  {}", hit.score, visible(&hit.path));
             if let Some([s, e]) = hit.line_range {
                 let _ = write!(out, ":{s}-{e}");
             }
             if !hit.heading_path.is_empty() {
-                let _ = write!(out, "  [{}]", hit.heading_path.join(" › "));
+                let _ = write!(out, "  [{}]", visible(&hit.heading_path.join(" › ")));
             }
             if hit.stale {
                 out.push_str("  ⚠ 색인 뒤 바뀌었거나 없는 파일");
             }
             out.push('\n');
             for line in hit.snippet.lines() {
-                let _ = writeln!(out, "    {line}");
+                let _ = writeln!(out, "    {}", visible(line));
             }
             if let Some(terms) = &hit.explain {
                 for t in terms {
                     let _ = writeln!(
                         out,
                         "    = {} ×{}  df {}  idf {:.4}  tf {}  → {:.4}",
-                        t.term, t.count, t.df, t.idf, t.tf, t.contribution
+                        visible(&t.term),
+                        t.count,
+                        t.df,
+                        t.idf,
+                        t.tf,
+                        t.contribution
                     );
                 }
             }
@@ -177,5 +211,33 @@ mod tests {
         assert_eq!(lines[2], "    첫 줄");
         assert_eq!(lines[3], "    둘째 줄");
         assert_eq!(response(Vec::new()).to_human(), "결과 없음\n");
+    }
+
+    #[test]
+    fn control_characters_are_made_visible() {
+        assert_eq!(visible("그대로\t탭\n줄"), "그대로\t탭\n줄");
+        assert!(matches!(visible("평범"), Cow::Borrowed(_)));
+        assert_eq!(visible("a\u{1b}[31mb"), "a^[[31mb");
+        assert_eq!(visible("\u{0}\u{7}\r\u{7f}"), "^@^G^M^?");
+        assert_eq!(visible("\u{9b}31m\u{85}"), "M-^[31mM-^E");
+        let mut h = hit(0, "첫 줄\u{1b}]0;제목\u{7}\n둘째\r줄");
+        h.path = "/notes/\u{1b}[2J.md".into();
+        h.heading_path = vec!["H\u{9b}1".into()];
+        let text = response(vec![h.clone()]).to_human();
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        assert!(text.contains("/notes/^[[2J.md"));
+        assert!(text.contains("[HM-^[1]"));
+        assert!(text.contains("    첫 줄^[]0;제목^G"));
+        assert!(text.contains("    둘째^M줄"));
+        // JSON 은 원본 글 그대로다(serde 가 이스케이프한다).
+        let json = response(vec![h]).to_json_line().unwrap();
+        let back: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back["hits"][0]["snippet"],
+            "첫 줄\u{1b}]0;제목\u{7}\n둘째\r줄"
+        );
     }
 }
