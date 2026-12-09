@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use hapax_eval::compare::{GUARD, PRIMARY};
 use hapax_eval::{
     Agreement, CompareConfig, Evaluation, Metric, Paired, Qrels, Report, Run, agreement, compare,
-    paired,
+    merge, paired,
 };
 use serde_json::json;
 
@@ -98,6 +98,25 @@ enum Command {
         qrels: Vec<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+    /// 두 판정에서 등급이 갈린 쌍을 `qid<TAB>docid` 로 쓴다(`hapax-bench pool --depth 0 --extra` 의 입력).
+    /// 한쪽에만 있는 쌍이 있으면 오류다
+    Disagree {
+        /// 판정 집합(qrels) 두 개. 같은 묶음을 판정한 것이어야 한다
+        #[arg(long = "qrels", required = true)]
+        qrels: Vec<PathBuf>,
+        /// 갈린 쌍 TSV
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 두 판정(A·B)을 합친다: 같으면 그 등급, 갈리면 셋째 판정(C)과 세 등급의 중앙값
+    Median {
+        /// 판정 집합 A·B, 그리고 갈린 쌍의 셋째 판정 C(갈린 쌍이 없으면 생략)
+        #[arg(long = "qrels", required = true)]
+        qrels: Vec<PathBuf>,
+        /// 합친 qrels
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -218,7 +237,57 @@ fn main() -> Result<()> {
                 print_agreement(&mut out, &result)?;
             }
         }
+        Command::Disagree { qrels, out } => {
+            ensure!(qrels.len() == 2, "--qrels 는 정확히 두 번 준다");
+            let a = Qrels::from_path(&qrels[0])?;
+            let b = Qrels::from_path(&qrels[1])?;
+            let found = merge::disagreements(&a, &b)?;
+            write_file(&out, |file| merge::write_pairs(file, &found.split))?;
+            println!(
+                "쌍 {} · 갈린 쌍 {} ({:.1}%) → {}",
+                found.pairs,
+                found.split.len(),
+                found.rate() * 100.0,
+                out.display()
+            );
+        }
+        Command::Median { qrels, out } => {
+            ensure!(
+                (2..=3).contains(&qrels.len()),
+                "--qrels 는 A·B 두 번, 셋째 판정이 있으면 세 번 준다"
+            );
+            let a = Qrels::from_path(&qrels[0])?;
+            let b = Qrels::from_path(&qrels[1])?;
+            let c = qrels
+                .get(2)
+                .map(|path| Qrels::from_path(path))
+                .transpose()?;
+            let merged = merge::median(&a, &b, c.as_ref())?;
+            write_file(&out, |file| merge::write_qrels(file, &merged.grades))?;
+            println!(
+                "쌍 {} · A·B 같음 {} · 갈려 중앙값 {}(셋째 등급 {}) · 셋째 판정에 있었지만 A·B 가 같아 쓰지 않음 {} → {}",
+                merged.pairs,
+                merged.agreed,
+                merged.resolved,
+                merged.resolved_to_third,
+                merged.third_unused,
+                out.display()
+            );
+        }
     }
+    Ok(())
+}
+
+/// 파일을 만들어 `write` 로 채운다.
+fn write_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> Result<()> {
+    let file =
+        File::create(path).with_context(|| format!("{} 를 만들지 못했다", path.display()))?;
+    let mut out = BufWriter::new(file);
+    write(&mut out)?;
+    out.flush()?;
     Ok(())
 }
 

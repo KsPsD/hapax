@@ -8,6 +8,8 @@
 hapax-eval eval    --qrels qrels.tsv --run a.run --run b.run [--per-query q.tsv] [--json]
 hapax-eval compare --qrels qrels.tsv --base a.run --run b.run [-m ndcg@10 -m recall@20] [--json]
 hapax-eval agree   --qrels a.qrels --qrels b.qrels [--json]
+hapax-eval disagree --qrels a.qrels --qrels b.qrels --out split.tsv
+hapax-eval median  --qrels a.qrels --qrels b.qrels [--qrels c.qrels] --out merged.qrels
 ```
 
 | 명령 | 내는 것 |
@@ -15,6 +17,8 @@ hapax-eval agree   --qrels a.qrels --qrels b.qrels [--json]
 | `eval` | run 마다 지표 평균. 기본 지표는 nDCG@10, Recall@20, Recall@100, MRR@10, Success@20, judged@10 이다. `--per-query` 를 주면 질의별 값을 TSV(run, qid, metric, value)로 남긴다 |
 | `compare` | 기준 run 대비 Δ, paired bootstrap 95% CI, randomization test p, Holm 보정 p, σ_d, MDE, 승격 판정. 기본 지표는 승격 규칙의 두 지표(nDCG@10, Recall@20)다 |
 | `agree` | 두 판정 집합(판정자 간 또는 같은 판정자의 재판정)의 일치도. 둘 다 판정한 (qid, docid) 쌍만 세고 일치율, Cohen κ(단순·선형 가중·이차 가중), 혼동표를 낸다 |
+| `disagree` | 두 판정에서 등급이 다른 쌍을 `qid<TAB>docid` 줄(qid·docid 순)로 쓰고, 표준 출력에 쌍 수·갈린 쌍 수·비율을 낸다. 이 파일은 `hapax-bench pool --depth 0 --extra` 로 셋째 판정 묶음을 만드는 입력이다. 한쪽에만 있는 쌍이 있으면 오류다 |
+| `median` | 두 판정 A·B 를 합친 qrels. A·B 가 같으면 그 등급, 다르면 셋째 판정 C 와 세 등급의 중앙값이다. A·B 의 쌍이 다르거나, 갈린 쌍이 C 에 없거나(C 를 주지 않은 경우 포함), C 에 A·B 에 없는 쌍이 있으면 오류다. C 에 A·B 가 같은 쌍이 있으면 쓰지 않고 그 수를 알린다 |
 
 지표는 `-m` 으로 고른다(`ndcg@10`, `recall@20`, `mrr@10`, `success@20`, `judged@10` …). run 이름은 파일 이름에서 확장자를 뗀 것이다.
 
