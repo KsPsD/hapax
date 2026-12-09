@@ -77,8 +77,6 @@ use std::time::{Duration, Instant};
 
 use std::collections::{BTreeSet, HashMap};
 
-use sha2::Digest as _;
-
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use hapax_eval::trec::{Run, write_ranking};
@@ -512,6 +510,9 @@ enum Command {
         /// 질의당 낼 결과 수
         #[arg(long, default_value_t = 100)]
         k: usize,
+        /// 질의(qid) 집합이 다른 run 도 합친다. 결과가 없는 질의는 run 에 줄이 없다(MIRACL ws: dev 1·train 7 질의)
+        #[arg(long)]
+        allow_ragged: bool,
         #[arg(long)]
         out: PathBuf,
     },
@@ -525,7 +526,7 @@ enum Command {
         threads: usize,
     },
     /// 노트 사본의 hapax 엔진 색인으로 질의 TSV(qid 탭 질의)를 돌려 TREC run 과 `<run>.cond.json`(사본·팔·θ·분석
-    /// fingerprint)을 쓴다. `pool` 이 그 조건으로 사본과 짝을 확인한다
+    /// fingerprint·run sha256·질의 파일 sha256·질의 수)을 쓴다. `notes-fuse`·`pool` 이 그 조건으로 짝을 확인한다
     NotesCoreSearch {
         #[arg(long)]
         corpus: PathBuf,
@@ -543,8 +544,8 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// 같은 노트 사본에서 나온 run 들(`<run>.cond.json` 이 있는 것)을 RRF 로 합쳐 run 과 조건 파일(구성 run 의
-    /// sha256·조건)을 쓴다
+    /// 같은 노트 사본에서 나온 `notes-core-search` run 들을 RRF 로 합쳐 run 과 조건 파일(구성 run 의 sha256·조건)을
+    /// 쓴다. 구성 run 의 바이트·tag·깊이(k ≥ depth)·질의 파일이 조건 파일과 어긋나면 멈춘다
     NotesFuse {
         #[arg(long)]
         corpus: PathBuf,
@@ -556,6 +557,9 @@ enum Command {
         depth: usize,
         #[arg(long, default_value_t = 100)]
         k: usize,
+        /// 다른 질의 파일(sha256·질의 수)로 만든 run 도 합친다
+        #[arg(long)]
+        allow_ragged: bool,
         /// run 출력(비공개)
         #[arg(long)]
         out: PathBuf,
@@ -1265,30 +1269,9 @@ fn main() -> Result<()> {
             let qids: Vec<String> = topics.iter().map(|(qid, _)| qid.clone()).collect();
             // run 은 지금 사본으로 만든 것이어야 한다. 사본을 다시 뜬 뒤 옛 run 으로 풀을 만들면
             // 순위는 옛 본문, 판정은 새 본문이 된다.
+            // run 바이트가 조건 파일의 run_sha256 과, RRF run 의 구성 sha256 이 같이 넣은 구성 run 과 맞는지도 본다.
             let corpus_now = format!("notes:{}", notes.fingerprint);
-            let mut run_files = Vec::new();
-            for path in &runs {
-                let cond_path = run_condition_path(path);
-                let cond: serde_json::Value =
-                    serde_json::from_str(&fs::read_to_string(&cond_path).with_context(|| {
-                        format!(
-                            "{} 가 없다 — notes-search 로 run 을 다시 만들어라",
-                            cond_path.display()
-                        )
-                    })?)?;
-                let corpus_of_run = cond["condition"]["corpus"].as_str().unwrap_or("");
-                ensure!(
-                    corpus_of_run == corpus_now,
-                    "{} 는 다른 사본({corpus_of_run})에서 나온 run 이다. 지금 사본은 {corpus_now}",
-                    path.display()
-                );
-                let bytes = fs::read(path)?;
-                run_files.push(serde_json::json!({
-                    "file": path.file_name().map(|n| n.to_string_lossy().into_owned()),
-                    "sha256": format!("{:x}", sha2::Sha256::digest(&bytes)),
-                    "condition": cond["condition"],
-                }));
-            }
+            let run_files = arms::pool_run_records(&runs, &corpus_now)?;
             let runs = runs
                 .iter()
                 .map(|path| Run::from_path(path))
@@ -1457,6 +1440,7 @@ fn main() -> Result<()> {
             rrf_k,
             depth,
             k,
+            allow_ragged,
             out,
         } => {
             let report = arms::core_fuse(&arms::FuseArgs {
@@ -1465,6 +1449,7 @@ fn main() -> Result<()> {
                 rrf_k,
                 depth,
                 k,
+                allow_ragged,
                 out: &out,
             })?;
             println!("{}", serde_json::to_string(&report)?);
@@ -1510,6 +1495,7 @@ fn main() -> Result<()> {
             rrf_k,
             depth,
             k,
+            allow_ragged,
             out,
         } => {
             ensure_private(&out)?;
@@ -1521,6 +1507,7 @@ fn main() -> Result<()> {
                     rrf_k,
                     depth,
                     k,
+                    allow_ragged,
                     out: &out,
                 },
             )?;

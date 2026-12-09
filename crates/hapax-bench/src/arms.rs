@@ -238,12 +238,56 @@ pub struct FuseArgs<'a> {
     pub rrf_k: u32,
     pub depth: usize,
     pub k: usize,
+    /// 질의 집합이 다른 run 도 합친다([`ensure_same_qids`]).
+    pub allow_ragged: bool,
     pub out: &'a Path,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
     let bytes = fs::read(path).with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
-    Ok(format!("{:x}", sha2::Sha256::digest(&bytes)))
+    Ok(sha256_hex(&bytes))
+}
+
+/// run 들의 질의(qid) 집합이 모두 같은지 본다. 다르면 멈추고, `allow_ragged` 면 어느 run 에는 없는 질의를 돌려준다.
+///
+/// 결과가 하나도 없는 질의는 run 에 줄이 없으므로, 같은 질의 파일로 만든 run 끼리도 집합이 다를 수 있다(MIRACL ws 는
+/// dev 1·train 7 질의). 그런 run 을 일부러 합칠 때만 `allow_ragged` 를 준다.
+pub fn ensure_same_qids(
+    labels: &[String],
+    runs: &[Run],
+    allow_ragged: bool,
+) -> Result<Vec<String>> {
+    let sets: Vec<BTreeSet<&str>> = runs.iter().map(|run| run.qids().collect()).collect();
+    let union: BTreeSet<&str> = sets.iter().flatten().copied().collect();
+    let ragged: Vec<String> = union
+        .iter()
+        .filter(|qid| sets.iter().any(|set| !set.contains(*qid)))
+        .map(|qid| (*qid).to_owned())
+        .collect();
+    if !ragged.is_empty() && !allow_ragged {
+        let detail: Vec<String> = labels
+            .iter()
+            .zip(&sets)
+            .map(|(label, set)| {
+                let missing: Vec<&str> = union.difference(set).copied().take(3).collect();
+                format!(
+                    "{label}: 질의 {}개, 없는 질의 {}개 {missing:?}",
+                    set.len(),
+                    union.len() - set.len()
+                )
+            })
+            .collect();
+        bail!(
+            "합칠 run 들의 질의 집합이 다르다 — {}. 다른 질의 파일로 만든 run 이 섞였을 수 있다. 결과가 없는 \
+             질의라 줄이 빠진 것이면 --allow-ragged 로 합친다",
+            detail.join(" / ")
+        );
+    }
+    Ok(ragged)
 }
 
 fn quantiles(mut values: Vec<f64>) -> Value {
@@ -269,6 +313,8 @@ pub fn core_fuse(args: &FuseArgs<'_>) -> Result<Value> {
         .iter()
         .map(|path| Run::from_path(path))
         .collect::<Result<Vec<_>>>()?;
+    let labels: Vec<String> = args.runs.iter().map(|p| p.display().to_string()).collect();
+    let ragged = ensure_same_qids(&labels, &runs, args.allow_ragged)?;
     // 데우기 한 바퀴 뒤 두 번째 바퀴의 시간을 쓴다(core-search 와 같은 방식).
     fuse_runs(&runs, args.rrf_k, args.depth, args.k)?;
     let (results, times) = fuse_runs(&runs, args.rrf_k, args.depth, args.k)?;
@@ -301,6 +347,7 @@ pub fn core_fuse(args: &FuseArgs<'_>) -> Result<Value> {
         "depth": args.depth,
         "k": args.k,
         "queries": results.len(),
+        "ragged_queries": ragged.len(),
         "fuse": quantiles(times),
         "total": total,
         "run": args.out.display().to_string(),
@@ -415,6 +462,7 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
         "{} 는 다른 사본으로 만든 색인이다(지금 사본 {snapshot}) — notes-core-index 를 다시 돌려라",
         path.display()
     );
+    let topics_sha256 = sha256_file(args.topics)?;
     let topics = crate::pool::read_unique_pairs(args.topics)?;
     let mut searcher = Searcher::new(&index, Bm25::new(args.k1, args.b)?);
     let mut results: Vec<(String, Hits)> = Vec::with_capacity(topics.len());
@@ -430,14 +478,18 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
         results.push((qid.clone(), hits));
     }
     let condition = engine_condition(args.arm, &analysis, args.k1, args.b, &snapshot);
-    crate::write_run(args.out, &format!("hapax-{}", condition.variant), &results)?;
+    crate::write_run(args.out, &engine_tag(&condition.variant), &results)?;
+    let run_sha256 = sha256_file(args.out)?;
     let cond = json!({
         "condition": condition,
         "k": args.k,
-        "engine": "hapax-core",
+        "engine": ENGINE,
         "arm": args.arm.name(),
         "k1": args.k1,
         "b": args.b,
+        "run_sha256": run_sha256,
+        "topics_sha256": topics_sha256,
+        "queries": topics.len(),
     });
     fs::write(
         crate::run_condition_path(args.out),
@@ -450,8 +502,52 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
         "queries": topics.len(),
         "empty_queries": empty,
         "snapshot": snapshot,
-        "run_sha256": sha256_file(args.out)?,
+        "run_sha256": run_sha256,
     }))
+}
+
+/// `notes-core-search` 가 조건 파일의 `engine` 에 적는 값.
+const ENGINE: &str = "hapax-core";
+
+/// hapax 엔진 run 의 tag 열: `hapax-<variant>`.
+fn engine_tag(variant: &str) -> String {
+    format!("hapax-{variant}")
+}
+
+/// run 줄들의 tag 열(여섯째 칸) 가운데 `expected` 와 다른 것 하나. 형식 검사는 [`Run::parse`] 가 한다.
+fn foreign_tag<'a>(bytes: &'a [u8], expected: &str) -> Option<&'a str> {
+    std::str::from_utf8(bytes)
+        .ok()?
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(5))
+        .find(|tag| *tag != expected)
+}
+
+/// `<run>.cond.json` 을 읽는다.
+fn read_condition(run: &Path) -> Result<Value> {
+    let path = crate::run_condition_path(run);
+    let text = fs::read_to_string(&path).with_context(|| {
+        format!(
+            "{} 가 없다 — 조건 파일이 있는 run(notes-core-search·notes-fuse·notes-search)만 받는다",
+            path.display()
+        )
+    })?;
+    serde_json::from_str(&text).with_context(|| format!("{} 를 읽지 못했다", path.display()))
+}
+
+/// 조건 파일에 `run_sha256` 이 있으면 run 바이트의 sha256(`actual`)과 견줘 다르면 오류, 같으면 `true` 다. 그 칸이
+/// 없으면(그 칸을 쓰기 전의 조건 파일) `false`.
+fn check_run_sha256(run: &Path, cond: &Value, actual: &str) -> Result<bool> {
+    let Some(expected) = cond.get("run_sha256") else {
+        return Ok(false);
+    };
+    ensure!(
+        expected.as_str() == Some(actual),
+        "{} 의 바이트(sha256 {actual})가 조건 파일이 적은 run({expected})과 다르다 — 조건 파일을 쓴 뒤 run 이 \
+         바뀌었다. run 을 다시 만들어라",
+        run.display()
+    );
+    Ok(true)
 }
 
 pub struct NotesFuseArgs<'a> {
@@ -459,12 +555,23 @@ pub struct NotesFuseArgs<'a> {
     pub rrf_k: u32,
     pub depth: usize,
     pub k: usize,
+    /// 다른 질의 파일(`topics_sha256`·질의 수)로 만든 run 도 합친다.
+    pub allow_ragged: bool,
     pub out: &'a Path,
 }
 
-/// `notes-fuse`: 같은 노트 사본에서 나온 run 들을 RRF 로 합쳐 run 과 `<run>.cond.json` 을 쓴다. 구성 run 마다
-/// 조건 파일이 있어야 하고, 모두 지금 사본에서 나왔어야 한다. 합친 run 의 조건 파일은 구성 run 의 파일 이름·sha256·
-/// 조건을 담는다.
+/// `notes-fuse`: 같은 노트 사본에서 나온 hapax 엔진 run 들을 RRF 로 합쳐 run 과 `<run>.cond.json` 을 쓴다.
+///
+/// 구성 run 마다 `notes-core-search` 가 쓴 조건 파일이 있어야 하고, 다음 가운데 하나라도 어긋나면 멈춘다.
+/// - 사본: `condition.corpus` 가 지금 사본이다.
+/// - 바이트: run 의 sha256 이 조건 파일의 `run_sha256` 이다(그 칸이 없는 옛 조건 파일도 멈춘다).
+/// - tag: run 의 tag 열이 모두 `hapax-<condition.variant>` 다.
+/// - 깊이: 조건 파일의 `k` ≥ `depth`(더 얕은 run 이면 RRF 가 조용히 얕아진다).
+/// - 질의: 모든 구성 run 의 `topics_sha256`·`queries` 가 같다(`allow_ragged` 면 넘어간다). run 줄의 qid 집합이 아니라
+///   질의 파일을 견준다 — 결과가 없는 질의는 run 에 줄이 없어서 같은 질의 파일로 만든 팔끼리도 줄 집합이 다를 수 있다.
+/// - 같은 조건(variant)을 두 번 넣지 않는다.
+///
+/// 합친 run 의 조건 파일은 합친 run 의 sha256·질의 정보와 구성 run 의 파일 이름·sha256·조건·질의 정보를 담는다.
 pub fn notes_fuse(base: &Path, args: &NotesFuseArgs<'_>) -> Result<Value> {
     ensure!(args.runs.len() >= 2, "합칠 run 이 둘 이상이어야 한다");
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
@@ -472,19 +579,18 @@ pub fn notes_fuse(base: &Path, args: &NotesFuseArgs<'_>) -> Result<Value> {
     let corpus_now = format!("notes:{snapshot}");
     let mut components = Vec::new();
     let mut variants = Vec::new();
+    let mut topic_sets: Vec<(Value, Value)> = Vec::new();
     let mut runs = Vec::new();
     for path in args.runs {
-        let cond_path = crate::run_condition_path(path);
-        let cond: Value =
-            serde_json::from_str(&fs::read_to_string(&cond_path).with_context(|| {
-                format!(
-                    "{} 가 없다 — notes-core-search·notes-search 가 만든 run 만 합친다",
-                    cond_path.display()
-                )
-            })?)?;
+        let cond = read_condition(path)?;
         let condition = cond
             .get("condition")
             .context("조건 파일에 condition 이 없다")?;
+        ensure!(
+            cond["engine"] == ENGINE,
+            "{} 는 hapax 엔진 run 이 아니다 — notes-core-search 가 만든 run 만 합친다(RRF run 을 다시 합치지 않는다)",
+            path.display()
+        );
         let corpus = condition["corpus"].as_str().unwrap_or("");
         ensure!(
             corpus == corpus_now,
@@ -495,16 +601,71 @@ pub fn notes_fuse(base: &Path, args: &NotesFuseArgs<'_>) -> Result<Value> {
         if variants.contains(&variant) {
             bail!("같은 조건({variant})의 run 을 두 번 합치려 한다");
         }
-        variants.push(variant);
         // 읽은 바이트와 해시한 바이트가 같게 한 번만 읽는다.
         let bytes = fs::read(path)?;
+        let sha256 = sha256_hex(&bytes);
+        ensure!(
+            check_run_sha256(path, &cond, &sha256)?,
+            "{} 의 조건 파일에 run_sha256 이 없다 — notes-core-search 로 run 을 다시 만들어라",
+            path.display()
+        );
+        let tag = engine_tag(&variant);
+        if let Some(other) = foreign_tag(&bytes, &tag) {
+            bail!(
+                "{} 의 tag 열({other})이 조건 파일의 variant({tag})와 다르다",
+                path.display()
+            );
+        }
+        let k = cond["k"].as_u64().context("조건 파일에 k 가 없다")?;
+        ensure!(
+            k >= args.depth as u64,
+            "{} 는 질의당 {k}개만 담는다 — RRF 깊이 {} 보다 얕다(--k {} 이상으로 다시 만들어라)",
+            path.display(),
+            args.depth,
+            args.depth
+        );
+        let topic = (cond["topics_sha256"].clone(), cond["queries"].clone());
+        ensure!(
+            topic.0.is_string() && topic.1.is_u64(),
+            "{} 의 조건 파일에 topics_sha256·queries 가 없다",
+            path.display()
+        );
         components.push(json!({
             "file": path.file_name().map(|n| n.to_string_lossy().into_owned()),
-            "sha256": format!("{:x}", sha2::Sha256::digest(&bytes)),
+            "sha256": sha256,
             "condition": condition,
+            "k": k,
+            "topics_sha256": topic.0,
+            "queries": topic.1,
         }));
+        topic_sets.push(topic);
+        variants.push(variant);
         runs.push(Run::parse(bytes.as_slice()).with_context(|| path.display().to_string())?);
     }
+    let ragged = topic_sets.iter().any(|t| *t != topic_sets[0]);
+    if ragged && !args.allow_ragged {
+        let detail: Vec<String> = args
+            .runs
+            .iter()
+            .zip(&topic_sets)
+            .map(|(path, (sha, queries))| {
+                format!(
+                    "{}: 질의 {queries}개, topics sha256 {}",
+                    path.display(),
+                    sha.as_str().unwrap_or("?").get(..16).unwrap_or("?")
+                )
+            })
+            .collect();
+        bail!(
+            "구성 run 들의 질의 파일이 다르다 — {}. 일부러 섞는 것이면 --allow-ragged",
+            detail.join(" / ")
+        );
+    }
+    let (topics_sha256, queries) = if ragged {
+        (Value::Null, Value::Null)
+    } else {
+        topic_sets[0].clone()
+    };
     let (results, _) = fuse_runs(&runs, args.rrf_k, args.depth, args.k)?;
     let variant = format!(
         "rrf-k{}-d{}({})",
@@ -513,6 +674,7 @@ pub fn notes_fuse(base: &Path, args: &NotesFuseArgs<'_>) -> Result<Value> {
         variants.join("+")
     );
     crate::write_run(args.out, "hapax-rrf", &results)?;
+    let run_sha256 = sha256_file(args.out)?;
     let cond = json!({
         "condition": Condition {
             variant,
@@ -521,6 +683,10 @@ pub fn notes_fuse(base: &Path, args: &NotesFuseArgs<'_>) -> Result<Value> {
         },
         "k": args.k,
         "rrf": { "k": args.rrf_k, "depth": args.depth },
+        "run_sha256": run_sha256,
+        "topics_sha256": topics_sha256,
+        "queries": queries,
+        "ragged": ragged,
         "components": components,
     });
     fs::write(
@@ -531,8 +697,66 @@ pub fn notes_fuse(base: &Path, args: &NotesFuseArgs<'_>) -> Result<Value> {
         "queries": results.len(),
         "snapshot": snapshot,
         "components": args.runs.len(),
-        "run_sha256": sha256_file(args.out)?,
+        "ragged": ragged,
+        "run_sha256": run_sha256,
     }))
+}
+
+/// `pool` 에 넣을 run 들을 읽고 조건 파일과 대조한다. 돌려주는 값은 `pool.json` 의 `runs` 칸이다(run 마다 파일 이름·
+/// sha256·조건). 다음 가운데 하나라도 어긋나면 멈춘다.
+/// - 사본: 조건 파일의 `condition.corpus` 가 지금 사본(`corpus_now`)이다.
+/// - 바이트: 조건 파일에 `run_sha256` 이 있으면 run 바이트의 sha256 과 같다. 없으면(그 칸을 쓰기 전의 조건 파일,
+///   `notes-search` 의 tantivy run) 지금처럼 받는다.
+/// - RRF 의 구성 run: RRF run 의 `components[]` 마다, 같은 호출에 넘긴 run 가운데 파일 이름이나 조건이 같은 run 이
+///   있으면 그중 하나는 sha256 이 `components[].sha256` 과 같아야 한다. 그런 run 이 없으면 대조하지 않는다.
+pub fn pool_run_records(runs: &[PathBuf], corpus_now: &str) -> Result<Vec<Value>> {
+    let mut records = Vec::with_capacity(runs.len());
+    let mut conds = Vec::with_capacity(runs.len());
+    for path in runs {
+        let cond = read_condition(path)?;
+        let corpus_of_run = cond["condition"]["corpus"].as_str().unwrap_or("");
+        ensure!(
+            corpus_of_run == corpus_now,
+            "{} 는 다른 사본({corpus_of_run})에서 나온 run 이다. 지금 사본은 {corpus_now}",
+            path.display()
+        );
+        let bytes = fs::read(path).with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
+        let sha256 = sha256_hex(&bytes);
+        check_run_sha256(path, &cond, &sha256)?;
+        records.push(json!({
+            "file": path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "sha256": sha256,
+            "condition": cond["condition"],
+        }));
+        conds.push(cond);
+    }
+    for (path, cond) in runs.iter().zip(&conds) {
+        let Some(components) = cond.get("components").and_then(Value::as_array) else {
+            continue;
+        };
+        for component in components {
+            let same: Vec<&Value> = records
+                .iter()
+                .filter(|r| {
+                    r["file"] == component["file"] || r["condition"] == component["condition"]
+                })
+                .collect();
+            if !same.is_empty() && !same.iter().any(|r| r["sha256"] == component["sha256"]) {
+                bail!(
+                    "{} 는 구성 run {}(sha256 {})로 합친 run 인데, 같이 넣은 같은 이름·조건의 run 은 sha256 이 다르다 \
+                     ({}) — 구성 run 을 다시 만들었으면 RRF run 도 다시 만들어라",
+                    path.display(),
+                    component["file"],
+                    component["sha256"],
+                    same.iter()
+                        .map(|r| r["sha256"].as_str().unwrap_or("?"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+    }
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -619,44 +843,54 @@ mod tests {
                     k1: 0.9,
                     b: 0.4,
                     topics: &topics,
-                    k: 10,
+                    k: 100,
                     out: &out,
                 },
             )
             .unwrap();
             assert_eq!(report["queries"], 3);
-            let cond: Value =
-                serde_json::from_str(&fs::read_to_string(crate::run_condition_path(&out)).unwrap())
-                    .unwrap();
+            let cond = read_condition(&out).unwrap();
             assert_eq!(cond["condition"]["corpus"], format!("notes:{fingerprint}"));
             assert_eq!(cond["arm"], arm.name());
+            assert_eq!(cond["run_sha256"], sha256_file(&out).unwrap());
+            assert_eq!(cond["run_sha256"], report["run_sha256"]);
+            assert_eq!(cond["topics_sha256"], sha256_file(&topics).unwrap());
+            assert_eq!(cond["queries"], 3);
             let run = Run::from_path(&out).unwrap();
             assert_eq!(run.ranking("q1")[0], notes::docid("재무/제표.md"));
             assert_eq!(run.ranking("q2")[0], notes::docid("꽃.md"));
             outs.push(out);
         }
 
+        let fuse = |runs: &[PathBuf], depth: usize, allow_ragged: bool, out: &Path| {
+            notes_fuse(
+                &base,
+                &NotesFuseArgs {
+                    runs,
+                    rrf_k: 60,
+                    depth,
+                    k: 100,
+                    allow_ragged,
+                    out,
+                },
+            )
+        };
         let fused = tmp.join("runs/rrf.run");
-        let report = notes_fuse(
-            &base,
-            &NotesFuseArgs {
-                runs: &outs,
-                rrf_k: 60,
-                depth: 100,
-                k: 100,
-                out: &fused,
-            },
-        )
-        .unwrap();
+        let report = fuse(&outs, 100, false, &fused).unwrap();
         assert_eq!(report["queries"], 3);
-        let cond: Value =
-            serde_json::from_str(&fs::read_to_string(crate::run_condition_path(&fused)).unwrap())
-                .unwrap();
+        let cond = read_condition(&fused).unwrap();
         assert_eq!(cond["condition"]["corpus"], format!("notes:{fingerprint}"));
         assert_eq!(cond["components"].as_array().unwrap().len(), 2);
         assert_eq!(
             cond["components"][0]["sha256"],
             sha256_file(&outs[0]).unwrap()
+        );
+        assert_eq!(cond["components"][0]["k"], 100);
+        assert_eq!(cond["run_sha256"], sha256_file(&fused).unwrap());
+        assert_eq!(cond["topics_sha256"], sha256_file(&topics).unwrap());
+        assert_eq!(
+            (&cond["queries"], &cond["ragged"]),
+            (&json!(3), &json!(false))
         );
         assert!(
             cond["condition"]["variant"]
@@ -666,16 +900,148 @@ mod tests {
         );
         let run = Run::from_path(&fused).unwrap();
         assert_eq!(run.ranking("q1")[0], notes::docid("재무/제표.md"));
+        let error_of = |runs: &[PathBuf], depth: usize| {
+            format!(
+                "{:#}",
+                fuse(runs, depth, false, &tmp.join("runs/x.run")).unwrap_err()
+            )
+        };
         // 같은 run 을 두 번 합치지 않는다.
         let twice = [outs[0].clone(), outs[0].clone()];
-        let args = NotesFuseArgs {
-            runs: &twice,
-            rrf_k: 60,
-            depth: 100,
-            k: 100,
-            out: &tmp.join("runs/x.run"),
+        assert!(error_of(&twice, 100).contains("두 번"));
+        // RRF run 은 다시 합치지 않는다.
+        assert!(
+            error_of(&[fused.clone(), outs[1].clone()], 100).contains("hapax 엔진 run 이 아니다")
+        );
+
+        // 구성 run 을 조건 파일 옆에 고쳐 둔 경우들. `variant` 는 그대로 두고 run·조건만 바꾼 사본을 만든다.
+        let copy_with = |name: &str, run: &[u8], edit: &dyn Fn(&mut Value)| {
+            let path = tmp.join(format!("runs/{name}.run"));
+            fs::write(&path, run).unwrap();
+            let mut cond = read_condition(&outs[0]).unwrap();
+            edit(&mut cond);
+            fs::write(crate::run_condition_path(&path), cond.to_string()).unwrap();
+            vec![path, outs[1].clone()]
         };
-        assert!(notes_fuse(&base, &args).is_err());
+        let g_bytes = fs::read(&outs[0]).unwrap();
+        // 바이트: 조건 파일을 쓴 뒤 run 이 바뀌었다.
+        let mut changed = g_bytes.clone();
+        changed.extend_from_slice(b"q9 Q0 nx 1 1 hapax-core-g-k1_0.9-b_0.4\n");
+        let runs = copy_with("changed", &changed, &|_| {});
+        assert!(error_of(&runs, 100).contains("바뀌었다"));
+        // 바이트: run_sha256 이 없는 옛 조건 파일.
+        let runs = copy_with("old", &g_bytes, &|cond| {
+            cond.as_object_mut().unwrap().remove("run_sha256");
+        });
+        assert!(error_of(&runs, 100).contains("run_sha256 이 없다"));
+        // tag: 다른 조건의 run 에 이 조건 파일을 붙였다.
+        let retagged = String::from_utf8(g_bytes.clone())
+            .unwrap()
+            .replace("hapax-core-g-k1_0.9-b_0.4", "hapax-core-g-k1_1.2-b_0.75");
+        let sha = sha256_hex(retagged.as_bytes());
+        let runs = copy_with("retagged", retagged.as_bytes(), &|cond| {
+            cond["run_sha256"] = json!(sha);
+        });
+        assert!(error_of(&runs, 100).contains("tag 열"));
+        // 깊이: k 10 run 은 depth 100 RRF 에 넣지 않는다. depth 10 이면 된다.
+        let shallow = tmp.join("runs/g-k10.run");
+        notes_core_search(
+            &base,
+            &NotesSearchArgs {
+                arm: Arm::G,
+                k1: 0.9,
+                b: 0.4,
+                topics: &topics,
+                k: 10,
+                out: &shallow,
+            },
+        )
+        .unwrap();
+        let runs = [shallow, outs[1].clone()];
+        assert!(error_of(&runs, 100).contains("얕다"));
+        fuse(&runs, 10, false, &tmp.join("runs/rrf-d10.run")).unwrap();
+        // 질의: 다른 질의 파일로 만든 run 은 --allow-ragged 로만 합친다.
+        let topics2 = tmp.join("topics2.tsv");
+        fs::write(&topics2, "q1\t재무 제표\nq2\t무궁화\n").unwrap();
+        let m2 = tmp.join("runs/m-topics2.run");
+        notes_core_search(
+            &base,
+            &NotesSearchArgs {
+                arm: Arm::M,
+                k1: 0.9,
+                b: 0.4,
+                topics: &topics2,
+                k: 100,
+                out: &m2,
+            },
+        )
+        .unwrap();
+        let runs = [outs[0].clone(), m2];
+        assert!(error_of(&runs, 100).contains("질의 파일이 다르다"));
+        let ragged = tmp.join("runs/rrf-ragged.run");
+        assert_eq!(fuse(&runs, 100, true, &ragged).unwrap()["ragged"], true);
+        let cond = read_condition(&ragged).unwrap();
+        assert_eq!(
+            (&cond["topics_sha256"], &cond["queries"]),
+            (&Value::Null, &Value::Null)
+        );
+        assert_eq!(cond["components"][1]["queries"], 2);
+
+        // pool: 조건 파일의 run_sha256 과 RRF 의 구성 sha256 을 대조한다.
+        let corpus_now = format!("notes:{fingerprint}");
+        let pool_error =
+            |runs: &[PathBuf]| format!("{:#}", pool_run_records(runs, &corpus_now).unwrap_err());
+        let all = [outs[0].clone(), outs[1].clone(), fused.clone()];
+        let records = pool_run_records(&all, &corpus_now).unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[2]["sha256"], sha256_file(&fused).unwrap());
+        // 구성 run 이 같은 호출에 없으면 대조하지 않는다.
+        pool_run_records(&[outs[1].clone(), fused.clone()], &corpus_now).unwrap();
+        // run_sha256 이 없는 옛 조건 파일(tantivy run 등)은 지금처럼 받는다.
+        let old = tmp.join("runs/tantivy.run");
+        fs::write(&old, "q1 Q0 nx 1 1.5 tantivy-m\n").unwrap();
+        fs::write(
+            crate::run_condition_path(&old),
+            json!({ "condition": { "variant": "m", "analyzer": "x", "corpus": corpus_now }, "k": 10 })
+                .to_string(),
+        )
+        .unwrap();
+        pool_run_records(&[old.clone(), fused.clone()], &corpus_now).unwrap();
+        // 조건 파일을 쓴 뒤 바뀐 run 은 받지 않는다.
+        let changed = tmp.join("runs/changed.run");
+        assert!(pool_error(&[changed]).contains("바뀌었다"));
+        // RRF 를 만든 뒤 구성 run 을 다른 θ 로 같은 이름에 다시 만들면, 옛 RRF 와 같이 넣지 않는다.
+        notes_core_search(
+            &base,
+            &NotesSearchArgs {
+                arm: Arm::G,
+                k1: 1.2,
+                b: 0.75,
+                topics: &topics,
+                k: 100,
+                out: &outs[0],
+            },
+        )
+        .unwrap();
+        assert!(pool_error(&all).contains("구성 run"));
+        // 이름을 바꾼 사본이라도 조건이 같으면 대조한다: 바이트가 같으면 통과, 다르면 멈춘다.
+        let renamed = tmp.join("runs/m-renamed.run");
+        fs::copy(&outs[1], &renamed).unwrap();
+        fs::copy(
+            crate::run_condition_path(&outs[1]),
+            crate::run_condition_path(&renamed),
+        )
+        .unwrap();
+        pool_run_records(&[renamed.clone(), fused.clone()], &corpus_now).unwrap();
+        let m_cond = read_condition(&renamed).unwrap();
+        fs::write(&renamed, "q1 Q0 nx 1 1 hapax-x\n").unwrap();
+        let mut cond = m_cond.clone();
+        cond["run_sha256"] = json!(sha256_file(&renamed).unwrap());
+        fs::write(crate::run_condition_path(&renamed), cond.to_string()).unwrap();
+        assert!(pool_error(&[renamed, fused.clone()]).contains("구성 run"));
+        // 다시 만든 G run 으로는 RRF 를 다시 만들 수 있다.
+        fuse(&outs, 100, false, &fused).unwrap();
+        pool_run_records(&all, &corpus_now).unwrap();
 
         // 사본이 바뀌면: 옛 색인으로 검색하지 않고, 옛 run 을 합치지 않는다.
         fs::write(root.join("새.md"), "새 노트\n").unwrap();
@@ -693,17 +1059,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("다른 사본"), "{error:#}");
-        let error = notes_fuse(
-            &base,
-            &NotesFuseArgs {
-                runs: &outs,
-                rrf_k: 60,
-                depth: 100,
-                k: 100,
-                out: &tmp.join("runs/stale-rrf.run"),
-            },
-        )
-        .unwrap_err();
+        let error = fuse(&outs, 100, false, &tmp.join("runs/stale-rrf.run")).unwrap_err();
         assert!(format!("{error:#}").contains("다른 사본"), "{error:#}");
         fs::remove_dir_all(&tmp).unwrap();
     }
@@ -725,16 +1081,27 @@ mod tests {
         let out = tmp.join("rrf.run");
         let runs = [a, b];
         let latencies = [la, lb];
-        let report = core_fuse(&FuseArgs {
-            runs: &runs,
-            latencies: &latencies,
-            rrf_k: 60,
-            depth: 100,
-            k: 100,
-            out: &out,
-        })
-        .unwrap();
+        let fuse = |allow_ragged: bool| {
+            core_fuse(&FuseArgs {
+                runs: &runs,
+                latencies: &latencies,
+                rrf_k: 60,
+                depth: 100,
+                k: 100,
+                allow_ragged,
+                out: &out,
+            })
+        };
+        // b 에는 q2 가 없다: 질의 집합이 다르면 --allow-ragged 없이는 합치지 않는다.
+        let error = fuse(false).unwrap_err().to_string();
+        assert!(
+            error.contains("--allow-ragged") && error.contains("q2"),
+            "{error}"
+        );
+        assert!(!out.exists());
+        let report = fuse(true).unwrap();
         assert_eq!(report["queries"], 2);
+        assert_eq!(report["ragged_queries"], 1);
         let total = report["total"]["max_ms"].as_f64().unwrap();
         assert!((24.0..25.0).contains(&total), "{total}");
         let run = Run::from_path(&out).unwrap();
@@ -743,16 +1110,12 @@ mod tests {
         assert_eq!(run.ranking("q2"), ["d9"]);
         // 지연 파일의 질의가 모자라면 오류다.
         write_latencies(&latencies[1], &[("q1", 10.0)]).unwrap();
-        let error = core_fuse(&FuseArgs {
-            runs: &runs,
-            latencies: &latencies,
-            rrf_k: 60,
-            depth: 100,
-            k: 100,
-            out: &out,
-        })
-        .unwrap_err();
+        let error = fuse(true).unwrap_err();
         assert!(error.to_string().contains("q2"), "{error}");
+        // 질의 집합이 같으면 그냥 합친다.
+        fs::write(&runs[1], "q1 Q0 d2 1 5.0 b\nq2 Q0 d3 1 4.0 b\n").unwrap();
+        write_latencies(&latencies[1], &[("q1", 10.0), ("q2", 20.0)]).unwrap();
+        assert_eq!(fuse(false).unwrap()["ragged_queries"], 0);
         fs::remove_dir_all(&tmp).unwrap();
     }
 }
