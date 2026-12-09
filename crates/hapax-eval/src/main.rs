@@ -307,11 +307,14 @@ fn main() -> Result<()> {
                 "--judged(또는 --qrels)는 정확히 두 번 준다",
             )?;
             let (a, b) = (&inputs[0], &inputs[1]);
+            // 순서: 같은 판정자 → pending → 같은 묶음. 한쪽만 덜 판정했으면 묶음 검사가 "한쪽에만 있는 질의"로
+            // 멈추는데, 처방은 묶음을 다시 만드는 것이 아니라 마저 판정하는 것이다(PR #12 리뷰).
             judged::check_two_judges(a, b, ("A", "B"))?;
+            let pending = judged::check_pending(&inputs, allow_pending)?;
             if let (Some(ca), Some(cb)) = (&a.condition, &b.condition) {
                 judged::check_same_packets(ca, cb)?;
             }
-            print_pending(judged::check_pending(&inputs, allow_pending)?);
+            print_pending(pending);
             let found = merge::disagreements(&a.qrels, &b.qrels)?;
             write_file(&out, |file| merge::write_pairs(file, &found.split))?;
             println!(
@@ -338,19 +341,21 @@ fn main() -> Result<()> {
                 2..=3,
                 "--judged(또는 --qrels)는 A·B 두 번, 셋째 판정이 있으면 세 번 준다",
             )?;
+            // 순서: 같은 판정자(A·B, C 가 있으면 A·C·B·C) → pending → 같은 묶음 → 셋째(disagree 와 같은 까닭).
             judged::check_two_judges(&inputs[0], &inputs[1], ("A", "B"))?;
             if let Some(c) = inputs.get(2) {
                 // 셋째 판정자가 A 나 B 와 같은 모델이면 갈린 쌍의 중앙값이 그쪽으로 기운다.
                 judged::check_two_judges(&inputs[0], c, ("A", "C"))?;
                 judged::check_two_judges(&inputs[1], c, ("B", "C"))?;
             }
+            let pending = judged::check_pending(&inputs, allow_pending)?;
             if let (Some(ca), Some(cb)) = (&inputs[0].condition, &inputs[1].condition) {
                 judged::check_same_packets(ca, cb)?;
                 if let Some(cc) = inputs.get(2).and_then(|c| c.condition.as_ref()) {
                     judged::check_third(ca, cc)?;
                 }
             }
-            print_pending(judged::check_pending(&inputs, allow_pending)?);
+            print_pending(pending);
             let merged = merge::median(
                 &inputs[0].qrels,
                 &inputs[1].qrels,

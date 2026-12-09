@@ -265,7 +265,9 @@ pub fn check_pending(inputs: &[Judged], allow: bool) -> Result<Option<String>> {
     Ok(Some(list))
 }
 
-/// A·B 가 같은 묶음을 같은 조건으로 판정했는지 본다. 다른 칸을 모두 말하고 멈춘다.
+/// A·B 가 같은 묶음을 같은 조건으로 판정했는지 본다. 다른 칸을 모두 말하고 멈춘다. 한쪽에만 있는 질의가 있고 덜
+/// 판정한 쪽이 있으면(`--allow-pending`) 폴더별 `pending` 수와 처방을 붙인다 — 묶음이 아니라 판정이 덜 끝난 것일
+/// 수 있다.
 pub fn check_same_packets(a: &Condition, b: &Condition) -> Result<()> {
     let mut problems = common_differences(a, b, "A", "B");
     if a.pool_json_sha256 != b.pool_json_sha256 || a.pool_tsv_sha256 != b.pool_tsv_sha256 {
@@ -277,8 +279,17 @@ pub fn check_same_packets(a: &Condition, b: &Condition) -> Result<()> {
         .filter(|qid| a.prompts.get(*qid) != b.prompts.get(*qid))
         .collect();
     if let Some(first) = differing.first() {
+        let pending = if a.pending > 0 || b.pending > 0 {
+            format!(
+                " — 덜 판정한 질의가 있다(pending: A {} · B {}). 덜 판정한 쪽을 마저 판정하라. --allow-pending 은 \
+                 A·B 가 같은 질의를 덜 판정했을 때만 합친다",
+                a.pending, b.pending
+            )
+        } else {
+            String::new()
+        };
         problems.push(format!(
-            "판정자에게 준 글의 지문이 다르거나 한쪽에만 있는 질의 {}개(예: {first})",
+            "판정자에게 준 글의 지문이 다르거나 한쪽에만 있는 질의 {}개(예: {first}){pending}",
             differing.len()
         ));
     }

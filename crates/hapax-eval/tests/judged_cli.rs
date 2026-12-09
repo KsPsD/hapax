@@ -143,6 +143,57 @@ fn third_judge_must_differ_from_a_and_b() {
 }
 
 #[test]
+fn one_sided_pending_is_named_before_packets() {
+    let root = std::env::temp_dir().join(format!("hapax-eval-pending-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let path = |p: PathBuf| p.to_str().unwrap().to_owned();
+    // PR #12 리뷰(Opus): A 는 q1 만 판정했고(q2 덜 판정), B 는 q1·q2 를 다 판정했다.
+    let a = path(folder(&root, "a", "opus", "q1 0 a 2\n", 1));
+    let b = folder(&root, "b", "haiku", "q1 0 a 1\nq2 0 c 0\n", 0);
+    let mut summary: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(b.join("summary.json")).unwrap()).unwrap();
+    summary["queries"] =
+        serde_json::json!([{"qid": "q1", "prompt": "p1"}, {"qid": "q2", "prompt": "p2"}]);
+    fs::write(b.join("summary.json"), summary.to_string()).unwrap();
+    let b = path(b);
+    for (command, out) in [("disagree", "split.tsv"), ("median", "merged.qrels")] {
+        let out = path(root.join(out));
+        // 묶음이 다르다가 아니라 덜 판정했다고 멈추고 처방을 말한다.
+        let stopped = eval(&[command, "--judged", &a, "--judged", &b, "--out", &out]);
+        assert!(!stopped.status.success());
+        let error = text(&stopped.stderr);
+        assert!(
+            error.contains("덜 판정한 질의가 있다(pending: A 1 · B 0)"),
+            "{error}"
+        );
+        assert!(error.contains("마저 판정하라"), "{error}");
+        assert!(!error.contains("판정 조건이 다르다"), "{error}");
+        // --allow-pending 이어도 쌍이 어긋나면 멈춘다. 그때도 pending 과 처방을 말하고, 진행한다고 쓰지 않는다.
+        let args = [
+            "--judged",
+            &a,
+            "--judged",
+            &b,
+            "--allow-pending",
+            "--out",
+            &out,
+        ];
+        let allowed = eval(&[&[command][..], &args].concat());
+        assert!(!allowed.status.success());
+        let error = text(&allowed.stderr);
+        assert!(error.contains("한쪽에만 있는 질의 1개(예: q2)"), "{error}");
+        assert!(
+            error.contains("pending: A 1 · B 0") && error.contains("마저 판정하라"),
+            "{error}"
+        );
+        assert!(!text(&allowed.stdout).contains("진행한다"));
+        assert!(!Path::new(&out).exists(), "멈추면 쓰지 않는다");
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn bare_qrels_are_compared_by_bytes() {
     let root = std::env::temp_dir().join(format!("hapax-eval-bare-cli-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
