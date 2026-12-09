@@ -827,10 +827,15 @@ fn read_rule_revisions_are_checked() {
     basic(&f);
     f.index("ws");
     let manifest = f.manifest("ws");
-    assert_eq!(manifest["read_rules"], 1);
-    assert_eq!(manifest["secret_rules"], 1);
+    let current = [
+        ("read_rules", hapax_core::corpus::READ_RULES_REVISION),
+        ("secret_rules", hapax_cli::secret::SECRET_RULES_REVISION),
+    ];
+    for (field, revision) in current {
+        assert_eq!(manifest[field], revision);
+    }
     let manifest_path = f.cache().join("manifest-ws.json");
-    for field in ["read_rules", "secret_rules"] {
+    for (field, revision) in current {
         for value in [None, Some(99)] {
             let mut old = manifest.clone();
             match value {
@@ -850,7 +855,7 @@ fn read_rule_revisions_are_checked() {
             );
             let r = f.search("rust", &[]);
             assert_eq!(r["refreshed"], true, "{field} {value:?}");
-            assert_eq!(f.manifest("ws")[field], 1);
+            assert_eq!(f.manifest("ws")[field], revision);
         }
     }
 }

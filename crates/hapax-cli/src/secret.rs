@@ -7,7 +7,9 @@
 //! - 색인 글: `note_text` 결과에서 이 판정에 걸린 줄을 더 뺀다. snippet 에서 숨긴 줄의 낱말은 색인에도 없으므로
 //!   비밀 값으로 질의해 "있다"를 알아낼 수 없다.
 //!
-//! 세 곳 모두 같은 줄 목록(파일 이름 한 줄 + 본문 줄)에서 판정한다. 그래서 문맥이 어긋나지 않는다.
+//! 세 곳 모두 같은 줄 목록(파일 이름 한 줄 + 본문 줄)에서 판정한다. 그래서 문맥이 어긋나지 않는다. 파일 이름 줄
+//! 자체에는 core 판정만 건다. 이름은 hit 의 `path` 로 어차피 나가므로 색인에서 빼도 막는 것이 없고, 이름으로 찾지
+//! 못하게 될 뿐이다(긴 날짜·번호가 붙은 이름은 맨 값 규칙에 걸린다). 문맥(라벨)으로는 그대로 쓴다.
 //!
 //! # 규칙
 //!
@@ -35,7 +37,7 @@ use std::path::Path;
 use hapax_core::corpus::{Filter, looks_secret};
 
 /// 이 판정의 판. 규칙을 바꾸면(결과가 달라지면) 올린다. manifest 에 적고, 다르면 색인이 낡았다고 본다.
-pub const SECRET_RULES_REVISION: u32 = 1;
+pub const SECRET_RULES_REVISION: u32 = 2;
 
 /// 열쇠 낱말(소문자). core 의 접두·낱말에 더해 `bearer`·`authorization`·`passphrase`·`private key`·
 /// `client key`·`키` 를 넣는다.
@@ -203,7 +205,9 @@ pub fn index_text(filter: &Filter, file: &Path, body: &str) -> Option<(String, u
     let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     let text = format!("{}\n{body}", title(file));
     let lines: Vec<&str> = text.lines().collect();
-    let secret = flags(&lines);
+    let mut secret = flags(&lines);
+    // 파일 이름 줄에는 core 판정만 건다(모듈 설명).
+    secret[0] = looks_secret(lines[0]);
     let mut kept = Vec::with_capacity(lines.len());
     let (mut core, mut extra) = (0usize, 0usize);
     for (line, &s) in lines.iter().zip(&secret) {
@@ -337,5 +341,22 @@ mod tests {
         // 파일 이름 줄도 문맥이 된다: 이름이 라벨이면 첫 본문 줄의 값이 빠진다.
         let (text, _, extra) = index_text(&filter, Path::new("/r/api token.md"), LETTERS).unwrap();
         assert_eq!((text.as_str(), extra), ("api token", 1));
+        // 파일 이름 줄 자체는 이 판정으로 빼지 않는다(맨 값·고엔트로피 꼴의 이름). core 판정은 건다.
+        for name in [
+            "2026-12-09-w2-cli-design-review",
+            "Release-Notes-v2.10.3-Final-Draft-2026",
+        ] {
+            assert!(at(&[name], 0), "{name}");
+            let file = format!("/r/{name}.md");
+            let (text, core, extra) = index_text(&filter, Path::new(&file), "본문").unwrap();
+            assert_eq!((text, core, extra), (format!("{name}\n본문"), 0, 0));
+        }
+        let (text, core, _) = index_text(
+            &filter,
+            Path::new("/r/password Xy7pQ2rT9vW4zK8mN3bL.md"),
+            "본문",
+        )
+        .unwrap();
+        assert_eq!((text.as_str(), core), ("본문", 1));
     }
 }
