@@ -9,8 +9,9 @@
 //!   잇는 글자면(`-Users-u-Documents-Notes-x` 같은 세션 기록 폴더 이름) 말뭉치가 아니다. 작업 폴더가 말뭉치라
 //!   상대 경로로 검색한 호출과, 하위 폴더의 서브에이전트 기록은 빠진다. 그래서 씨앗 수는 실제 검색 수보다 적다.
 //! - `hapax search <질의> … --corpus <이름>`: `--corpus` 가 [`extract`] 에 준 말뭉치 이름과 같을 때만 잡는다. 질의는
-//!   셸 따옴표를 풀어 얻는다([`hapax_searches`]). 명령에는 노트 경로가 없지만 hit 경로가 절대 경로라, 뒤에 연
-//!   노트는 다른 검색처럼 경로 조각으로 가린다.
+//!   셸 따옴표를 풀어 얻는다([`hapax_calls`]). 풀지 않은 셸 치환(`$`·백틱·`<<`)이 든 질의는 실제 검색어가 아니라
+//!   버리고 센다. 명령에는 노트 경로가 없지만 hit 경로가 절대 경로라, 뒤에 연 노트는 다른 검색처럼 경로 조각으로
+//!   가린다. 같은 명령에 rg·grep 검색도 있으면 그것도 따로 씨앗이다.
 //!
 //! 비밀처럼 보이는 줄([`crate::notes::looks_secret`])이 질의(`hapax search` 는 명령 전체)에 있으면 씨앗을 버리고,
 //! 직전 지시에서는 그 줄을 지운다.
@@ -48,6 +49,8 @@ enum Event {
         /// 비밀·제외 주제 검사에 쓰는 원문(셸 명령 전체 또는 Grep 패턴).
         raw: String,
         user_context: String,
+        /// `hapax search` 질의에 풀지 않은 셸 치환이 있다([`HapaxCall::unexpanded`]). 씨앗으로 쓰지 않고 센다.
+        unexpanded: bool,
     },
     Read(String),
     Other,
@@ -66,29 +69,60 @@ fn is_search_command(command: &str) -> bool {
         })
 }
 
-/// 셸 명령을 단순 명령(낱말 목록)으로 나눈다. 따옴표·백슬래시를 풀고, `|`·`;`·`&`·`&&`·`||`·괄호·줄바꿈에서
-/// 끊고, 리다이렉트(`>`·`2>&1`·`< f` 등)와 그 대상은 버리고, `#` 주석을 건너뛴다. 변수·명령 치환은 풀지 않고 글자
-/// 그대로 둔다. 씨앗을 뽑으려는 근사라 셸 문법 전부를 따르지는 않는다(here-doc 등).
+/// 셸 명령을 단순 명령(낱말 목록)으로 나눈다. [`shell_words`] 에서 낱말 글자만 남긴 것.
+#[cfg(test)]
 fn simple_commands(command: &str) -> Vec<Vec<String>> {
-    let mut commands: Vec<Vec<String>> = Vec::new();
-    let mut words: Vec<String> = Vec::new();
+    shell_words(command)
+        .into_iter()
+        .map(|words| words.into_iter().map(|word| word.text).collect())
+        .collect()
+}
+
+/// 셸 낱말 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Word {
+    /// 따옴표·백슬래시를 푼 글자.
+    text: String,
+    /// 풀지 않은 셸 치환이 들었다: 따옴표 밖이나 큰따옴표 안의 `$`·백틱, 큰따옴표 안의 `<<`, 또는 따옴표 밖
+    /// here-doc(`<<`)이 있는 단순 명령과 그 뒤 모든 낱말(here-doc 본문을 명령으로 읽게 되므로).
+    unexpanded: bool,
+}
+
+/// 셸 명령을 단순 명령(낱말 목록)으로 나눈다. 따옴표·백슬래시를 풀고, `|`·`;`·`&`·`&&`·`||`·괄호·줄바꿈에서
+/// 끊고, 리다이렉트(`>`·`2>&1`·`< f` 등)와 그 대상은 버리고, `#` 주석을 건너뛴다. 변수·명령 치환과 here-doc 은
+/// 풀지 않고 글자 그대로 두되, 그런 낱말에 [`Word::unexpanded`] 를 표시한다. 씨앗을 뽑으려는 근사라 셸 문법 전부를
+/// 따르지는 않는다.
+fn shell_words(command: &str) -> Vec<Vec<Word>> {
+    let mut commands: Vec<Vec<Word>> = Vec::new();
+    let mut words: Vec<Word> = Vec::new();
     let mut word = String::new();
     // 지금 낱말이 비었어도 따옴표로 시작했으면 낱말이다(`''`).
     let mut in_word = false;
     let mut skip_next = false;
+    // 지금 낱말에 풀지 않은 치환이 있는가, here-doc 을 지났는가(그 뒤는 모두 표시한다).
+    let mut unexpanded = false;
+    let mut heredoc = false;
     let mut chars = command.chars().peekable();
-    let finish =
-        |word: &mut String, in_word: &mut bool, words: &mut Vec<String>, skip: &mut bool| {
-            if *in_word {
-                if *skip {
-                    *skip = false;
-                } else {
-                    words.push(std::mem::take(word));
-                }
+    let finish = |word: &mut String,
+                  in_word: &mut bool,
+                  words: &mut Vec<Word>,
+                  skip: &mut bool,
+                  unexpanded: &mut bool,
+                  heredoc: bool| {
+        if *in_word {
+            if *skip {
+                *skip = false;
+            } else {
+                words.push(Word {
+                    text: std::mem::take(word),
+                    unexpanded: *unexpanded || heredoc,
+                });
             }
-            word.clear();
-            *in_word = false;
-        };
+        }
+        word.clear();
+        *in_word = false;
+        *unexpanded = false;
+    };
     while let Some(c) = chars.next() {
         match c {
             '\'' => {
@@ -115,6 +149,14 @@ fn simple_commands(command: &str) -> Vec<Vec<String>> {
                             }
                             _ => word.push('\\'),
                         },
+                        '$' | '`' => {
+                            unexpanded = true;
+                            word.push(q);
+                        }
+                        '<' if chars.peek() == Some(&'<') => {
+                            unexpanded = true;
+                            word.push(q);
+                        }
                         _ => word.push(q),
                     }
                 }
@@ -126,22 +168,50 @@ fn simple_commands(command: &str) -> Vec<Vec<String>> {
                     word.push(next);
                 }
             },
+            '$' | '`' => {
+                in_word = true;
+                unexpanded = true;
+                word.push(c);
+            }
             '#' if !in_word => {
                 for q in chars.by_ref() {
                     if q == '\n' {
                         break;
                     }
                 }
-                finish(&mut word, &mut in_word, &mut words, &mut skip_next);
+                finish(
+                    &mut word,
+                    &mut in_word,
+                    &mut words,
+                    &mut skip_next,
+                    &mut unexpanded,
+                    heredoc,
+                );
                 commands.push(std::mem::take(&mut words));
             }
             '>' | '<' => {
+                // 따옴표 밖 `<<`(here-doc·here-string): 본문은 다음 줄부터라 그 뒤를 명령으로 읽게 된다.
+                // 이 단순 명령과 그 뒤 낱말을 모두 표시한다.
+                if c == '<' && chars.peek() == Some(&'<') {
+                    heredoc = true;
+                    for earlier in &mut words {
+                        earlier.unexpanded = true;
+                    }
+                }
                 // 바로 앞이 숫자만인 낱말이면 파일 서술자 번호다(`2>`).
                 if in_word && !word.is_empty() && word.chars().all(|d| d.is_ascii_digit()) {
                     word.clear();
                     in_word = false;
+                    unexpanded = false;
                 } else {
-                    finish(&mut word, &mut in_word, &mut words, &mut skip_next);
+                    finish(
+                        &mut word,
+                        &mut in_word,
+                        &mut words,
+                        &mut skip_next,
+                        &mut unexpanded,
+                        heredoc,
+                    );
                 }
                 while matches!(chars.peek(), Some('>' | '<' | '&' | '|')) {
                     chars.next();
@@ -149,7 +219,14 @@ fn simple_commands(command: &str) -> Vec<Vec<String>> {
                 skip_next = true;
             }
             '&' if chars.peek() == Some(&'>') => {
-                finish(&mut word, &mut in_word, &mut words, &mut skip_next);
+                finish(
+                    &mut word,
+                    &mut in_word,
+                    &mut words,
+                    &mut skip_next,
+                    &mut unexpanded,
+                    heredoc,
+                );
                 chars.next();
                 if chars.peek() == Some(&'>') {
                     chars.next();
@@ -157,18 +234,39 @@ fn simple_commands(command: &str) -> Vec<Vec<String>> {
                 skip_next = true;
             }
             '|' | ';' | '&' | '(' | ')' | '\n' => {
-                finish(&mut word, &mut in_word, &mut words, &mut skip_next);
+                finish(
+                    &mut word,
+                    &mut in_word,
+                    &mut words,
+                    &mut skip_next,
+                    &mut unexpanded,
+                    heredoc,
+                );
                 skip_next = false;
                 commands.push(std::mem::take(&mut words));
             }
-            c if c.is_whitespace() => finish(&mut word, &mut in_word, &mut words, &mut skip_next),
+            c if c.is_whitespace() => finish(
+                &mut word,
+                &mut in_word,
+                &mut words,
+                &mut skip_next,
+                &mut unexpanded,
+                heredoc,
+            ),
             c => {
                 in_word = true;
                 word.push(c);
             }
         }
     }
-    finish(&mut word, &mut in_word, &mut words, &mut skip_next);
+    finish(
+        &mut word,
+        &mut in_word,
+        &mut words,
+        &mut skip_next,
+        &mut unexpanded,
+        heredoc,
+    );
     commands.push(words);
     commands.retain(|words| !words.is_empty());
     commands
@@ -186,48 +284,81 @@ const HAPAX_SEARCH_VALUED: [&str; 8] = [
     "--threads",
 ];
 
+/// 셸 명령 안의 `hapax search` 호출 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HapaxCall {
+    /// 위치 인자를 공백으로 이은 질의.
+    pub query: String,
+    /// 질의 낱말에 풀지 않은 셸 치환이 있다(`$Q`·`$(cat <<EOF …)`·백틱 등). 질의 글자가 실제 검색어가 아니다.
+    pub unexpanded: bool,
+}
+
 /// 셸 명령 안의 `hapax search` 호출 가운데 `--corpus` 가 `corpus` 인 것의 질의(위치 인자를 공백으로 이은 것).
+/// 풀지 않은 셸 치환이 든 질의는 뺀다([`hapax_calls`] 는 표시해 돌려준다).
+#[cfg(test)]
+fn hapax_searches(command: &str, corpus: &str) -> Vec<String> {
+    hapax_calls(command, corpus)
+        .into_iter()
+        .filter(|call| !call.unexpanded)
+        .map(|call| call.query)
+        .collect()
+}
+
+/// 셸 명령 안의 `hapax search` 호출 가운데 `--corpus` 가 `corpus` 인 것.
 /// 명령 앞의 변수 대입(`A=1 hapax …`)과 `env`·`command`·`exec`·`time`·`nohup` 은 건너뛴다. `hapax` 는 경로
-/// (`~/.cargo/bin/hapax`)여도 된다.
-pub fn hapax_searches(command: &str, corpus: &str) -> Vec<String> {
-    let mut queries = Vec::new();
-    for words in simple_commands(command) {
-        let mut rest = words.iter().map(String::as_str).skip_while(|word| {
-            matches!(*word, "env" | "command" | "exec" | "time" | "nohup")
-                || word.split_once('=').is_some_and(|(name, _)| {
-                    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
-                })
+/// (`~/.cargo/bin/hapax`)여도 된다. `sh -c '…'`·`timeout 10 hapax …`·`for … do hapax …` 처럼 감싼 호출은 놓친다.
+pub fn hapax_calls(command: &str, corpus: &str) -> Vec<HapaxCall> {
+    let mut calls = Vec::new();
+    for words in shell_words(command) {
+        let mut rest = words.iter().skip_while(|word| {
+            matches!(
+                word.text.as_str(),
+                "env" | "command" | "exec" | "time" | "nohup"
+            ) || word.text.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+            })
         });
-        if rest.next().and_then(|program| program.rsplit('/').next()) != Some("hapax")
-            || rest.next() != Some("search")
+        if rest
+            .next()
+            .and_then(|program| program.text.rsplit('/').next())
+            != Some("hapax")
+            || rest.next().map(|word| word.text.as_str()) != Some("search")
         {
             continue;
         }
-        let mut positional: Vec<&str> = Vec::new();
+        let mut positional: Vec<&Word> = Vec::new();
         let mut found_corpus: Option<&str> = None;
         let mut options_done = false;
         while let Some(word) = rest.next() {
-            if options_done || !word.starts_with('-') || word == "-" {
+            let text = word.text.as_str();
+            if options_done || !text.starts_with('-') || text == "-" {
                 positional.push(word);
-            } else if word == "--" {
+            } else if text == "--" {
                 options_done = true;
-            } else if let Some((name, value)) = word.split_once('=') {
+            } else if let Some((name, value)) = text.split_once('=') {
                 if name == "--corpus" {
                     found_corpus = Some(value);
                 }
-            } else if HAPAX_SEARCH_VALUED.contains(&word) {
-                let value = rest.next();
-                if word == "--corpus" {
+            } else if HAPAX_SEARCH_VALUED.contains(&text) {
+                let value = rest.next().map(|word| word.text.as_str());
+                if text == "--corpus" {
                     found_corpus = value;
                 }
             }
             // 그 밖(`--json`·`--explain`·`-k5` 처럼 값이 붙은 짧은 선택지)은 질의가 아니다.
         }
         if found_corpus == Some(corpus) && !positional.is_empty() {
-            queries.push(positional.join(" "));
+            calls.push(HapaxCall {
+                query: positional
+                    .iter()
+                    .map(|word| word.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                unexpanded: positional.iter().any(|word| word.unexpanded),
+            });
         }
     }
-    queries
+    calls
 }
 
 /// 경로 이름을 잇는 글자. 말뭉치 경로 조각의 앞뒤에 이게 붙어 있으면 다른 이름의 일부다.
@@ -346,21 +477,21 @@ fn session_events(path: &Path, root: &str, hapax_corpus: Option<&str>) -> Result
                     let field = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("");
                     let name = item.get("name").and_then(Value::as_str);
                     // `hapax search` 는 한 명령에 여럿일 수 있다(`hapax search a …; hapax search b …`). 하나씩 씨앗이다.
+                    // 같은 명령의 rg·grep 검색도 아래에서 따로 본다(`hapax search … && rg … /Notes`).
                     let hapax = match (name, hapax_corpus) {
-                        (Some("Bash"), Some(corpus)) => hapax_searches(field("command"), corpus),
+                        (Some("Bash"), Some(corpus)) => hapax_calls(field("command"), corpus),
                         _ => Vec::new(),
                     };
-                    if !hapax.is_empty() {
-                        for query in hapax {
-                            events.push(Event::Search {
-                                timestamp: timestamp.clone(),
-                                tool: "hapax",
-                                query,
-                                raw: field("command").to_owned(),
-                                user_context: last_user.clone(),
-                            });
-                        }
-                        continue;
+                    let has_hapax = !hapax.is_empty();
+                    for call in hapax {
+                        events.push(Event::Search {
+                            timestamp: timestamp.clone(),
+                            tool: "hapax",
+                            query: call.query,
+                            raw: field("command").to_owned(),
+                            user_context: last_user.clone(),
+                            unexpanded: call.unexpanded,
+                        });
                     }
                     let event = match name {
                         Some("Bash")
@@ -373,6 +504,7 @@ fn session_events(path: &Path, root: &str, hapax_corpus: Option<&str>) -> Result
                                 query: field("command").to_owned(),
                                 raw: field("command").to_owned(),
                                 user_context: last_user.clone(),
+                                unexpanded: false,
                             }
                         }
                         Some("Grep") if mentions_root(field("path"), root) => Event::Search {
@@ -381,6 +513,7 @@ fn session_events(path: &Path, root: &str, hapax_corpus: Option<&str>) -> Result
                             query: field("pattern").to_owned(),
                             raw: field("pattern").to_owned(),
                             user_context: last_user.clone(),
+                            unexpanded: false,
                         },
                         Some("Read") => match relative(field("file_path"), root) {
                             Some(file) if file.ends_with(".md") => Event::Read(file),
@@ -388,7 +521,11 @@ fn session_events(path: &Path, root: &str, hapax_corpus: Option<&str>) -> Result
                         },
                         _ => Event::Other,
                     };
-                    events.push(event);
+                    // `hapax search` 만 든 명령은 전처럼 그 씨앗 말고는 사건을 남기지 않는다(뒤에 연 노트를 세는
+                    // 창이 한 칸 밀리지 않게).
+                    if !(has_hapax && matches!(event, Event::Other)) {
+                        events.push(event);
+                    }
                 }
             }
             _ => {}
@@ -470,6 +607,9 @@ pub struct Dropped {
     pub excluded_topic: usize,
     /// 연 노트가 있었는데 모두 말뭉치에서 뺀 폴더였다.
     pub excluded_files: usize,
+    /// `hapax search` 질의에 풀지 않은 셸 치환(따옴표 밖이나 큰따옴표 안의 `$`·백틱·`<<`)이 있었다. 질의 글자가
+    /// 실제 검색어가 아니다(`"$Q"`·`"$(cat <<'EOF' …)"`).
+    pub unexpanded: usize,
 }
 
 /// `sessions` 아래 프로젝트 폴더들의 세션 jsonl 에서 `root` 를 검색한 호출을 뽑는다. `hapax_corpus` 를 주면
@@ -504,12 +644,17 @@ pub fn extract(
                 query,
                 raw,
                 user_context,
+                unexpanded,
             } = event
             else {
                 continue;
             };
             if raw.lines().any(looks_secret) || query.lines().any(looks_secret) {
                 dropped.secret += 1;
+                continue;
+            }
+            if *unexpanded {
+                dropped.unexpanded += 1;
                 continue;
             }
             if filter.mentions_excluded(raw)
@@ -685,6 +830,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn hapax_queries_with_unexpanded_shell_substitution_are_marked() {
+        let calls = |command: &str| -> Vec<(String, bool)> {
+            hapax_calls(command, "vault")
+                .into_iter()
+                .map(|call| (call.query, call.unexpanded))
+                .collect()
+        };
+        let one = |query: &str, unexpanded: bool| vec![(query.to_owned(), unexpanded)];
+        // 큰따옴표 안이나 따옴표 밖의 `$`·백틱은 풀지 않은 치환이다.
+        assert_eq!(
+            calls(r#"hapax search "$Q" --corpus vault"#),
+            one("$Q", true)
+        );
+        assert_eq!(
+            calls("hapax search `cat q` --corpus vault"),
+            one("`cat q`", true)
+        );
+        assert_eq!(
+            calls("hapax search \"$(cat <<'EOF'\n질의 글\nEOF\n)\" --corpus vault"),
+            one("$(cat <<'EOF'\n질의 글\nEOF\n)", true)
+        );
+        assert_eq!(
+            calls(r#"hapax search "<<x" --corpus vault"#),
+            one("<<x", true)
+        );
+        // 작은따옴표 안이나 백슬래시로 막은 것은 글자 그대로다. 선택지 값의 치환은 질의가 아니다.
+        assert_eq!(
+            calls("hapax search 'price $5' --corpus vault"),
+            one("price $5", false)
+        );
+        assert_eq!(
+            calls(r#"hapax search price\ \$5 "a \$b" --corpus vault"#),
+            one("price $5 a $b", false)
+        );
+        assert_eq!(
+            calls(r#"hapax search 빵 -k "$K" --corpus vault"#),
+            one("빵", false)
+        );
+        // 따옴표 밖 here-doc: 그 명령과 본문(다음 줄부터)을 명령으로 읽은 것 모두 표시한다.
+        assert_eq!(
+            calls("hapax search 빵 --corpus vault <<EOF\nhapax search 가짜 --corpus vault\nEOF"),
+            vec![("빵".to_owned(), true), ("가짜".to_owned(), true)]
+        );
+        // 표시한 질의는 씨앗 질의 목록에서 빠진다.
+        assert!(hapax_searches(r#"hapax search "$Q" --corpus vault"#, "vault").is_empty());
+    }
+
     /// 합성 세션 기록: `hapax search` 뒤에 연 노트는 `--root` 조각으로 가리고, 비밀·다른 말뭉치·말뭉치 이름을
     /// 주지 않은 경우는 씨앗이 아니다.
     #[test]
@@ -722,10 +915,31 @@ mod tests {
             ("hapax", "빵 레시피", "빵 레시피 노트 찾아줘")
         );
         assert_eq!(seed.opened, ["요리/빵.md"]);
-        assert_eq!(dropped.secret, 1);
+        assert_eq!((dropped.secret, dropped.unexpanded), (1, 0));
         // 말뭉치 이름을 주지 않으면 `hapax search` 는 씨앗이 아니다.
         let (seeds, _) = extract(&dir, "/Notes", None, &Filter::default(), 30).unwrap();
         assert!(seeds.is_empty());
+        // 둘째 세션: 풀지 않은 치환이 든 질의는 버리고 센다. `hapax search` 와 rg 가 한 명령에 있으면 둘 다 씨앗이다.
+        let lines = [
+            bash(r#"hapax search "$Q" --corpus vault"#),
+            bash("hapax search \"$(cat <<'EOF'\n질의 글\nEOF\n)\" --corpus vault"),
+            bash("hapax search 국수 --corpus vault && rg -l 국수 /home/u/Notes"),
+            read("/home/u/Notes/요리/국수.md"),
+        ];
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(project.join("s2.jsonl"), text).unwrap();
+        let (seeds, dropped) =
+            extract(&dir, "/Notes", Some("vault"), &Filter::default(), 30).unwrap();
+        let found: Vec<(&str, &str)> = seeds
+            .iter()
+            .map(|seed| (seed.session.as_str(), seed.tool))
+            .collect();
+        assert_eq!(found, [("s1", "hapax"), ("s2", "hapax"), ("s2", "bash")]);
+        assert_eq!(seeds[1].query, "국수");
+        assert!(seeds[2].query.starts_with("hapax search 국수"));
+        assert_eq!(seeds[1].opened, ["요리/국수.md"]);
+        assert_eq!(seeds[2].opened, ["요리/국수.md"]);
+        assert_eq!((dropped.secret, dropped.unexpanded), (1, 2));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
