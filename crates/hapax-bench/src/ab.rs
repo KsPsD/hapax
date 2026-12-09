@@ -359,7 +359,7 @@ const ZSH_STARTUP_FILES: [&str; 5] = [".zshenv", ".zprofile", ".zshrc", ".zlogin
 
 /// 자식 환경을 비우고 넘길 변수만 넣는다. 자동 업데이트는 끈다. `zdotdir` 가 있으면 `ZDOTDIR` 로 준다.
 /// B 는 PATH 맨 앞에 검색 도구 폴더를 두고 검색 환경을 더한다.
-fn set_child_env(
+pub(crate) fn set_child_env(
     command: &mut Command,
     pass: &[(String, String)],
     search: Option<&SearchSetup>,

@@ -292,7 +292,7 @@ enum Command {
         #[arg(long)]
         out_dir: PathBuf,
     },
-    /// 판정 묶음마다 새 맥락의 `claude -p`(도구·MCP 없음)로 0/1/2 판정을 받아 qrels 로 쓴다.
+    /// 판정 묶음마다 새 맥락의 `claude -p`(도구·MCP 없음, 환경은 허용 목록만)로 0/1/2 판정을 받아 qrels 로 쓴다.
     /// 이미 판정한 질의는 건너뛰어 끊긴 판정을 이어 간다
     Judge {
         /// `pool` 의 출력 폴더(pool.tsv 와 <qid>.md)
@@ -1003,6 +1003,7 @@ fn main() -> Result<()> {
             claude,
         } => {
             ensure_private(&out)?;
+            let env_pass = ab::inherited_env_to_pass();
             let summary = judge::run(&judge::Options {
                 packets: &packets,
                 out: &out,
@@ -1010,12 +1011,15 @@ fn main() -> Result<()> {
                 claude: &claude,
                 attempts,
                 qids: &qids,
+                env_pass: &env_pass,
             })?;
             println!(
                 "{}",
                 serde_json::json!({
                     "model": summary.model,
                     "rubric": summary.rubric,
+                    "env": summary.env,
+                    "excerpt": summary.excerpt,
                     "cli_versions": summary.cli_versions,
                     "models": summary.models,
                     "judged_now": summary.judged_now,
