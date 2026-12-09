@@ -4,7 +4,7 @@
 
 첫 소비자(에이전트)의 요구에 맞췄다.
 
-- 1초 안에 답한다(새 프로세스 1회 왕복, 말뭉치가 바뀌지 않았을 때). 파일이 바뀐 뒤 첫 `auto` 질의는 전체 재색인을 하므로 큰 말뭉치에서 1초를 넘는다([results/w2-cli.md](../../results/w2-cli.md)).
+- 1초 안에 답한다(새 프로세스 1회 왕복). 파일이 바뀐 뒤 첫 `auto` 질의도 바뀐 파일만 분석해 이전 색인과 병합하므로, 파일 몇 개를 고친 경우 1초 안이다([results/w2-cli.md](../../results/w2-cli.md)).
 - **조용히 낡은 결과를 주지 않는다.** 질의마다 폴더를 stat 해 색인과 맞추고, hit 마다 원본 파일을 다시 확인한다.
 - hit 에 절대 경로·줄 범위·헤딩 경로·짧은 snippet 이 있어 그 줄만 열어 보면 된다.
 - 말뭉치를 이름으로 고른다.
@@ -13,7 +13,7 @@
 
 ```sh
 hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
-hapax index  --corpus <이름> [--arm ws|m] [--threads N] [--json]   # 무조건 다시 색인
+hapax index  --corpus <이름> [--arm ws|m] [--threads N] [--full] [--json]   # 무조건 다시 색인(--full: 병합하지 않는다)
 hapax status --corpus <이름> [--json]                              # arm 마다 색인 유무·문서 수·낡은 정도·색인 시각
 ```
 
@@ -111,7 +111,7 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
 | 파일 | 내용 |
 |---|---|
 | `index-<arm>.idx` | `hapax-core` 색인(arm 마다 따로) |
-| `manifest-<arm>.json` | 걸어 본 모든 `.md` 후보(제외된 것 포함)의 (상대 경로, 크기, mtime ns), 색인된 문서마다 원본 파일 바이트의 sha256, 설정 파일 sha256, 분석 fingerprint, 읽기 규칙 판 둘, 색인 헤더 체크섬, 만든 시각 |
+| `manifest-<arm>.json` | manifest 형식 판, 걸어 본 모든 `.md` 후보(제외된 것 포함)의 (상대 경로, 크기, mtime ns), 색인된 문서마다 원본 파일 바이트의 sha256·색인한 글(비밀 줄을 뺀 글)의 sha256·뺀 줄 수, 설정 파일 sha256, 분석 fingerprint, 읽기 규칙 판 둘, 색인 헤더 체크섬, 만든 시각 |
 | `.lock` | 재색인 잠금 |
 
 - 색인과 manifest 는 임시 파일 → fsync → rename 으로 쓴다. 색인을 먼저, manifest 를 나중에 쓴다.
@@ -119,6 +119,8 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
 - 공유 캐시(여러 사용자가 한 캐시 폴더를 쓰는 것)는 지원하지 않는다.
 - 재색인을 시작할 때(배타 잠금 아래) 쓰다가 죽은 프로세스가 남긴 임시 파일 `.*.tmp-*` 를 지운다.
 - 재색인은 `.lock` 에 배타 잠금(`File::lock`)을 잡고 한다. 동시에 부른 다른 프로세스는 잠금을 기다린 뒤 다시 확인하므로, 이미 고쳐졌으면 또 만들지 않는다.
+- 색인 헤더의 말뭉치 fingerprint 는 CLI 가 정한다: 문서마다 `u64 id 길이 ‖ id ‖ sha256(색인한 글)` 을 이은 것의 sha256 이다. 병합할 때 옮기는 문서의 글을 다시 읽지 않고도 같은 값을 내려는 것이다(전체 재색인도 같은 정의를 쓴다).
+- manifest 형식 판이 지금 코드와 다른 manifest(이전 판이 쓴 것)는 쓸 수 없는 것으로 보고 한 번 전체 재색인한다.
 - 읽는 쪽은 manifest·색인을 읽는 동안 공유 잠금을 쥔다. 그래서 두 rename 사이의 어긋난 짝을 읽지 않는다.
 
 ## 신선도
@@ -133,8 +135,11 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
    - 파일이 더해졌다·바뀌었다(크기나 mtime)·지워졌다.
    - 걷기에서 건너뛴 폴더·이름 수(읽을 수 없는 하위 폴더, UTF-8 이 아닌 이름)가 다르다.
    - manifest 의 `index_checksum` 이 색인 헤더와 다르다(짝이 깨졌다).
-3. `--refresh auto`(기본): 낡았거나 색인이 없으면 다시 만든 뒤 검색한다. stderr 에 한 줄을 남기고 JSON 에 `"refreshed": true` 를 넣는다.
-   - **내용이 그대로인 stat 변경(touch)** 은 재색인하지 않는다. 추가·삭제가 없고 설정·분석·판이 같을 때, 크기·mtime 이 바뀐 후보만 읽어 원본 sha256 을 manifest 와 견준다. 모두 같으면 배타 잠금 아래서 manifest 의 (크기, mtime)만 원자적으로 고친다. 색인과 `index_checksum` 은 그대로이고, `"refreshed": false` 이며, stderr 에 한 줄을 남긴다. 제외 폴더 아래 파일의 touch 도 그렇다. 내용 제외·UTF-8 아님·읽기 실패로 빠졌던 파일의 stat 변경은 판단이 바뀔 수 있어 재색인한다.
+3. `--refresh auto`(기본): 낡았거나 색인이 없으면 다시 만든 뒤 검색한다. stderr 에 한 줄을 남기고 JSON 에 `"refreshed": true` 와 `"refresh_kind"` 를 넣는다.
+   - **병합**(`"merge"`): 이전 색인을 쓸 수 있으면(짝 체크섬, 분석 fingerprint, 설정 sha256, 읽기 규칙 판 둘, manifest 형식 판이 모두 같다) 크기·mtime 이 바뀐 후보와 새 후보만 읽는다. stat 이 그대로인 파일과 원본 sha256 이 그대로인 파일(이때는 비밀 줄 판정도 하지 않는다)은 이전 색인의 문서를 그대로 옮기고, 나머지만 분석해 이전 색인과 단어마다 합친다. 결과는 `hapax index --full` 과 바이트가 같다. 병합이 오류를 내면(이전 색인이 깨졌다 등) 같은 잠금 아래서 전체 재색인하고 stderr 에 그 까닭을 한 줄 남긴다.
+   - **전체**(`"full"`): 이전 색인을 쓸 수 없으면(없음, 짝이 깨짐, 설정·분석·판이 바뀜) 모든 문서를 다시 분석한다.
+   - 바뀐 파일이 많아도 병합한다(기준 수가 없다). 병합은 바뀐 파일 수에 비례해 느려지고, A 에서 파일의 절반을 고쳐도 전체 재색인보다 짧았다. 거의 모두(98%)를 고치면 전체보다 5–7% 길다(이전 색인을 모두 디코딩해 버린다). 그 손해를 피하려고 내용으로 세는 기준을 두면 바뀌지 않은 파일을 다시 읽어야 하고, stat 으로 세는 기준은 폴더 전체를 touch 한 뒤 하나를 고친 경우에 병합(A 에서 0.9 s) 대신 전체(ws 4.4 s, M 7.3 s)를 고른다. 그래서 두지 않았다. 늘 전체로 만들려면 `hapax index --full` 이다. [results/w2-cli.md](../../results/w2-cli.md) 의 "증분 재색인".
+   - **내용이 그대로인 stat 변경(touch)** 은 재색인하지 않는다(`"touch"`). 추가·삭제가 없고 설정·분석·판이 같을 때, 크기·mtime 이 바뀐 후보만 읽어 원본 sha256 을 manifest 와 견준다. 모두 같으면 배타 잠금 아래서 manifest 의 (크기, mtime)만 원자적으로 고친다. 색인과 `index_checksum` 은 그대로이고, `"refreshed": false` 이며, stderr 에 한 줄을 남긴다. 제외 폴더 아래 파일의 touch 도 그렇다. 내용 제외·UTF-8 아님·읽기 실패로 빠졌던 파일의 stat 변경은 판단이 바뀔 수 있어 재색인한다.
 4. `--refresh never`: 옛 색인으로 검색하고 JSON 에 `"index_stale": {"added", "changed", "removed", "skipped"}` 를 넣는다. 사람용 출력은 맨 위에 경고 줄을 낸다.
    - 옛 색인을 쓸 수 없으면 오류로 끝낸다. 색인이 없거나, 짝이 깨졌거나, 분석이나 읽기 규칙 판이 바뀐 경우다. 그 색인의 문서 번호를 지금 파일과 대응할 수 없거나, 지금 규칙이라면 빠졌을 줄이 색인에 남아 있을 수 있어서다.
    - 설정이 바뀌어도 오류다. 바뀐 제외 규칙이 옛 색인에는 효력이 없기 때문이다.
@@ -152,7 +157,7 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
 
 ```json
 {"corpus":"notes","snapshot":"<manifest sha256 앞 16자>","arm":"ws","k1":0.9,"b":0.4,"query":"…",
- "refreshed":false,"index_stale":null,"took_ms":12.3,"truncated":false,"explain_dropped":false,"filtered":0,
+ "refreshed":false,"refresh_kind":null,"index_stale":null,"took_ms":12.3,"truncated":false,"explain_dropped":false,"filtered":0,
  "hits":[{"id":"n…","path":"/path/to/notes/a/b.md","heading_path":["H1","H2"],"byte_range":[s,e],"line_range":[s,e],
           "score":7.12,"snippet":"…","stale":false,"explain":null}]}
 ```
@@ -161,6 +166,7 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
 |---|---|
 | `snapshot` | manifest sha256 앞 16자. 같으면 같은 색인·파일 목록이다 |
 | `refreshed` | 이번 호출에서 재색인했다(`auto`). touch 만 고친 경우는 `false` 다 |
+| `refresh_kind` | 이번 호출에서 캐시를 고친 방법. `"merge"`(바뀐 파일만 분석해 병합), `"full"`(모두 다시 분석), `"touch"`(내용이 그대로라 manifest 의 크기·mtime 만 고침), 고치지 않았으면 `null`. `refreshed` 는 `merge`·`full` 일 때만 `true` 다 |
 | `index_stale` | 말뭉치 수준의 낡은 정도 `{added, changed, removed, skipped}`. `--refresh never` 로 낡은 색인을 썼을 때만 있고 아니면 `null` |
 | `truncated` | 64 KiB 상한 때문에 뒤쪽 hit 를 버렸다 |
 | `explain_dropped` | `--explain` 을 받았지만 첫 hit 하나도 explain 과 함께 64 KiB 에 들어가지 않아, 모든 hit 의 `explain` 을 `null` 로 했다. `--explain` 이 없으면 늘 `false` |
@@ -207,7 +213,7 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
   - 같은 크기로 아주 가깝게 두 번 쓰면 둘째 쓰기의 mtime 이 첫째와 같을 수 있다(파일 시스템의 시각 단위 안). 색인이 그 사이에 만들어졌다면 둘째 쓰기를 말뭉치 수준에서 놓칠 수 있다. 위와 같이 hit 단위 확인이 잡는다.
 - `--refresh never` 도 공유 잠금을 잡는다. 다른 프로세스가 재색인 중(배타 잠금)이면 끝날 때까지 기다린다.
 - 걷는 동안 잰 (크기, mtime)을 기록한 뒤 파일을 읽는다. 그 사이에 바뀐 파일은 다음 질의가 낡았다고 보고 다시 만든다.
-- 재색인은 전체 재색인이다. 바뀐 파일만 반영하는 오버레이는 3주 차 범위다.
+- 병합도 색인 파일 하나를 통째로 다시 쓴다(바뀐 단어만 덧쓰지 않는다). 그래서 병합 시간은 바뀐 파일 수보다 색인 크기(단어 수·포스팅 바이트)를 따른다. 큰 말뭉치에서 1초를 넘으면 오버레이(작은 보조 색인)를 다시 본다.
 - 말뭉치는 한 번에 하나다. 여러 말뭉치의 통계 합산은 3주 차 범위다.
 - 색인 파일은 이 프로그램이 쓴 것만 믿는다(`hapax-core` README 의 "신뢰 범위").
 - 비밀 줄 판정은 줄 단위다. 다음은 막지 못한다.

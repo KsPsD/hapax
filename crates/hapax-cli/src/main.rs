@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
-//! hapax index  --corpus <이름> [--arm ws|m]
+//! hapax index  --corpus <이름> [--arm ws|m] [--full]
 //! hapax status --corpus <이름> [--json]
 //! ```
 
@@ -68,12 +68,15 @@ enum Command {
         #[arg(long, hide = true)]
         timings: bool,
     },
-    /// 무조건 다시 색인한다.
+    /// 무조건 색인 파일을 다시 쓴다. 이전 색인을 쓸 수 있으면 바뀐 문서만 분석해 병합한다(바이트는 전체 재색인과 같다).
     Index {
         #[arg(long)]
         corpus: String,
         #[arg(long, value_enum, default_value_t = Arm::Ws)]
         arm: Arm,
+        /// 병합하지 않고 모든 문서를 다시 분석한다
+        #[arg(long)]
+        full: bool,
         /// 분석 스레드 수(기본: 코어 수, 8 까지)
         #[arg(long, default_value_t = store::default_threads(),
               value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=256))]
@@ -131,8 +134,12 @@ fn run() -> Result<()> {
                 &mut timings,
             )?;
             if let Some((before, report)) = &prepared.refreshed {
+                let how = match report.kind {
+                    store::RefreshKind::Merge => format!("병합, 분석 {}", report.analyzed),
+                    _ => "전체".to_owned(),
+                };
                 eprintln!(
-                    "hapax: {} {} 색인을 다시 만들었다({}) — 문서 {} · {:.0} ms",
+                    "hapax: {} {} 색인을 다시 만들었다({}) — {how} · 문서 {} · {:.0} ms",
                     corpus.name,
                     arm.name(),
                     before.describe(),
@@ -174,6 +181,7 @@ fn run() -> Result<()> {
                 b,
                 query,
                 refreshed: prepared.refreshed.is_some(),
+                refresh_kind: prepared.refresh_kind,
                 index_stale: prepared.stale,
                 took_ms: timings.elapsed_ms(),
                 truncated: false,
@@ -191,36 +199,54 @@ fn run() -> Result<()> {
             stdout.flush()?;
             timings.mark("output");
             if print_timings {
-                eprintln!(
-                    "hapax-timings {}",
-                    serde_json::to_string(&timings.report())?
-                );
+                // 재색인했으면 그 단계(걷기·읽기·열기·분석·병합·쓰기)도 싣는다.
+                let mut report = serde_json::to_value(timings.report())?;
+                report["refresh"] =
+                    serde_json::to_value(prepared.refreshed.as_ref().map(|(_, r)| r))?;
+                eprintln!("hapax-timings {report}");
             }
         }
         Command::Index {
             corpus,
             arm,
+            full,
             threads,
             json,
         } => {
             let corpus = Corpus::load(&corpus)?;
             let (analyzer, fingerprint) = analyzer(arm)?;
-            let report = store::index(&corpus, &analyzer, &fingerprint, threads)?;
+            let report = store::index(&corpus, &analyzer, &fingerprint, threads, full)?;
             if json {
                 println!("{}", serde_json::to_string(&report)?);
             } else {
+                let how = match report.kind {
+                    store::RefreshKind::Merge => format!(
+                        "병합(분석 {}) · {:.0} ms (걷기 {:.0} · 읽기 {:.0} · 열기 {:.0} · 분석 {:.0} · 병합 {:.0} · 쓰기 {:.0})",
+                        report.analyzed,
+                        report.total_ms,
+                        report.walk_ms,
+                        report.read_ms,
+                        report.open_ms,
+                        report.analyze_ms,
+                        report.merge_ms,
+                        report.write_ms
+                    ),
+                    _ => format!(
+                        "전체 · {:.0} ms (걷기 {:.0} · 읽기 {:.0} · 분석 {:.0} · 쓰기 {:.0})",
+                        report.total_ms,
+                        report.walk_ms,
+                        report.read_ms,
+                        report.analyze_ms,
+                        report.write_ms
+                    ),
+                };
                 println!(
-                    "{} {}: 문서 {} (후보 {}) · 색인 {} B · {:.0} ms (걷기 {:.0} · 읽기 {:.0} · 분석 {:.0} · 쓰기 {:.0}) · snapshot {}",
+                    "{} {}: 문서 {} (후보 {}) · 색인 {} B · {how} · snapshot {}",
                     report.corpus,
                     report.arm,
                     report.docs,
                     report.files,
                     report.index_bytes,
-                    report.total_ms,
-                    report.walk_ms,
-                    report.read_ms,
-                    report.analyze_ms,
-                    report.write_ms,
                     report.snapshot
                 );
             }

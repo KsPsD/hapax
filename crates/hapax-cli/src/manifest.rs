@@ -3,10 +3,14 @@
 //! `manifest-<arm>.json` 에 다음을 적는다.
 //!
 //! - 걸어 본 모든 `.md` 후보(제외된 것 포함)의 (상대 경로, 크기, mtime ns). 순서는 걷기 순서(`PathBuf` 정렬)다.
-//! - 색인된 후보에는 문서 번호(`doc`, 색인 안 docid 순번)와 원본 파일 바이트의 sha256.
+//! - 색인된 후보에는 문서 번호(`doc`, 색인 안 docid 순번), 원본 파일 바이트의 sha256, 색인 글의 sha256, 그 문서에서
+//!   뺀 비밀 줄 수.
 //! - 설정 파일의 sha256, 분석 fingerprint, 읽기 규칙 판 둘(core 읽기, CLI 비밀 판정), 색인 헤더 체크섬, 만든 시각.
 //!
 //! 짝 확인: `index_checksum` 이 색인 헤더의 체크섬과 다르면 둘은 짝이 아니다(어느 한쪽만 바뀌었다).
+//!
+//! CLI 색인 헤더의 말뭉치 fingerprint 는 [`corpus_fingerprint`] 다(색인 글 sha256 으로 만든다). 그래서 병합할 때
+//! 바뀌지 않은 문서의 글을 다시 읽지 않고도 전체 재색인과 같은 헤더를 쓴다.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -16,14 +20,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use hapax_core::analysis::hex;
-use hapax_core::corpus::{Skipped, relative_path, walk_stat};
+use hapax_core::corpus::{Skipped, docid, relative_path, walk_stat};
 use serde::{Deserialize, Serialize};
 
 use crate::guard::plain_relative;
 use sha2::{Digest, Sha256};
 
 /// manifest 형식 판. 다르면 없는 것으로 본다(다시 만든다).
-pub const MANIFEST_FORMAT: u32 = 1;
+///
+/// - 2: 색인된 항목에 색인 글 sha256(`text_sha256`)과 뺀 비밀 줄 수(`redacted`·`redacted_extra`)를 더했다. 색인 헤더의
+///   말뭉치 fingerprint 를 [`corpus_fingerprint`] 로 바꿨다. 판 1 manifest 는 쓸 수 없는 것으로 보고 한 번 전체
+///   재색인한다.
+pub const MANIFEST_FORMAT: u32 = 2;
 
 /// 걸어 본 `.md` 후보 하나.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +46,76 @@ pub struct FileEntry {
     /// 색인된 원본 파일 바이트의 sha256.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// 색인된 글(파일 이름 줄 + 본문, 비밀 줄을 뺀 것)의 sha256. 원본 바이트의 sha256 과 다르다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sha256: Option<String>,
+    /// 이 문서에서 core 판정이 뺀 줄 수.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redacted: usize,
+    /// 이 문서에서 CLI 판정이 core 판정에 더해 뺀 줄 수.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redacted_extra: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+impl FileEntry {
+    /// 색인하지 않은(아직 읽지 않은) 후보.
+    pub fn candidate(path: &str, size: u64, mtime_ns: i64) -> Self {
+        Self {
+            path: path.to_owned(),
+            size,
+            mtime_ns,
+            doc: None,
+            sha256: None,
+            text_sha256: None,
+            redacted: 0,
+            redacted_extra: 0,
+        }
+    }
+}
+
+/// CLI 색인 헤더의 말뭉치 fingerprint: 색인된 문서마다 docid 순서로 `u64 id 길이 ‖ id ‖ sha256(색인 글)` 을 이어
+/// sha256 한 것(id 는 [`docid`]). core 기본값(글 전체를 해시)과 달리 바뀌지 않은 문서의 글을 다시 읽지 않고 셀 수 있다.
+/// 문서 번호가 0 부터 빈틈없이 이어지지 않거나 색인 글 sha256 이 없으면 오류다.
+pub fn corpus_fingerprint(files: &[FileEntry]) -> Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut next = 0u32;
+    for entry in files {
+        let Some(doc) = entry.doc else { continue };
+        ensure!(
+            doc == next,
+            "문서 번호 {doc} 가 {next} 자리에 있다(걷기 순서로 이어져야 한다)"
+        );
+        let text = entry
+            .text_sha256
+            .as_deref()
+            .with_context(|| format!("문서 {doc} 에 색인 글 sha256 이 없다"))?;
+        let id = docid(&entry.path);
+        hasher.update((id.len() as u64).to_le_bytes());
+        hasher.update(id.as_bytes());
+        hasher.update(unhex32(text)?);
+        next += 1;
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// 소문자 16진수 64자 → 32바이트.
+pub fn unhex32(text: &str) -> Result<[u8; 32]> {
+    ensure!(text.len() == 64, "sha256 16진수는 64자다({}자)", text.len());
+    let mut out = [0u8; 32];
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    for (i, &[high, low]) in pairs.iter().enumerate() {
+        let digit = |c: u8| match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            _ => Err(anyhow::anyhow!("소문자 16진수가 아니다: {c:?}")),
+        };
+        out[i] = digit(high)? << 4 | digit(low)?;
+    }
+    Ok(out)
 }
 
 /// 읽으며 뺀 개수(`hapax_core::corpus::Notes` 와 같은 뜻).
@@ -159,7 +237,7 @@ impl Manifest {
                     .with_context(|| format!("manifest 의 문서 번호 {doc} 가 docs 를 넘는다"))?;
                 ensure!(*slot == usize::MAX, "manifest 의 문서 번호 {doc} 가 겹친다");
                 ensure!(
-                    entry.sha256.is_some(),
+                    entry.sha256.is_some() && entry.text_sha256.is_some(),
                     "manifest 의 문서 {doc} 에 sha256 이 없다"
                 );
                 *slot = i;
@@ -447,13 +525,51 @@ mod tests {
     }
 
     fn entry(path: &str, size: u64, mtime_ns: i64) -> FileEntry {
-        FileEntry {
-            path: path.to_owned(),
-            size,
-            mtime_ns,
-            doc: None,
-            sha256: None,
+        FileEntry::candidate(path, size, mtime_ns)
+    }
+
+    #[test]
+    fn unhex32_round_trips() {
+        let bytes: [u8; 32] = Sha256::digest(b"x").into();
+        assert_eq!(unhex32(&hex(&bytes)).unwrap(), bytes);
+        assert!(unhex32("ab").is_err());
+        assert!(unhex32(&"G".repeat(64)).is_err());
+        assert!(unhex32(&"A".repeat(64)).is_err(), "대문자는 받지 않는다");
+    }
+
+    /// CLI 말뭉치 fingerprint 는 색인된 문서만, 문서 번호 순서로 본다. 고정값으로 묶는다.
+    #[test]
+    fn corpus_fingerprint_is_pinned() {
+        let text = |t: &str| Some(hex(&Sha256::digest(t.as_bytes())));
+        let mut files = vec![
+            entry("a.md", 1, 1),
+            entry("b/c.md", 1, 1),
+            entry("x.md", 1, 1),
+        ];
+        files[0].doc = Some(0);
+        files[0].text_sha256 = text("a\n본문");
+        files[2].doc = Some(1);
+        files[2].text_sha256 = text("x");
+        let fp = corpus_fingerprint(&files).unwrap();
+        let mut expected = Sha256::new();
+        for (path, body) in [("a.md", "a\n본문"), ("x.md", "x")] {
+            let id = docid(path);
+            expected.update((id.len() as u64).to_le_bytes());
+            expected.update(id.as_bytes());
+            expected.update(Sha256::digest(body.as_bytes()));
         }
+        assert_eq!(fp, <[u8; 32]>::from(expected.finalize()));
+        assert_eq!(
+            hex(&fp),
+            "0226d6542feee21489e0d414350ef446253dfa6e5983d8657a2e0ebd6964c336",
+            "정의가 바뀌면 모든 CLI 색인이 낡는다 — manifest 판을 올려라"
+        );
+        assert!(corpus_fingerprint(&[]).is_ok());
+        files[2].doc = Some(2);
+        assert!(corpus_fingerprint(&files).is_err(), "빈 번호");
+        files[2].doc = Some(1);
+        files[2].text_sha256 = None;
+        assert!(corpus_fingerprint(&files).is_err(), "색인 글 sha256 없음");
     }
 
     #[test]

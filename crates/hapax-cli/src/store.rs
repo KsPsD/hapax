@@ -8,6 +8,14 @@
 //! - `auto`: 낡았으면 배타 잠금을 잡고 다시 확인한 뒤(그사이 다른 프로세스가 고쳤을 수 있다) 재색인한다.
 //!   다만 추가·삭제 없이 크기·mtime 만 바뀌었고 그 파일들의 내용(sha256)이 manifest 와 같으면(touch), 재색인하지
 //!   않고 manifest 의 (크기, mtime)만 원자적으로 고친다.
+//!
+//! # 재색인: 병합과 전체
+//!
+//! 이전 색인을 쓸 수 있으면(짝·분석 fingerprint·설정·읽기 규칙 판·manifest 형식이 같다) **병합**한다([`merge`]).
+//! 바뀐 후보(stat 이 다르거나 새 파일)만 읽고, 내용이 바뀐 문서만 분석해 이전 색인과 합친다(`hapax_core::index::
+//! Builder::with_base`). 그 밖에는 **전체 재색인**한다. 병합한 색인의 바이트는 같은 폴더를 전체 재색인한 바이트와
+//! 같다(불변조건 I1). 그래서 어느 쪽을 골랐는지는 시간에만 영향이 있다. 병합이 실패하면(이전 색인이 깨졌다 등)
+//! 같은 잠금 아래서 전체 재색인으로 넘어간다.
 //! - `never`: 옛 색인으로 검색하되 낡은 정도(추가·변경·삭제, 건너뛴 폴더·이름 수 변화)를 응답에 싣는다. 옛 색인을
 //!   쓸 수 없으면 오류다: 없다, 짝이 깨졌다, 분석이나 읽기 규칙 판이 바뀌었다, 설정이 바뀌었다. 앞의 넷은 그 색인의
 //!   hit 를 지금 파일과 대응할 수 없어서고, 설정은 지금 제외 규칙이 옛 색인에 효력이 없어서다.
@@ -21,21 +29,22 @@
 //! 한다. 읽는 쪽은 공유 잠금을 먼저 잡고 폴더를 걸은 뒤 manifest·색인 헤더·색인을 읽는다 — 그래서 쓰는 쪽의 두
 //! rename(색인 → manifest) 사이를 읽지 않고, 걷기와 manifest 사이에 재색인이 끼지 않는다. 잠금은 같은 캐시를 쓰는 프로세스 사이의 약속이다(파일 시스템이 강제하지 않는다).
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use hapax_core::analysis::{Analyzer, Arm, hex};
 use hapax_core::corpus::{Filter, docid, ensure_unique_docids};
-use hapax_core::index::{self, Builder, Index};
+use hapax_core::index::{self, BuildStats, Builder, Doc, Index};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::guard::Root;
 use crate::manifest::{
-    Counts, FileDiff, FileEntry, Loaded, MANIFEST_FORMAT, Manifest, Scan, changed, diff,
-    now_rfc3339, private_dir, private_file, scan,
+    Counts, FileDiff, FileEntry, Loaded, MANIFEST_FORMAT, Manifest, Scan, changed,
+    corpus_fingerprint, diff, now_rfc3339, private_dir, private_file, scan,
 };
 use crate::paths::Corpus;
 use crate::secret;
@@ -127,12 +136,30 @@ pub struct StaleReport {
     pub skipped: bool,
 }
 
+/// 색인을 어떻게 최신으로 만들었나(응답의 `refresh_kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefreshKind {
+    /// 모든 문서를 다시 분석했다.
+    Full,
+    /// 바뀐 문서만 분석해 이전 색인과 합쳤다.
+    Merge,
+    /// 내용이 그대로인 stat 변경뿐이라 manifest 의 (크기, mtime)만 고쳤다.
+    Touch,
+}
+
 /// 재색인 결과.
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildReport {
     pub corpus: String,
     pub arm: &'static str,
+    /// `full` 또는 `merge`.
+    pub kind: RefreshKind,
+    /// 병합하려다 실패해 전체 재색인으로 넘어갔으면 그 이유.
+    pub fallback: Option<String>,
     pub docs: u32,
+    /// 이번에 분석한 문서 수(전체 재색인이면 `docs`, 병합이면 바뀌거나 새로 생긴 문서).
+    pub analyzed: usize,
     /// 걸어 본 `.md` 후보 수(제외된 것 포함).
     pub files: usize,
     pub counts: Counts,
@@ -140,10 +167,15 @@ pub struct BuildReport {
     pub manifest_bytes: u64,
     pub threads: usize,
     pub walk_ms: f64,
+    /// 파일 읽기·sha256·비밀 줄 판정(병합이면 바뀐 후보와 색인되지 않았던 후보만)
     pub read_ms: f64,
+    /// 이전 색인 열기(체크섬 확인 포함, 병합만)
+    pub open_ms: f64,
     /// 분석·누적(`threads` 스레드 분석과 한 스레드 누적이 겹친다)
     pub analyze_ms: f64,
-    /// 색인 정렬·사전·쓰기·fsync 와 manifest 쓰기
+    /// 이전 포스팅과 새 포스팅을 단어마다 합쳐 다시 부호화하고 사전을 만든 시간(병합만)
+    pub merge_ms: f64,
+    /// 색인 정렬·사전·쓰기·fsync 와 manifest 쓰기(병합 시간은 뺀다)
     pub write_ms: f64,
     pub total_ms: f64,
     pub snapshot: String,
@@ -153,6 +185,8 @@ pub struct BuildReport {
 pub struct Prepared {
     pub index: Index,
     pub manifest: Loaded,
+    /// 이번 호출에서 색인을 최신으로 만든 방법. 이미 최신이었거나 `never` 면 `None`.
+    pub refresh_kind: Option<RefreshKind>,
     /// 이번 호출에서 재색인했으면 그 전 판정과 결과.
     pub refreshed: Option<(Check, BuildReport)>,
     /// `never` 로 낡은 색인을 쓰면 낡은 정도.
@@ -334,6 +368,7 @@ pub fn prepare(
         return Ok(Prepared {
             index,
             manifest: loaded.expect("최신이면 manifest 가 있다"),
+            refresh_kind: None,
             refreshed: None,
             stale: None,
             touched: None,
@@ -368,6 +403,7 @@ pub fn prepare(
             Ok(Prepared {
                 index,
                 manifest: loaded,
+                refresh_kind: None,
                 refreshed: None,
                 stale: touched.is_none().then_some(StaleReport {
                     added: check.files.added,
@@ -383,16 +419,21 @@ pub fn prepare(
             lock.lock().context("배타 잠금을 잡지 못했다")?;
             timings.mark("lock");
             // 기다리는 사이 다른 프로세스가 다시 만들었을 수 있다.
+            let walk = Instant::now();
             let current = scan(corpus.root())?;
+            let walk_ms = walk.elapsed().as_secs_f64() * 1e3;
+            timings.mark("walk");
             let (mut check, loaded) = inspect(corpus, arm, analysis, &current);
+            timings.mark("compare");
             if check.fresh()
                 && let Some(index) = try_open(corpus, arm, &mut check)
             {
-                timings.mark("refresh");
+                timings.mark("open");
                 lock.unlock()?;
                 return Ok(Prepared {
                     index,
                     manifest: loaded.expect("최신이면 manifest 가 있다"),
+                    refresh_kind: None,
                     refreshed: None,
                     stale: None,
                     touched: None,
@@ -409,12 +450,24 @@ pub fn prepare(
                 return Ok(Prepared {
                     index,
                     manifest,
+                    refresh_kind: Some(RefreshKind::Touch),
                     refreshed: None,
                     stale: None,
                     touched: Some(updates.len()),
                 });
             }
-            let (report, manifest) = rebuild(corpus, analyzer, analysis, threads, Some(current))?;
+            let base = loaded.as_ref().filter(|_| check.usable());
+            let (report, manifest) = reindex(
+                corpus,
+                analyzer,
+                analysis,
+                threads,
+                Walked {
+                    scan: current,
+                    walk_ms,
+                },
+                base,
+            )?;
             timings.mark("refresh");
             let index = Index::open(&corpus.index_path(arm))?;
             timings.mark("open");
@@ -422,6 +475,7 @@ pub fn prepare(
             Ok(Prepared {
                 index,
                 manifest,
+                refresh_kind: Some(report.kind),
                 refreshed: Some((check, report)),
                 stale: None,
                 touched: None,
@@ -438,18 +492,72 @@ pub fn default_threads() -> usize {
         .min(8)
 }
 
-/// 명시적 재색인: 배타 잠금을 잡고 무조건 다시 만든다.
+/// 명시적 재색인: 배타 잠금을 잡고 무조건 색인 파일을 다시 쓴다. 이전 색인을 쓸 수 있으면 병합하고, `full` 이거나
+/// 쓸 수 없으면 전체 재색인한다. 어느 쪽이든 바이트는 같다(I1).
 pub fn index(
     corpus: &Corpus,
     analyzer: &Analyzer,
     analysis: &str,
     threads: usize,
+    full: bool,
 ) -> Result<BuildReport> {
     let lock = open_lock(corpus)?;
     lock.lock().context("배타 잠금을 잡지 못했다")?;
-    let result = rebuild(corpus, analyzer, analysis, threads, None);
+    let result = (|| {
+        let walk = Instant::now();
+        let current = scan(corpus.root())?;
+        let walked = Walked {
+            scan: current,
+            walk_ms: walk.elapsed().as_secs_f64() * 1e3,
+        };
+        let (check, loaded) = if full {
+            (Check::default(), None)
+        } else {
+            inspect(corpus, analyzer.arm(), analysis, &walked.scan)
+        };
+        let base = loaded.as_ref().filter(|_| check.usable());
+        reindex(corpus, analyzer, analysis, threads, walked, base)
+    })();
     lock.unlock()?;
     Ok(result?.0)
+}
+
+/// 배타 잠금 아래서 걸은 결과와 걷기 시간.
+struct Walked {
+    scan: Scan,
+    walk_ms: f64,
+}
+
+/// 다시 만든다: `base`(쓸 수 있는 이전 manifest)가 있으면 병합하고, 없거나 병합이 실패하면 전체 재색인한다. 부르는
+/// 쪽이 배타 잠금을 쥐고 있어야 한다. 먼저 남은 임시 파일을 지운다.
+fn reindex(
+    corpus: &Corpus,
+    analyzer: &Analyzer,
+    analysis: &str,
+    threads: usize,
+    walked: Walked,
+    base: Option<&Loaded>,
+) -> Result<(BuildReport, Loaded)> {
+    let start = Instant::now();
+    remove_leftover_tmp(corpus);
+    let mut fallback = None;
+    if let Some(base) = base {
+        match merge(corpus, analyzer, analysis, threads, &walked, base, start) {
+            Ok(done) => return Ok(done),
+            Err(e) => {
+                let reason = format!("{e:#}");
+                eprintln!(
+                    "hapax: {} {} 색인을 병합하지 못해 전체 재색인한다: {reason}",
+                    corpus.name,
+                    analyzer.arm().name()
+                );
+                fallback = Some(reason);
+            }
+        }
+    }
+    let mut out = rebuild(corpus, analyzer, analysis, threads, &walked, start)?;
+    out.0.fallback = fallback;
+    Ok(out)
 }
 
 /// 색인할 글과 manifest 의 후보 목록.
@@ -458,6 +566,80 @@ pub struct Collected {
     pub docs: Vec<(String, String)>,
     pub files: Vec<FileEntry>,
     pub counts: Counts,
+}
+
+/// 후보 하나를 읽은 결과.
+enum Read {
+    /// 색인한다: (원본 바이트 sha256, 색인 글, core 가 뺀 줄 수, CLI 가 더 뺀 줄 수).
+    Indexed(String, String, usize, usize),
+    ExcludedByContent,
+    NonUtf8,
+    Unreadable,
+}
+
+/// 후보 하나를 [`collect`] 와 같은 규칙으로 읽는다. 루트 안의 정규 파일만 연다([`Root::read`]).
+fn read_candidate(root: &mut Root, filter: &Filter, file: &crate::manifest::Current) -> Read {
+    match root.read(&file.relative) {
+        Err(_) => Read::Unreadable,
+        Ok(bytes) => {
+            let sha256 = hex(&Sha256::digest(&bytes));
+            classify(filter, file, bytes, sha256)
+        }
+    }
+}
+
+/// 읽은 바이트(원본 sha256 을 구해 둔 것)에서 색인 글을 만든다.
+fn classify(
+    filter: &Filter,
+    file: &crate::manifest::Current,
+    bytes: Vec<u8>,
+    sha256: String,
+) -> Read {
+    match String::from_utf8(bytes) {
+        Err(_) => Read::NonUtf8,
+        Ok(body) => match secret::index_text(filter, &file.path, &body) {
+            Some((text, redacted, extra)) => Read::Indexed(sha256, text, redacted, extra),
+            None => Read::ExcludedByContent,
+        },
+    }
+}
+
+impl Counts {
+    /// 읽은 결과 하나를 센다(색인된 문서는 뺀 줄 수만).
+    fn count(&mut self, read: &Read) {
+        match read {
+            Read::Indexed(_, _, redacted, extra) => {
+                self.redacted_lines += redacted;
+                self.redacted_lines_extra += extra;
+            }
+            Read::ExcludedByContent => self.excluded_by_content += 1,
+            Read::NonUtf8 => self.skipped_non_utf8 += 1,
+            Read::Unreadable => self.skipped_unreadable += 1,
+        }
+    }
+
+    fn of_scan(scan: &Scan) -> Self {
+        Self {
+            skipped_links: scan.skipped.links,
+            skipped_unreadable_dirs: scan.skipped.unreadable_dirs,
+            skipped_non_utf8_names: scan.skipped.non_utf8_names,
+            ..Self::default()
+        }
+    }
+}
+
+/// 색인된 후보의 manifest 항목을 채운다.
+fn indexed_entry(
+    entry: &mut FileEntry,
+    doc: u32,
+    sha256: String,
+    text: &str,
+    read: (usize, usize),
+) {
+    entry.doc = Some(doc);
+    entry.sha256 = Some(sha256);
+    entry.text_sha256 = Some(hex(&Sha256::digest(text.as_bytes())));
+    (entry.redacted, entry.redacted_extra) = read;
 }
 
 /// 걸은 후보를 [`hapax_core::corpus::read`] 와 같은 규칙·순서로 읽는다. 다른 점은 셋이다.
@@ -473,39 +655,20 @@ pub fn collect(corpus: &Corpus, scan: &Scan) -> Result<Collected> {
     let mut out = Collected {
         docs: Vec::new(),
         files: Vec::with_capacity(scan.files.len()),
-        counts: Counts {
-            skipped_links: scan.skipped.links,
-            skipped_unreadable_dirs: scan.skipped.unreadable_dirs,
-            skipped_non_utf8_names: scan.skipped.non_utf8_names,
-            ..Counts::default()
-        },
+        counts: Counts::of_scan(scan),
     };
     for file in &scan.files {
-        let mut entry = FileEntry {
-            path: file.relative.clone(),
-            size: file.size,
-            mtime_ns: file.mtime_ns,
-            doc: None,
-            sha256: None,
-        };
+        let mut entry = FileEntry::candidate(&file.relative, file.size, file.mtime_ns);
         if filter.excluded_by_dir(&file.relative) {
             out.counts.excluded_by_dir += 1;
         } else {
             // 걷기 뒤 링크로 바뀐 파일·폴더는 읽지 않는다(읽기 실패로 센다).
-            match root.read(&file.relative).map(String::from_utf8) {
-                Err(_) => out.counts.skipped_unreadable += 1,
-                Ok(Err(_)) => out.counts.skipped_non_utf8 += 1,
-                Ok(Ok(body)) => match secret::index_text(&filter, &file.path, &body) {
-                    Some((text, redacted, extra)) => {
-                        out.counts.redacted_lines += redacted;
-                        out.counts.redacted_lines_extra += extra;
-                        entry.doc =
-                            Some(u32::try_from(out.docs.len()).context("문서가 너무 많다")?);
-                        entry.sha256 = Some(hex(&Sha256::digest(body.as_bytes())));
-                        out.docs.push((docid(&file.relative), text));
-                    }
-                    None => out.counts.excluded_by_content += 1,
-                },
+            let read = read_candidate(&mut root, &filter, file);
+            out.counts.count(&read);
+            if let Read::Indexed(sha256, text, redacted, extra) = read {
+                let doc = u32::try_from(out.docs.len()).context("문서가 너무 많다")?;
+                indexed_entry(&mut entry, doc, sha256, &text, (redacted, extra));
+                out.docs.push((docid(&file.relative), text));
             }
         }
         out.files.push(entry);
@@ -520,37 +683,217 @@ pub fn collect(corpus: &Corpus, scan: &Scan) -> Result<Collected> {
     Ok(out)
 }
 
-/// 다시 만든다. 부르는 쪽이 배타 잠금을 쥐고 있어야 한다. 먼저 남은 임시 파일을 지운다. 색인을 먼저 쓰고
-/// manifest 를 나중에 쓴다(둘 사이에 끊기면 짝이 깨진 것으로 보여 다음 질의가 다시 만든다).
+/// 전체 재색인: 모든 후보를 읽어 모든 문서를 분석한다. 색인을 먼저 쓰고 manifest 를 나중에 쓴다(둘 사이에 끊기면
+/// 짝이 깨진 것으로 보여 다음 질의가 다시 만든다).
 fn rebuild(
     corpus: &Corpus,
     analyzer: &Analyzer,
     analysis: &str,
     threads: usize,
-    scanned: Option<Scan>,
+    walked: &Walked,
+    start: Instant,
 ) -> Result<(BuildReport, Loaded)> {
-    let arm = analyzer.arm();
-    let start = Instant::now();
-    remove_leftover_tmp(corpus);
-    let current = match scanned {
-        Some(current) => current,
-        None => scan(corpus.root())?,
-    };
-    let walk_ms = start.elapsed().as_secs_f64() * 1e3;
     let read_start = Instant::now();
     let Collected {
         docs,
         files,
         counts,
-    } = collect(corpus, &current)?;
+    } = collect(corpus, &walked.scan)?;
     let read_ms = read_start.elapsed().as_secs_f64() * 1e3;
 
-    let index_path = corpus.index_path(arm);
-    let mut builder = Builder::new(analyzer, threads)?;
+    let mut builder =
+        Builder::new(analyzer, threads)?.with_corpus_fingerprint(corpus_fingerprint(&files)?);
     builder.add(&docs)?;
+    let analyzed = docs.len();
     // 글은 누적이 끝나면 쓸 데가 없다. 쓰기(정렬·사전)가 메모리를 가장 많이 쓰는 때라 먼저 버린다.
     drop(docs);
-    let stats = builder.write(&index_path)?;
+    let stats = builder.write(&corpus.index_path(analyzer.arm()))?;
+    finish(
+        corpus,
+        analyzer.arm(),
+        analysis,
+        Finished {
+            kind: RefreshKind::Full,
+            stats,
+            files,
+            counts,
+            analyzed,
+            walk_ms: walked.walk_ms,
+            read_ms,
+            open_ms: 0.0,
+            start,
+        },
+    )
+}
+
+/// 병합: 바뀐 후보만 읽고 내용이 바뀐 문서만 분석해 이전 색인과 합친다. `base` 는 쓸 수 있는 이전 manifest 다
+/// (부르는 쪽이 [`Check::usable`] 을 확인했다).
+///
+/// 최종 문서 열은 전체 재색인([`collect`])과 같은 규칙·순서로 정한다. 후보마다 다음과 같다.
+///
+/// - 제외 폴더 아래: 읽지 않는다.
+/// - 이전에 색인됐고 (크기, mtime)이 같다: 읽지 않고 이전 문서를 그대로 쓴다(신선도 판정과 같은 가정).
+/// - 그 밖(새 후보, stat 이 바뀐 후보, 이전에 색인되지 않은 후보): 읽는다. 이전에 색인됐고 원본 sha256 이 같으면
+///   색인 글을 만들지 않고 이전 문서를 쓰고(touch), 아니면 새로 분석한다. 이전에 색인되지 않은 후보를 다시 읽는 것은 그 이유(내용 제외·
+///   UTF-8 아님·읽기 실패)를 manifest 에 적지 않아서다. 권한이 바뀌어 이제 읽히는 파일도 전체 재색인처럼 들어간다.
+///
+/// 이전 문서는 걷기 순서(경로 순서)를 유지하므로 이전 docid 가 늘어나는 순서로 이어진다.
+fn merge(
+    corpus: &Corpus,
+    analyzer: &Analyzer,
+    analysis: &str,
+    threads: usize,
+    walked: &Walked,
+    base: &Loaded,
+    start: Instant,
+) -> Result<(BuildReport, Loaded)> {
+    let arm = analyzer.arm();
+    let read_start = Instant::now();
+    let old = &base.manifest;
+    let filter = Filter::new(&corpus.config);
+    let mut root = Root::new(corpus.root())
+        .with_context(|| format!("말뭉치 루트 {} 를 열지 못했다", corpus.root().display()))?;
+    let known: HashMap<&str, &FileEntry> = old.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut files = Vec::with_capacity(walked.scan.files.len());
+    let mut counts = Counts::of_scan(&walked.scan);
+    // 최종 열: 이전 docid, 또는 `texts` 안 번호.
+    let mut plan: Vec<Result<u32, usize>> = Vec::new();
+    let mut texts: Vec<(String, String)> = Vec::new();
+    for file in &walked.scan.files {
+        let mut entry = FileEntry::candidate(&file.relative, file.size, file.mtime_ns);
+        if filter.excluded_by_dir(&file.relative) {
+            counts.excluded_by_dir += 1;
+            files.push(entry);
+            continue;
+        }
+        let before = known
+            .get(file.relative.as_str())
+            .copied()
+            .filter(|f| f.doc.is_some());
+        let doc = u32::try_from(plan.len()).context("문서가 너무 많다")?;
+        let keep = |entry: &mut FileEntry, before: &FileEntry, counts: &mut Counts| {
+            entry.doc = Some(doc);
+            entry.sha256.clone_from(&before.sha256);
+            entry.text_sha256.clone_from(&before.text_sha256);
+            (entry.redacted, entry.redacted_extra) = (before.redacted, before.redacted_extra);
+            counts.redacted_lines += before.redacted;
+            counts.redacted_lines_extra += before.redacted_extra;
+            before.doc.expect("색인된 후보만 고른다")
+        };
+        match before {
+            Some(before) if before.size == file.size && before.mtime_ns == file.mtime_ns => {
+                plan.push(Ok(keep(&mut entry, before, &mut counts)));
+            }
+            _ => {
+                // stat 만 바뀌고 원본 바이트가 같으면(touch) 색인 글도 같다(경로·설정·규칙 판이 같으므로). 그래서
+                // 원본 sha256 이 같으면 색인 글을 만들지 않고(비밀 줄 판정을 건너뛰고) 이전 문서를 쓴다.
+                let read = match root.read(&file.relative) {
+                    Err(_) => Read::Unreadable,
+                    Ok(bytes) => {
+                        let sha256 = hex(&Sha256::digest(&bytes));
+                        match before {
+                            Some(before) if before.sha256.as_deref() == Some(sha256.as_str()) => {
+                                plan.push(Ok(keep(&mut entry, before, &mut counts)));
+                                files.push(entry);
+                                continue;
+                            }
+                            _ => classify(&filter, file, bytes, sha256),
+                        }
+                    }
+                };
+                counts.count(&read);
+                if let Read::Indexed(sha256, text, redacted, extra) = read {
+                    indexed_entry(&mut entry, doc, sha256, &text, (redacted, extra));
+                    plan.push(Err(texts.len()));
+                    texts.push((docid(&file.relative), text));
+                }
+            }
+        }
+        files.push(entry);
+    }
+    let ids: Vec<String> = files
+        .iter()
+        .filter(|f| f.doc.is_some())
+        .map(|f| docid(&f.path))
+        .collect();
+    ensure_unique_docids(
+        ids.iter()
+            .zip(files.iter().filter(|f| f.doc.is_some()))
+            .map(|(id, f)| (id.as_str(), f.path.as_str())),
+    )?;
+    let fingerprint = corpus_fingerprint(&files)?;
+    let read_ms = read_start.elapsed().as_secs_f64() * 1e3;
+
+    let open_start = Instant::now();
+    let previous = Index::open(&corpus.index_path(arm))?;
+    ensure!(
+        hex(&previous.header().checksum) == old.index_checksum && previous.num_docs() == old.docs,
+        "이전 색인이 manifest 와 짝이 아니다"
+    );
+    let open_ms = open_start.elapsed().as_secs_f64() * 1e3;
+
+    let docs: Vec<Doc<&str, &str>> = plan
+        .iter()
+        .map(|item| match *item {
+            Ok(old) => Doc::Base(old),
+            Err(i) => Doc::New(texts[i].0.as_str(), texts[i].1.as_str()),
+        })
+        .collect();
+    let mut builder = Builder::new(analyzer, threads)?.with_base(&previous, fingerprint)?;
+    builder.add_docs(&docs)?;
+    let analyzed = texts.len();
+    drop(docs);
+    drop(texts);
+    let stats = builder.write(&corpus.index_path(arm))?;
+    drop(previous);
+    finish(
+        corpus,
+        arm,
+        analysis,
+        Finished {
+            kind: RefreshKind::Merge,
+            stats,
+            files,
+            counts,
+            analyzed,
+            walk_ms: walked.walk_ms,
+            read_ms,
+            open_ms,
+            start,
+        },
+    )
+}
+
+/// 색인을 쓴 뒤 manifest 를 쓰고 결과를 낸다.
+struct Finished {
+    kind: RefreshKind,
+    stats: BuildStats,
+    files: Vec<FileEntry>,
+    counts: Counts,
+    analyzed: usize,
+    walk_ms: f64,
+    read_ms: f64,
+    open_ms: f64,
+    start: Instant,
+}
+
+fn finish(
+    corpus: &Corpus,
+    arm: Arm,
+    analysis: &str,
+    done: Finished,
+) -> Result<(BuildReport, Loaded)> {
+    let Finished {
+        kind,
+        stats,
+        files,
+        counts,
+        analyzed,
+        walk_ms,
+        read_ms,
+        open_ms,
+        start,
+    } = done;
     let manifest_start = Instant::now();
     let manifest = Manifest {
         format: MANIFEST_FORMAT,
@@ -571,10 +914,14 @@ fn rebuild(
     manifest.write(&manifest_path)?;
     let manifest_ms = manifest_start.elapsed().as_secs_f64() * 1e3;
     let loaded = Manifest::load(&manifest_path)?.context("방금 쓴 manifest 가 없다")?;
+    let times = &stats.times;
     let report = BuildReport {
         corpus: corpus.name.clone(),
         arm: arm.name(),
+        kind,
+        fallback: None,
         docs: stats.docs,
+        analyzed,
         files: loaded.manifest.files.len(),
         counts,
         index_bytes: stats.bytes.total,
@@ -582,9 +929,11 @@ fn rebuild(
         threads: stats.threads,
         walk_ms,
         read_ms,
-        analyze_ms: stats.times.build_secs * 1e3,
-        write_ms: stats.times.write_secs * 1e3 + manifest_ms,
-        total_ms: start.elapsed().as_secs_f64() * 1e3,
+        open_ms,
+        analyze_ms: times.build_secs * 1e3,
+        merge_ms: times.merge_secs * 1e3,
+        write_ms: (times.write_secs - times.merge_secs) * 1e3 + manifest_ms,
+        total_ms: walk_ms + start.elapsed().as_secs_f64() * 1e3,
         snapshot: loaded.snapshot().to_owned(),
     };
     Ok((report, loaded))

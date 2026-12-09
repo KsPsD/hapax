@@ -12,7 +12,7 @@ use serde::Serialize;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::query::HitOut;
-use crate::store::StaleReport;
+use crate::store::{RefreshKind, StaleReport};
 
 /// 응답 한 줄(개행 포함)의 바이트 상한.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -27,8 +27,11 @@ pub struct Response {
     pub k1: f64,
     pub b: f64,
     pub query: String,
-    /// 이번 호출에서 재색인했다(`--refresh auto`).
+    /// 이번 호출에서 재색인했다(`--refresh auto`). 병합도 재색인이다. touch 만 고친 경우는 `false` 다.
     pub refreshed: bool,
+    /// 이번 호출에서 색인을 최신으로 만든 방법: `full`(전체 재색인), `merge`(바뀐 문서만 분석해 병합), `touch`
+    /// (manifest 의 크기·mtime 만 고침). 이미 최신이었거나 `--refresh never` 면 `null`.
+    pub refresh_kind: Option<RefreshKind>,
     /// `--refresh never` 로 낡은 색인을 썼으면 낡은 정도, 아니면 null. hit 의 `stale`(그 파일이 색인 뒤 바뀌었나)과
     /// 다른 것이라 이름을 달리 둔다.
     pub index_stale: Option<StaleReport>,
@@ -205,6 +208,7 @@ mod tests {
             b: 0.4,
             query: "q".into(),
             refreshed: false,
+            refresh_kind: None,
             index_stale: None,
             took_ms: 1.234,
             truncated: false,
@@ -292,6 +296,13 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&small).unwrap();
         assert_eq!(value["truncated"], false);
         assert_eq!(value["index_stale"], serde_json::Value::Null);
+        assert_eq!(value["refresh_kind"], serde_json::Value::Null);
+        let mut merged = response(vec![]);
+        merged.refreshed = true;
+        merged.refresh_kind = Some(RefreshKind::Merge);
+        let value: serde_json::Value =
+            serde_json::from_str(&merged.to_json_line().unwrap()).unwrap();
+        assert_eq!(value["refresh_kind"], "merge");
     }
 
     #[test]

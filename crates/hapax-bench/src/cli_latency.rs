@@ -1,14 +1,16 @@
 //! `hapax` CLI 를 새 프로세스로 띄워 재색인 시간·1회 왕복 지연·auto 재색인 왕복을 잰다.
 //!
-//! - 재색인: `hapax index --json` 을 `index_runs` 번 돌려 단계(걷기·읽기·분석·쓰기)마다 중앙값·범위를 낸다.
+//! - 재색인: `hapax index --full --json` 을 `index_runs` 번 돌려 단계(걷기·읽기·분석·쓰기)마다 중앙값·범위를 낸다.
+//!   `--full` 이라 병합하지 않고 모든 문서를 분석한다.
 //! - 1회 왕복("cold" = 새 프로세스, 페이지 캐시는 데운 상태): 질의마다 `hapax search --json --timings
 //!   --refresh never` 를 띄워 spawn 부터 종료까지의 벽시계와 프로세스 안 단계 시간을 잰다. `never` 는 신선도
 //!   확인(걷기·stat 대조)을 `auto` 와 똑같이 하되 낡았어도 재색인하지 않는다. 측정 중 말뭉치가 바뀌면 그 표본은
 //!   `stale` 로 세어 따로 보인다.
 //! - auto 왕복 두 가지. 원본 노트는 건드리지 않고 manifest 의 색인된 후보 하나를 고쳐 상태를 만든다. 고칠 때는
 //!   CLI 와 같은 `.lock` 배타 잠금을 잡고 같은 원자적 쓰기를 한다.
-//!   - edit: mtime 을 1 ns 옮기고 sha256 도 바꿔 "파일 하나의 내용이 바뀐" 상태를 만든다. auto 는 전체 재색인을
-//!     한다(어느 파일이 바뀌었는지와 비용이 무관하다).
+//!   - edit: mtime 을 1 ns 옮기고 sha256 도 바꿔 "파일 하나의 내용이 바뀐" 상태를 만든다. auto 는 그 파일만 읽어
+//!     다시 분석하고 이전 색인과 병합한다(파일 내용은 그대로라 색인 바이트도 그대로다). 실제 편집(추가·수정·삭제)으로
+//!     재는 것은 [`crate::cli_incremental`] 이다.
 //!   - touch: mtime 만 1 ns 옮겨 "내용이 그대로인 stat 변경"을 만든다. auto 는 그 파일만 읽어 sha256 을 확인하고
 //!     manifest 의 (크기, mtime)만 고친다.
 //!
@@ -114,7 +116,7 @@ struct RawSample<'a> {
     stages: &'a BTreeMap<String, f64>,
 }
 
-fn percentiles(values: &[f64]) -> Percentiles {
+pub(crate) fn percentiles(values: &[f64]) -> Percentiles {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     Percentiles {
@@ -237,8 +239,9 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                 "--threads",
                 &threads,
                 "--json",
+                "--full",
             ],
-            "hapax index",
+            "hapax index --full",
         )?;
         let report: Value = serde_json::from_slice(&out.stdout)?;
         for key in ["walk_ms", "read_ms", "analyze_ms", "write_ms", "total_ms"] {
@@ -425,11 +428,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("manifest-ws.json");
         let entry = |p: &str, doc: Option<u32>| FileEntry {
-            path: p.to_owned(),
-            size: 1,
-            mtime_ns: 100,
             doc,
             sha256: doc.map(|_| "a".repeat(64)),
+            text_sha256: doc.map(|_| "b".repeat(64)),
+            ..FileEntry::candidate(p, 1, 100)
         };
         let manifest = Manifest {
             format: MANIFEST_FORMAT,
