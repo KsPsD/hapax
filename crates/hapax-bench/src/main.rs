@@ -596,6 +596,10 @@ fn morph_for(arm: Arm, keep_punct: bool) -> Result<Option<Morph>> {
     Ok(match arm {
         Arm::M => Some(Morph::new(!keep_punct)?),
         Arm::Ws => None,
+        Arm::G | Arm::MMixed => bail!(
+            "tantivy 기준선은 ws·m 만 있다 — {} 는 hapax 엔진 팔이다",
+            arm.name()
+        ),
     })
 }
 

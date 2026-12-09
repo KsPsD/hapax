@@ -10,10 +10,15 @@ use sha2::{Digest, Sha256};
 fn analyzer(arm: Arm) -> &'static Analyzer {
     static WS: OnceLock<Analyzer> = OnceLock::new();
     static M: OnceLock<Analyzer> = OnceLock::new();
-    match arm {
-        Arm::Ws => WS.get_or_init(|| Analyzer::new(Arm::Ws).unwrap()),
-        Arm::M => M.get_or_init(|| Analyzer::new(Arm::M).unwrap()),
-    }
+    static G: OnceLock<Analyzer> = OnceLock::new();
+    static MIXED: OnceLock<Analyzer> = OnceLock::new();
+    let cell = match arm {
+        Arm::Ws => &WS,
+        Arm::M => &M,
+        Arm::G => &G,
+        Arm::MMixed => &MIXED,
+    };
+    cell.get_or_init(|| Analyzer::new(arm).unwrap())
 }
 
 /// 테스트가 정하는 말뭉치 fingerprint(병합과 전체 빌드에 같은 값을 준다).
@@ -190,7 +195,7 @@ proptest! {
         steps in prop::collection::vec(prop::collection::vec(op_strategy(), 1..6), 1..5),
         batch in prop::sample::select(vec![1usize, 24, BATCH_BYTES]),
     ) {
-        for arm in [Arm::Ws, Arm::M] {
+        for arm in Arm::ALL {
             for threads in [1, 3] {
                 check_steps(arm, texts.clone(), &steps, threads, batch)?;
             }
@@ -215,9 +220,9 @@ const TEXTS: [&str; 6] = [
     "!!! ... ???",
 ];
 
-/// 정해진 최종 열(`plan` 의 New 는 `docs` 에서 글을 가져온다)로 병합과 전체 빌드를 두 arm·스레드 1·3 으로 견준다.
+/// 정해진 최종 열(`plan` 의 New 는 `docs` 에서 글을 가져온다)로 병합과 전체 빌드를 모든 arm·스레드 1·3 으로 견준다.
 fn assert_merge(base_docs: &[(String, String)], docs: &[(String, String)], origin: &[Option<u32>]) {
-    for arm in [Arm::Ws, Arm::M] {
+    for arm in Arm::ALL {
         for threads in [1, 3] {
             let base = full(arm, base_docs, threads, fingerprint(0));
             let plan: Vec<Doc<&str, &str>> = docs
