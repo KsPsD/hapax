@@ -6,6 +6,8 @@
 //! 재현성: 색인은 쓰기 스레드 하나·병합 없이 세그먼트 하나로 만든다. 세그먼트 안 문서 번호가 말뭉치 순서(`ord`)와
 //! 같아서 점수(f32)와 동점 순서(문서 번호가 작은 쪽이 먼저, 상위 k 경계 포함)가 (코드, 데이터)만으로 정해진다.
 //! 쓰기 스레드가 여럿이면 문서가 세그먼트에 비결정적으로 나뉘어, 빌드마다 동점 순서와 점수의 마지막 비트가 달라졌다.
+//! 점수의 마지막 비트와 근접 동점 순서는 질의당 결과 수 k 에도 달려 있다(Block-WAND 가 문턱에 따라 절 점수를
+//! 다른 순서로 더하는 탓으로 본다). 그래서 run 은 (코드, 데이터, k)가 같을 때 바이트 단위로 같다.
 
 use std::collections::HashSet;
 use std::fs;
@@ -53,26 +55,28 @@ pub fn is_punctuation(c: char) -> bool {
     if u32::from(c) > 0xFFFF {
         return false;
     }
-    matches!(
-        get_general_category(c),
-        Gc::SpaceSeparator
-            | Gc::LineSeparator
-            | Gc::ParagraphSeparator
-            | Gc::Control
-            | Gc::Format
-            | Gc::DashPunctuation
-            | Gc::OpenPunctuation
-            | Gc::ClosePunctuation
-            | Gc::ConnectorPunctuation
-            | Gc::OtherPunctuation
-            | Gc::MathSymbol
-            | Gc::CurrencySymbol
-            | Gc::ModifierSymbol
-            | Gc::OtherSymbol
-            | Gc::InitialPunctuation
-            | Gc::FinalPunctuation
-    )
+    NORI_PUNCT_CATEGORIES.contains(&get_general_category(c))
 }
+
+/// [`is_punctuation`] 이 구두점으로 보는 유니코드 일반 범주 16개(Nori 와 같은 목록).
+pub const NORI_PUNCT_CATEGORIES: [Gc; 16] = [
+    Gc::SpaceSeparator,
+    Gc::LineSeparator,
+    Gc::ParagraphSeparator,
+    Gc::Control,
+    Gc::Format,
+    Gc::DashPunctuation,
+    Gc::OpenPunctuation,
+    Gc::ClosePunctuation,
+    Gc::ConnectorPunctuation,
+    Gc::OtherPunctuation,
+    Gc::MathSymbol,
+    Gc::CurrencySymbol,
+    Gc::ModifierSymbol,
+    Gc::OtherSymbol,
+    Gc::InitialPunctuation,
+    Gc::FinalPunctuation,
+];
 
 /// 분석기 팔.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -221,9 +225,9 @@ fn schema(arm: Arm) -> Schema {
 pub struct Condition {
     /// 팔 이름(ws · m · m-keep-punct)
     pub variant: String,
-    /// 고정 탐침 문장들을 지금 분석기로 자른 결과의 지문([`analyzer_fingerprint`])
+    /// 분석 지문([`analyzer_fingerprint`])
     pub analyzer: String,
-    /// 말뭉치 파일 sha256 들의 지문(매니페스트)
+    /// 말뭉치 지문. MIRACL 은 매니페스트의 sha256 들과 문서 구성 규칙, 노트는 얼린 사본의 sha256 이다
     pub corpus: String,
 }
 
@@ -236,22 +240,60 @@ struct IndexMeta {
 
 const META_FILE: &str = "hapax-index.json";
 
-/// 분석기 탐침: 조사·어미·복합어·한자·영숫자·구두점·기호·이모지를 섞었다.
-const PROBE: [&str; 4] = [
+/// 분석 코드의 논리를 바꾸면 올린다. 설정 상수·스키마·의존성 판·탐침 출력은 지문에 따로 들어가므로
+/// 그것들만 바뀐 경우에는 올리지 않아도 된다. 논리만 바뀌고 탐침 출력이 그대로인 변화는 이 번호로만 잡힌다.
+pub const ANALYSIS_REVISION: u32 = 1;
+
+/// 분석기 탐침: 조사·어미·복합어·한자·영숫자·구두점·기호·이모지와, 정지 품사(관형사·접사·조사·어미)를 섞었다.
+const PROBE: [&str; 5] = [
     "형태소 분석기는 검색을 어떻게 돕나요?",
     "도로ㆍ교량 공사와 3×4÷2=6 계산・검증",
     "大韓民國 憲法 제1조 — Rust의 BM25, 'tantivy' 0.27!",
     "기쁨😀 ★별★ (주)회사… ㈜ ①②",
+    "그 학생들이 학교에서 공부했던 책을 다 읽었고, 아이고 참 빨리도 읽었네요.",
 ];
 
-/// 탐침 문장들의 분석 결과(단어열) 지문. lindera·사전·tantivy 판이 분석을 바꾸면 달라진다.
+/// 색인 내용을 정하는 분석 규칙의 서술. 설정 상수를 그대로 적어서, 상수가 바뀌면 지문도 바뀐다.
+fn recipe(arm: Arm, morph: Option<&Morph>) -> Result<String> {
+    Ok(match arm {
+        // ws 의 규칙(자르기·40바이트·소문자)은 tantivy 소스에 있으므로 tantivy 판이 대신한다.
+        Arm::Ws => "ws;tokenizer=tantivy:default".to_owned(),
+        Arm::M => {
+            let morph = morph.context("M 팔에는 형태소 분석기가 필요하다")?;
+            let mut types: Vec<String> = KoreanDecompoundTokenFilter::default_types()
+                .into_iter()
+                .collect();
+            types.sort();
+            format!(
+                "m;dict=embedded:ko-dic;segmenter=normal;decompound=discard{types:?};\
+                 stop_tags={NORI_STOP_TAGS:?};discard_punct={};punct=U+318D+bmp+{NORI_PUNCT_CATEGORIES:?};\
+                 unknown_split=punct;join=whitespace;lowercase",
+                morph.discard_punct
+            )
+        }
+    })
+}
+
+/// 분석 지문: 개정 번호([`ANALYSIS_REVISION`]), 규칙 서술, 스키마, 분석 관련 의존성 판(Cargo.lock 의
+/// tantivy·lindera·유니코드 범주표), 탐침 문장의 분석 결과를 FNV-1a 64 로 해시한다. 각 부분 뒤에 UTF-8 에
+/// 나오지 않는 바이트(0xFE)를, 탐침 단어 뒤에 0xFF 를 넣어 이어 붙이기가 단사가 되게 한다.
 pub fn analyzer_fingerprint(arm: Arm, morph: Option<&Morph>) -> Result<String> {
     use hapax_eval::stats::{FNV_OFFSET, fnv1a64};
+    let parts = [
+        format!("revision={ANALYSIS_REVISION}"),
+        recipe(arm, morph)?,
+        serde_json::to_string(&schema(arm))?,
+        env!("HAPAX_ANALYSIS_DEPS").to_owned(),
+    ];
     let mut hash = FNV_OFFSET;
+    for part in &parts {
+        hash = fnv1a64(hash, part.as_bytes());
+        hash = fnv1a64(hash, &[0xFE]);
+    }
     for text in PROBE {
         for term in query_terms(arm, morph, text)? {
             hash = fnv1a64(hash, term.as_bytes());
-            hash = fnv1a64(hash, &[0xFF]); // UTF-8 에 나오지 않는 바이트로 단어를 가른다
+            hash = fnv1a64(hash, &[0xFF]);
         }
         hash = fnv1a64(hash, &[0xFE]);
     }
@@ -570,6 +612,35 @@ mod tests {
             ]
         );
         assert_eq!(terms(&discard, 3), ["기쁨", "😀", "별", "주", "회사", "①②"]);
+    }
+
+    /// 분석 지문이 바뀌면(규칙 상수·스키마·의존성 판·탐침 출력·개정 번호) 이 테스트가 깨진다 — 색인을 다시
+    /// 만들어야 한다는 신호다. 분석을 일부러 바꿨으면 값을 갱신한다. 분석 코드의 논리를 바꿨는데 이 값이
+    /// 그대로면 [`ANALYSIS_REVISION`] 을 올린다.
+    #[test]
+    fn analyzer_fingerprint_is_pinned() {
+        let discard = Morph::new(true).unwrap();
+        let keep = Morph::new(false).unwrap();
+        let ws = analyzer_fingerprint(Arm::Ws, None).unwrap();
+        let m = analyzer_fingerprint(Arm::M, Some(&discard)).unwrap();
+        let m_keep = analyzer_fingerprint(Arm::M, Some(&keep)).unwrap();
+        assert_eq!(
+            (ws.as_str(), m.as_str(), m_keep.as_str()),
+            ("8bc698e162115bf2", "a09d71f63df7b916", "a79433a5b49d763a")
+        );
+    }
+
+    #[test]
+    fn analysis_deps_are_read_from_the_lockfile() {
+        let deps = env!("HAPAX_ANALYSIS_DEPS");
+        let lock = include_str!("../../../Cargo.lock");
+        for dep in deps.split(';') {
+            let (name, version) = dep.split_once(' ').unwrap();
+            let entry = format!("name = \"{name}\"\nversion = \"{version}\"");
+            assert!(lock.contains(&entry), "{dep}");
+        }
+        assert!(deps.contains("tantivy 0.27.") && deps.contains("lindera 7.3."));
+        assert!(deps.contains("unicode-general-category 1."));
     }
 
     #[test]
