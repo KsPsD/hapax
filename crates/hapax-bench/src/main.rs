@@ -277,7 +277,8 @@ enum Command {
         runs: Vec<PathBuf>,
         #[arg(long, default_value_t = 10)]
         depth: usize,
-        /// 더 넣을 문서 TSV(qid 탭 말뭉치 루트 기준 경로)
+        /// 더 넣을 문서 TSV(qid 탭 말뭉치 루트 기준 경로 또는 docid). `hapax-eval disagree` 의 출력(qid 탭 docid)도
+        /// 받는다. `--depth 0` 과 함께 주면 이 문서만 든 묶음을 만든다
         #[arg(long)]
         extra: Option<PathBuf>,
         /// 판정자에게 보일 정보 요구 TSV(qid 탭 설명)
@@ -1103,17 +1104,26 @@ fn main() -> Result<()> {
             if let Some(path) = extra {
                 let mut unknown_qids = BTreeSet::new();
                 let mut missing = 0usize;
-                for (qid, relative) in pool::read_pairs(&path)? {
+                for (qid, value) in pool::read_pairs(&path)? {
                     if !qids.contains(&qid) {
                         unknown_qids.insert(qid);
                         continue;
                     }
-                    let docid = notes::docid(&relative);
-                    if docs.contains_key(&docid) {
-                        extra_docs.push((qid, docid));
-                    } else {
-                        missing += 1;
-                    }
+                    // 둘째 칸은 노트 경로(`ab-score` 의 unjudged.tsv 등)나 docid(`hapax-eval disagree`)다.
+                    // 노트 경로는 `.md` 로 끝나고 docid 는 `n` + 16진수라 겹치지 않지만, 둘 다 맞으면 멈춘다.
+                    let by_path = notes::docid(&value);
+                    let docid = match (docs.contains_key(&value), docs.contains_key(&by_path)) {
+                        (true, true) => {
+                            bail!("추가 문서 {value} 가 docid 로도, 경로로도 사본에 있다")
+                        }
+                        (true, false) => value,
+                        (false, true) => by_path,
+                        (false, false) => {
+                            missing += 1;
+                            continue;
+                        }
+                    };
+                    extra_docs.push((qid, docid));
                 }
                 ensure!(
                     unknown_qids.is_empty(),
@@ -1121,7 +1131,7 @@ fn main() -> Result<()> {
                 );
                 ensure!(
                     missing == 0,
-                    "추가 문서 {missing}개가 지금 사본에 없다(경로가 틀렸거나 말뭉치에서 빠진 노트)"
+                    "추가 문서 {missing}개가 지금 사본에 없다(경로·docid 가 틀렸거나 말뭉치에서 빠진 노트)"
                 );
             }
             let needs: HashMap<String, String> = match needs {

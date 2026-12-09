@@ -97,6 +97,7 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
     - 규칙은 `pool.json` 의 `excerpt` 에 남는다(이 칸이 없는 `pool.json` 이나 `pool.json` 이 없는 묶음은 `v1`). 판정은 `v1` 이 아닌 묶음이면 규칙 이름을 묶음 지문에 함께 해시한다. 긴 노트가 없는 묶음은 두 규칙의 바이트가 같아도, v1 묶음과 v2 묶음의 판정이 한 폴더에 섞이지 않는다. `v1` 묶음의 지문은 v2 전과 같다.
     - 한계: 이 방식은 `ws` 가 맞추는 표면형 자리를 찾는다. 어절에 조사가 붙어 있으면 본문의 어간만 있는 자리를 못 찾고, `m` 만 맞추는 다른 활용형 자리도 못 찾는다. `v2` 에서도 낱말의 첫 자리가 이미 고른 발췌와 겹치면 건너뛴다. 그 자리가 발췌 밖(앞뒤 400–800자)이면 그 낱말은 보이지 않을 수 있다. 파일럿에서 긴 노트 규칙을 받은 쌍은 294쌍 중 10쌍이었다.
   - run 은 지금 snapshot 에서 나온 것이어야 한다. `notes-search` 가 run 옆에 쓰는 `<run>.cond.json`(snapshot fingerprint·검색 조건)으로 확인한다. 이 파일은 run 의 내용과는 묶여 있지 않아서, run 만 바꿔치기하면 잡지 못한다. 그래서 `pool.json` 에 run 마다 sha256 을 적어 둔다.
+  - 추가 문서(`--extra`)의 둘째 칸은 노트 상대 경로(`ab-score` 의 `unjudged.tsv`)나 docid(`hapax-eval disagree` 의 출력)다. `--depth 0` 이면 run 상위는 넣지 않고 추가 문서만 담는다. 추가 문서가 없는 질의도 문서 0개짜리 `<qid>.md` 는 쓰지만 `pool.tsv` 에 없어 판정하지 않는다.
   - 질의·정보 요구 파일에 같은 qid 가 두 번 있거나, 추가 문서의 qid 가 질의에 없거나, 추가 문서가 snapshot 에 없으면 오류다.
 - **판정**은 묶음마다 새 context 의 `claude -p` 를 부른다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고(`--safe-mode --setting-sources ""`), effort 를 `--effort high` 로 못 박고, 도구 없이 부른다. 환경은 비우고 `ab-run` 과 같은 허용 목록(아래)만 넘기며 자동 업데이트를 끈다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)다. 답의 문서 집합이 풀과 다르면 다시 부른다.
   - effort 를 못 박아도 생각하는 양은 묶음과 모델마다 다르다. 파일럿에서 같은 4묶음을 `high` 로 판정할 때 Fable 의 생각 토큰은 Opus 의 2.2배였다. 그래서 "같은 플래그"는 "같은 판정 과정"이 아니다. 질의마다 생각 토큰을 남긴다(그 칸이 없는 옛 판정은 요약이 원래 출력에서 읽는다).
@@ -108,6 +109,25 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
   - 판정 일치도는 `hapax-eval agree` 로 잰다.
   - 환경 허용 목록은 `ab-run` 과 같은 함수로 넘긴다(`HOME`·`PATH`·`USER`·`LOGNAME`·`SHELL`·`LANG`·`LANGUAGE`·`LC_*`·`TERM`·`TMPDIR`·`TZ`). Claude Code 세션 안에서 돌려도 부모 세션의 `CLAUDE_*` 변수(플러그인 폴더·context 한도 등), 셸의 비밀 토큰이 판정자 프로세스에 가지 않는다. 인증은 `HOME` 아래 구독 로그인을 쓴다(`ANTHROPIC_API_KEY` 등은 넘기지 않는다). `ab-run` 과 달리 `ZDOTDIR` 은 주지 않는다. 판정자는 도구가 없어 셸 명령을 돌리지 않으므로, 셸 시작 파일이 변수를 다시 실을 곳이 없다.
   - `--claude` 를 주지 않으면 PATH 의 `claude` 를 부를 때마다 찾는다. 판정 중에 다른 세션의 자동 업데이트가 링크를 바꾸면 판이 섞여 멈추므로, 판 파일 경로(예: `~/.local/share/claude/versions/<판>`)를 주는 것이 안전하다.
+- **잠금셋 판정 순서**(결정 017: 판정자 둘이 한 번씩, 갈린 쌍만 셋째 판정자, 쌍마다 중앙값). 판정자 둘은 같은 묶음을 판정하고, 셋째 판정자는 갈린 쌍만 담은 새 묶음을 판정한다.
+
+  ```sh
+  hapax-bench pool  --corpus corpus.json --topics lock.tsv --needs lock-needs.tsv \
+                    --run ws.run --run m.run --out-dir lock/packets                 # 풀·묶음(v2)
+  hapax-bench judge --packets lock/packets --model opus   --out lock/judgments/opus
+  hapax-bench judge --packets lock/packets --model sonnet --out lock/judgments/sonnet
+  hapax-eval disagree --qrels lock/judgments/opus/all.qrels --qrels lock/judgments/sonnet/all.qrels \
+                      --out lock/split.tsv                                          # 갈린 쌍(qid 탭 docid)
+  hapax-bench pool  --corpus corpus.json --topics lock.tsv --needs lock-needs.tsv \
+                    --run ws.run --run m.run --depth 0 --extra lock/split.tsv \
+                    --out-dir lock/packets-split                                     # 갈린 쌍만 든 묶음
+  hapax-bench judge --packets lock/packets-split --model fable --out lock/judgments/fable-split
+  hapax-eval median --qrels lock/judgments/opus/all.qrels --qrels lock/judgments/sonnet/all.qrels \
+                    --qrels lock/judgments/fable-split/all.qrels --out lock/merged.qrels
+  ```
+
+  - 셋째 묶음도 같은 사본·`--seed`·`--max-chars`·`--excerpt` 로 만든다. `--run` 은 사본 확인과 `pool.json` 기록에만 쓰인다(`--depth 0`).
+  - 한계: 셋째 판정자는 갈린 쌍만 든 묶음을 본다. 그래서 묶음 안 다른 문서(맥락)가 처음 두 판정자와 다르다. 묶음 안 다른 문서의 표시량이 쌍의 판정을 흔드는지는 파일럿에서 재판정 흔들림과 가르지 못했다(결정 011 의 "묶음 맥락 효과", 근거 약함). 셋째 등급은 맥락이 다른 판정이라는 것을 결과에 적는다.
 - **에이전트 과제 A/B**(결정 009)는 Claude Code 에이전트에게 정보 요구를 주고 맞는 노트를 최대 3개 고르게 한다. A 는 Read·Grep·Glob, B 는 A 에 Bash 로 `vault-search` 를 더한다(`--allowedTools "Bash(vault-search:*)"`).
   - 한계: B 의 Bash 는 `vault-search` 하나로 묶이지 않는다. Claude Code 2.1.340 은 `dontAsk` 에서도 작업 폴더 안의 읽기 전용 명령(`ls`·`cat`·`grep`·`find`·`wc`, `vault-search … | head` 같은 파이프)을 허용 규칙과 따로 통과시켰다. 잰 꼴 가운데 환경 읽기(`printenv`·`echo $VAR`)·파일로 보내는 리다이렉트(`> f`)·쓰기(`touch`)·작업 폴더 밖 경로는 거절했다(2026-12-09 실측). `env`·`set`·`2>&1` 같은 꼴은 재지 않았다. `ab-score` 가 이런 명령 조각을 `other_bash` 로 센다.
   - `notes-export` 는 snapshot 을 파일 트리(`<out>/tree/`)로 풀고, snapshot·트리 fingerprint 를 트리 밖 `export.json` 에 남긴다. 파일 내용은 snapshot 본문에서 첫 제목 줄을 뗀 것이다(비밀처럼 보여 버린 줄은 snapshot 처럼 없다).
