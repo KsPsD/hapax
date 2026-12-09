@@ -66,7 +66,8 @@ hapax-bench core-oracle-check --arm m --split train --split dev --queries 0 \
 자기 노트 폴더로 같은 베이스라인을 돌리고, 판정 풀과 LLM 판정까지 만든다. 출력은 모두 비공개다. 비공개 출력(`--out`·`--out-dir`, 캐시의 노트 snapshot·색인)이 git 작업 트리 안이면 그 저장소의 `data/private/` 아래만 허용한다. 어느 폴더에서 실행하든, `..`·심볼릭 링크를 거쳐도 같은 판정이고, 끊긴 심볼릭 링크는 거부한다. 실수를 막는 장치일 뿐이라 다 쓴 파일의 `git add` 까지 막지는 않는다.
 
 ```sh
-hapax-bench seeds --sessions <세션 기록 폴더> --root <노트 경로 조각> --out seeds.jsonl   # 실제 검색 요구의 씨앗
+hapax-bench seeds --sessions <세션 기록 폴더> --root <노트 경로 조각> [--hapax-corpus <이름>] \
+                  --out seeds.jsonl                                   # 실제 검색 요구의 씨앗
 hapax-bench notes-snapshot --corpus corpus.json                     # 노트를 snapshot 하나로 얼린다
 hapax-bench notes-index    --corpus corpus.json --arm m
 hapax-bench notes-search   --corpus corpus.json --arm m --topics topics.tsv --out m.run
@@ -85,7 +86,9 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
 ```
 
 - **말뭉치 설정**(JSON, 저장소 밖에 둔다): `{"name": "notes", "root": "/path/to/notes", "exclude_dirs": ["Archive/"], "exclude_if_contains": ["회사명"]}`. 무엇을 빼는지 자체가 사적 정보라서 설정 파일로 둔다. `exclude_dirs` 는 상대 경로의 문자열 접두라서 폴더는 끝에 `/` 를 붙인다. `exclude_if_contains` 는 파일 이름과 본문을 ASCII 대소문자 무시로 본다.
-- **씨앗**: 명령(또는 Grep 경로)에 노트 경로 조각이 경로 성분으로 든 검색만 잡는다. 조각 앞뒤에 이름을 잇는 글자(영숫자·`-`·`_`·`.`)가 붙어 있으면 다른 폴더다(세션 기록 폴더 `-Users-u-Documents-Notes-x` 같은 것). 슬래시 명령 기록은 인자까지 버린다(인자가 지시일 수도 있지만 `/model opus` 같은 설정 명령과 가를 수 없다). 작업 폴더가 노트 폴더라 상대 경로로 검색한 호출과 서브에이전트 기록은 빠진다. 검색 뒤에 연 `.md` 파일을 답 후보로 붙인다. 비밀처럼 보이는 줄이 질의에 있으면 씨앗을 버리고, 직전 지시에서는 그 줄을 지운다.
+- **씨앗**: rg·grep 명령과 Grep 도구는 명령(또는 Grep 경로)에 노트 경로 조각이 경로 성분으로 든 검색만 잡는다. 조각 앞뒤에 이름을 잇는 글자(영숫자·`-`·`_`·`.`)가 붙어 있으면 다른 폴더다(세션 기록 폴더 `-Users-u-Documents-Notes-x` 같은 것). 슬래시 명령 기록은 인자까지 버린다(인자가 지시일 수도 있지만 `/model opus` 같은 설정 명령과 가를 수 없다). 작업 폴더가 노트 폴더라 상대 경로로 검색한 호출과 서브에이전트 기록은 빠진다. 검색 뒤에 연 `.md` 파일을 답 후보로 붙인다. 비밀처럼 보이는 줄이 질의에 있으면 씨앗을 버리고, 직전 지시에서는 그 줄을 지운다.
+  - `--hapax-corpus <이름>` 을 주면 Bash 의 `hapax search <질의> … --corpus <이름>` 도 씨앗이다(`--corpus` 값이 같을 때만, `tool` 칸은 `hapax`). 질의는 셸 따옴표를 풀어 위치 인자를 공백으로 이은 것이다. 한 명령에 여럿이면 하나씩 씨앗이다. 명령에는 노트 경로가 없지만 hit 경로가 절대 경로라, 뒤에 연 노트는 같은 `--root` 조각으로 가린다. 비밀 검사는 명령 전체를 본다.
+  - 셸 명령은 근사로 나눈다: 따옴표·백슬래시를 풀고 `|`·`;`·`&&`·`||`·괄호·줄바꿈에서 끊고, 리다이렉트와 그 대상·`#` 주석을 버린다. 변수·명령 치환과 here-doc 은 풀지 않는다. 명령 앞의 변수 대입과 `env`·`command`·`exec`·`time`·`nohup` 은 건너뛴다.
 - **snapshot.** 노트 폴더는 계속 바뀐다. 색인·검색·풀은 `notes-snapshot` 이 뜬 snapshot(`$CACHE/notes/<이름>/snapshot.jsonl`)만 읽는다. 색인 조건의 말뭉치 fingerprint 는 이 snapshot 의 sha256 이다. 숨김 폴더·심볼릭 링크는 따라가지 않고, UTF-8 이 아닌 파일은 건너뛰며 그 수를 출력한다. 본문 앞 BOM 은 지운다.
 - **docid** 는 노트 상대 경로의 FNV-1a 64 해시(`n` + 16진수)다.
 - **풀**은 질의마다 run 들의 상위 `--depth`(기본 10)와 `--extra` 문서의 합집합이다. (시드, qid)로 섞어서 판정자는 어느 run 이 무엇을 냈는지 모른다.

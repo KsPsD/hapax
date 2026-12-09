@@ -18,7 +18,7 @@
 //! 비공개 노트 말뭉치 평가(출력은 모두 비공개 — `data/private/` 아래나 저장소 밖에만 쓴다):
 //!
 //! ```sh
-//! hapax-bench seeds --sessions <세션 기록 폴더> --root <말뭉치 경로 조각> --out seeds.jsonl
+//! hapax-bench seeds --sessions <세션 기록 폴더> --root <말뭉치 경로 조각> [--hapax-corpus <이름>] --out seeds.jsonl
 //! hapax-bench notes-snapshot --corpus corpus.json   # 노트 폴더를 사본 하나로 얼린다
 //! hapax-bench notes-index --corpus corpus.json --arm m
 //! hapax-bench notes-search --corpus corpus.json --arm m --topics topics.tsv --out m.run
@@ -196,6 +196,10 @@ enum Command {
         /// 말뭉치를 가리키는 경로 조각(검색 명령·Read 경로에서 찾는다)
         #[arg(long)]
         root: String,
+        /// `hapax search … --corpus <이름>` 도 씨앗으로 뽑는다(`--corpus` 값이 이 이름과 같을 때만). 뒤에 연 노트는
+        /// `--root` 조각으로 가린다
+        #[arg(long)]
+        hapax_corpus: Option<String>,
         /// 프로젝트 폴더 이름에 이 조각이 있는 것만 쓴다(여러 번, 생략하면 전부, `=이름` 은 정확히 일치)
         #[arg(long = "project")]
         projects: Vec<String>,
@@ -731,6 +735,7 @@ fn main() -> Result<()> {
         Command::Seeds {
             sessions,
             root,
+            hapax_corpus,
             projects,
             exclude_projects,
             corpus,
@@ -748,7 +753,13 @@ fn main() -> Result<()> {
                 filter.drop_if_contains = config.exclude_if_contains;
                 filter.exclude_dirs = config.exclude_dirs;
             }
-            let (seeds, dropped) = seeds::extract(&sessions, &root, &filter, lookahead)?;
+            let (seeds, dropped) = seeds::extract(
+                &sessions,
+                &root,
+                hapax_corpus.as_deref(),
+                &filter,
+                lookahead,
+            )?;
             if let Some(parent) = out.parent() {
                 fs::create_dir_all(parent)?;
             }
