@@ -1,51 +1,149 @@
+<div align="center">
+
 # hapax
 
-평문(plain text)을 어떻게 색인하면 더 잘, 더 빨리 찾는지 파고드는 Rust 검색 엔진.
+**평문을 어떻게 색인하면 더 잘, 더 빨리 찾는가 — 측정으로 답하는 Rust 검색 엔진**
 
-> *hapax legomenon* — 말뭉치에 딱 한 번 나오는 단어. 드문 단어일수록 정보량이 크다(IDF의 직관).
+[![CI](https://github.com/KsPsD/hapax/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KsPsD/hapax/actions/workflows/ci.yml)
+[![MSRV](https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust)](Cargo.toml)
+[![status](https://img.shields.io/badge/status-week%201%20of%204-blue)](#로드맵)
 
-## 상태
+<sub><i>hapax legomenon</i> — 말뭉치에 딱 한 번 나오는 단어. 드문 단어일수록 정보량이 크다(IDF 의 직관).</sub>
 
-설계를 마치고 4주 계획의 1주 차(평가 장치)를 하고 있다. 엔진 코드는 2주 차부터 들어온다.
+[결과](#결과) · [빠른 시작](#빠른-시작) · [평가 방법](#평가-방법) · [구성](#구성) · [로드맵](#로드맵) · [개발](#개발)
+
+</div>
+
+---
+
+hapax 는 평문(마크다운 노트·문서) 말뭉치를 위한 어휘 검색 엔진이다. 기능을 늘리기보다 한 질문을 깊게 판다: **평문을 어떻게 색인하면 더 잘 찾는가.** 근거는 수식과 측정으로 대고, "더 잘 찾는다"는 고정된 질의·정답 세트의 숫자로만 말한다.
+
+- **평가기가 먼저다.** 엔진보다 평가기 [`hapax-eval`](crates/hapax-eval)을 먼저 만들었다. 모든 비교는 Δ, 95% CI, 검정 p, 검출 한계를 함께 낸다.
+- **다시 돌리면 같은 숫자가 나온다.** 공개 데이터는 리비전과 sha256 을 고정한다. 색인을 다시 만들어도 같은 `--k` 의 run 이 바이트 단위로 같고, run 은 sha256 으로 기록한다.
+- **정확성은 대조로 확인한다.** 지표는 손으로 계산한 사례와 맞추고, 엔진은 압축 없이 직접 계산한 oracle 과 top-k 가 100% 같아야 한다.
+- **Rust 만 쓴다.** 엔진과 평가 도구 모두 Rust 다. 순위 함수의 성질은 Lean 4 로 증명한다.
+
+## 결과
+
+MIRACL 한국어 dev(213 질의)에서 잰 BM25 기준선이다. hapax 엔진은 2주 차부터 이 표에 들어와 이 기준선과 겨룬다.
+
+| 시스템 | 분석 | nDCG@10 | Recall@20 | Recall@100 | 색인 크기 | 질의 p95 |
+|---|---|--:|--:|--:|--:|--:|
+| tantivy BM25 | 어절 (ws) | 0.2626 | 0.3323 | 0.4329 | 199.5 MB | 1.2 ms |
+| tantivy BM25 | 형태소 (M) | **0.4203** | **0.6205** | **0.8268** | 124.5 MB | 6.6 ms |
+| Pyserini BM25 <sub>참고</sub> | Lucene Nori | 0.453 | — | 0.858 | — | — |
+
+- **형태소 분석이 실질 기준선이다.** M − ws 의 nDCG@10 Δ 는 +0.158(95% CI [+0.117, +0.199])이다. 정답을 100위 안에 하나도 넣지 못하는 질의가 41% 에서 9% 로 준다.
+- **Pyserini 와의 차이(0.033)** 는 대부분 BM25 매개변수(k1·b) 차이로 본다. 2주 차에 hapax BM25 로 확정한다.
+- 측정 환경: 4 vCPU ARM64, 질의는 단일 스레드로 따뜻한 캐시에서 쟀다. 수치·해석·재현 절차는 [results/w1-miracl-baselines.md](results/w1-miracl-baselines.md) 에 있다.
+
+## 빠른 시작
+
+필요한 것: Rust 1.89 이상, `curl`. 첫 빌드 때는 형태소 사전을 받으므로 네트워크가 필요하다. 캐시용 디스크는 약 0.6 GB 다.
+
+```sh
+git clone https://github.com/KsPsD/hapax.git && cd hapax
+cargo build --release
+B=target/release
+
+$B/hapax-bench fetch                           # MIRACL-ko 받기(≈ 216 MiB), sha256 대조
+for arm in ws m; do
+  $B/hapax-bench index  --arm $arm             # 4 vCPU 에서 팔당 1~2분
+  $B/hapax-bench search --arm $arm --split dev
+done
+
+Q=~/.cache/hapax/miracl-ko/qrels/dev.tsv
+R=~/.cache/hapax/runs
+$B/hapax-eval eval    --qrels $Q --run $R/miracl-ko-dev-ws.run --run $R/miracl-ko-dev-m.run
+$B/hapax-eval compare --qrels $Q --base $R/miracl-ko-dev-ws.run --run $R/miracl-ko-dev-m.run
+```
+
+`compare` 는 마지막 줄에 판정을 낸다.
+
+```text
+판정 miracl-ko-dev-m: 승격 — ✓ nDCG@10 개선 CI 하한 +0.1173 > 0, ✓ nDCG@10 Holm p 0.0001 < 0.05 (묶음 1), ✓ Recall@20 개선 CI 하한 +0.2331 > −0.02
+```
+
+데이터·색인·run 은 저장소 밖 캐시(기본 `~/.cache/hapax`)에 쌓인다. 위치는 `--cache` 나 `HAPAX_CACHE` 로 바꾼다.
+
+## 평가 방법
+
+|  | 공개 평가 | 비공개 평가 |
+|---|---|---|
+| 말뭉치 | [MIRACL](https://project-miracl.github.io/) 한국어, 패시지 1,486,752개 | 개인 마크다운 노트 |
+| 질의·정답 | 사람 판정. train 868 질의(조정용), dev 213 질의(비교용) | 실제 검색 기록에서 복원한 정보 요구. LLM 이 판정하고 판정자 간 일치도를 함께 잰다 |
+| 저장소에 넣는 것 | 매니페스트(URL·크기·sha256)만 | 집계 수치만 |
+
+- **주지표**는 nDCG@10 과 Recall@20 이다(에이전트는 상위 20개를 읽는다). 보조 지표는 Recall@100, MRR@10, Success@20, judged@10 이다.
+- **승격 규칙**: 새 방법은 세 조건을 모두 넘어야 채택한다.
+  - 기준 대비 nDCG@10 개선의 95% CI 하한 > 0
+  - Holm 보정 p < 0.05
+  - Recall@20 비열등: 개선 CI 하한 > −0.02
+- **통계**
+  - 쌍대 bootstrap 95% CI(1만 회)와 부호 뒤집기 무작위화 검정을 쓴다. 질의가 16개 이하면 무작위화 검정을 전수로 한다.
+  - Holm 보정은 지표마다 따로 한다. 검출 한계는 δ ≈ 2.80·σ_d/√n 이다.
+  - 모든 비교가 같은 시드의 공통 난수를 쓴다. 그래서 숫자는 질의별 차이와 설정에만 달려 있다.
+
+## 구성
+
+```mermaid
+flowchart LR
+    D[("MIRACL-ko<br/>리비전·sha256 고정")]
+    subgraph bench ["hapax-bench"]
+        F["fetch"] --> I["index<br/>ws · M"] --> S["search"]
+    end
+    subgraph evaluation ["hapax-eval"]
+        E["eval<br/>nDCG · Recall · MRR"]
+        C["compare<br/>Δ · CI · Holm p"]
+    end
+    V{{"승격 판정"}}
+    D --> F
+    S -- "TREC run" --> E
+    S -- "TREC run" --> C
+    C --> V
+```
+
+| 경로 | 내용 |
+|---|---|
+| [`crates/hapax-eval`](crates/hapax-eval) | 평가기: TREC qrels·run, nDCG·Recall·MRR, 쌍대 bootstrap·무작위화 검정·Holm, 승격 판정 |
+| [`crates/hapax-bench`](crates/hapax-bench) | 벤치: MIRACL-ko 받기·검증, tantivy BM25 기준선(ws·M) 색인·검색 |
+| [`datasets/`](datasets) | 공개 데이터 매니페스트(URL·크기·sha256). 데이터 자체는 저장소에 넣지 않는다 |
+| [`results/`](results) | 측정 기록: 수치, 해석, 재현 절차 |
+| `proofs/` | Lean 4 + Mathlib 증명(3주 차부터) |
+
+## 로드맵
 
 | 주 | 만드는 것 | 완료 판정 |
 |---|---|---|
-| 1 | `hapax-eval`, MIRACL-ko 적재, tantivy 기준선(어절·형태소) | 손계산 사례 일치, 기준선 nDCG@10 재현 ±0.005 |
+| **1** ◀ | `hapax-eval`, MIRACL-ko 적재, tantivy 기준선(어절·형태소), 비공개 노트 평가 파일럿 | 손계산 사례 일치, 기준선 nDCG@10 재현 ±0.005 |
 | 2 | 역색인(fst 사전·VByte·위치) + BM25 + oracle + `hapax search` CLI | oracle 과 top-k 100% 일치, CLI 1회 cold p95 < 1초 |
 | 3 | 한국어 분석기 비교(어절·바이그램·형태소·RRF), 바뀐 파일을 질의 때 반영하는 오버레이, 여러 말뭉치 통계 합산 | 비교마다 Δ·95% CI |
 | 4 | BM25F(+ BM25+), 에이전트 A/B, 잠금 평가셋 최종 비교 | 최종 후보 대 tantivy+형태소 Δ·CI |
 
-## 무엇으로 재나
+1주 차 진행: 평가기 ✅ · MIRACL-ko 기준선 ✅ · 노트 평가 파일럿 ⏳
 
-"더 잘 찾는다"는 고정된 질의·정답 세트의 숫자로만 말한다.
+### 증명
 
-- **공개 평가**: [MIRACL](https://github.com/project-miracl/miracl) 한국어 — 패시지 1,486,752개, train 868 질의(조정용)·dev 213 질의(비교용). 데이터는 저장소에 넣지 않는다.
-- **비공개 평가**: 개인 마크다운 노트 말뭉치. 질의·정답·질의별 결과는 저장소 밖에만 두고 집계 수치만 공개한다.
-- **지표**: nDCG@10 과 Recall@20 이 주지표다(에이전트는 상위 20개를 읽는다). 보조로 Recall@100·MRR@10·Success@20·judged@10.
-- **승격 규칙**: 기준 대비 nDCG@10 개선의 95% CI 하한 > 0 이고 Holm 보정 p < 0.05, Recall@20 은 비열등(개선 CI 하한 > −0.02).
-- **정확성**: 지표는 손으로 계산한 사례와 맞춘다. 엔진은 압축 없이 직접 계산한 oracle 과 top-k 가 100% 같아야 한다.
+순위 함수의 성질은 Lean 4 + Mathlib 로 증명해 `proofs/` 에 둔다(3주 차부터). 예를 들면 BM25 가 아주 긴 문서에서 공리 LB2 를 어기기 시작하는 길이 문턱, 그리고 BM25+ 가 이를 고치는 δ 의 하한이다. 증명이 말하는 것은 측정으로 다시 확인한다.
 
-## hapax-eval
-
-TREC 형식 qrels(`qid iter docid grade`)와 run(`qid Q0 docid rank score tag`)을 받는다.
+## 개발
 
 ```sh
-cargo run -p hapax-eval --release -- eval --qrels qrels.tsv --run a.run --run b.run
-cargo run -p hapax-eval --release -- compare --qrels qrels.tsv --base a.run --run b.run
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-- `eval` 은 run 마다 지표 평균을 낸다. `--per-query` 로 질의별 값을 TSV 로 남긴다.
-- `compare` 는 질의별 차이로 Δ, 쌍대 bootstrap 95% CI(1만 회), 부호 뒤집기 무작위화 검정 p(질의 16개 이하면 전수), Holm 보정 p(지표마다 run 묶음, 묶음 크기는 `m` 열), 차이의 표준편차 σ_d, 검출 한계 δ ≈ 2.80·σ_d/√n(양측 5%, 검정력 80%)을 내고 승격 규칙으로 판정한다.
-- 난수는 공통 난수다. 모든 비교가 설정 시드 하나에서 같은 bootstrap 재표집과 같은 부호 패턴을 쓴다. 그래서 숫자는 질의별 차이와 설정에만 달려 있다: 인자 순서나 파일 이름을 바꿔도 같고, bootstrap 횟수를 바꾸면 CI 는 달라져도 p 는 그대로다. 난수열은 플랫폼과 무관하지만, 지표가 `log2` 를 거치므로 비트 단위 재현은 같은 플랫폼·툴체인에서만 보장한다.
-- 판정이 경계에 있으면(CI 하한이 0 근처, p 가 α 근처) 시드를 바꿔 다시 돌리지 말고 `--bootstrap`·`--permutations` 를 늘려 몬테카를로 오차를 줄인다. 시드를 바꿔 가며 고르는 것 자체가 다중 검정이다.
-- run 이름은 파일 이름에서 확장자를 뗀 것이다. 기준과 run 들의 이름이 겹치면, 다른 qrels 로 만든 평가끼리 비교하면, 평가 질의가 0개면, 설정이 범위 밖이면(`--margin` 은 [0, 1)) 오류로 멈춘다. 같은 지표를 두 번 주면 CLI 는 하나로 합치고, 라이브러리 `compare` 는 오류로 멈춘다.
+CI 가 PR 마다 같은 세 단계를 돈다. 기여할 때 지킬 것:
 
-trec_eval 과 다른 점과 같은 점:
+- 설계를 바꾸는 변경은 PR 본문에 근거(수치·측정)와 뒤집힐 조건을 적는다.
+- "더 잘 찾는다"는 주장에는 `hapax-eval compare` 결과(Δ·CI·p·검출 한계)를 붙인다.
+- 비공개 평가 자료(개인 노트와 그 질의·정답·질의별 결과·색인)는 `data/private/`(gitignore)와 저장소 밖 캐시에만 둔다.
 
-- run 은 여섯 필드(`qid Q0 docid rank score tag`)만 받고, rank 순서 그대로 평가한다(rank 가 같으면 파일 순서). trec_eval 은 점수로 다시 정렬하고 동점을 docid 역순으로 푸는데, 동점을 어떻게 푸는지도 시스템 출력의 일부라 hapax 는 그러지 않는다. rank 가 겹치거나, rank 는 다른데 score 가 같거나(trec_eval 이 docid 로 다시 정렬하는 곳), rank 순서와 score 순서가 어긋나는 질의는 개수를 알린다.
-- run 에 없는 질의는 모든 지표 0점으로 평균에 넣는다(trec_eval `-c` 와 같다). 정답이 하나도 없는 질의는 평가에서 빼고 개수를 알린다.
-- 한 질의 안 docid 중복, 같은 판정의 등급 충돌은 오류로 멈춘다. 파일 첫 줄의 UTF-8 BOM 은 벗긴다.
+## 고마운 것들
 
-## 증명
-
-순위 함수의 성질(예: BM25 가 아주 긴 문서에서 공리 LB2 를 어기는 길이 문턱, BM25+ 가 그것을 고치는 δ 의 하한)은 Lean 4 + Mathlib 로 증명해 `proofs/` 에 둔다(3주 차부터). 증명이 말하는 것은 측정으로 다시 확인한다.
+- [MIRACL](https://github.com/project-miracl/miracl): 한국어 평가 데이터(Apache-2.0)
+- [tantivy](https://github.com/quickwit-oss/tantivy): 기준선 BM25 엔진
+- [lindera](https://github.com/lindera/lindera) · [mecab-ko-dic](https://bitbucket.org/eunjeon/mecab-ko-dic): 한국어 형태소 분석
+- [Lucene Nori](https://lucene.apache.org/core/9_12_0/analysis/nori/index.html): M 기준선이 따르는 분석 기본값(품사 제외·구두점 규칙)
+- [Pyserini](https://github.com/castorini/pyserini): 외부 점검값([2CR](https://castorini.github.io/pyserini/2cr/miracl.html))

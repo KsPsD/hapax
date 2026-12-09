@@ -1,0 +1,11 @@
+# MIRACL v1.0 한국어 — Apache-2.0. 출처: huggingface.co/datasets/miracl/miracl-corpus (리비전 d921ec7e349ce0d28daf30b2da9da5ee698bef0d)
+#                                    huggingface.co/datasets/miracl/miracl        (리비전 5be20db9509754dadad47689368639fcec739c00)
+# 원문은 저장소에 넣지 않는다. `hapax-bench fetch` 가 받아서 크기·sha256 을 이 표와 대조한다.
+# 캐시 안 경로	바이트	sha256	URL
+corpus/docs-0.jsonl.gz	87965596	c56a31883a291504aa9c97968fb7a5fbcc9ea1099ee1810200249e1afb7fc55d	https://huggingface.co/datasets/miracl/miracl-corpus/resolve/d921ec7e349ce0d28daf30b2da9da5ee698bef0d/miracl-corpus-v1.0-ko/docs-0.jsonl.gz
+corpus/docs-1.jsonl.gz	75422723	fecd2886124e78c3aa87c59604ac9909c23165415c70a96f4edb95677b5ed0cd	https://huggingface.co/datasets/miracl/miracl-corpus/resolve/d921ec7e349ce0d28daf30b2da9da5ee698bef0d/miracl-corpus-v1.0-ko/docs-1.jsonl.gz
+corpus/docs-2.jsonl.gz	62582229	93e90d098d78f50a9e76dd2e64608d65e0563787954f848da9b04286f81b75d9	https://huggingface.co/datasets/miracl/miracl-corpus/resolve/d921ec7e349ce0d28daf30b2da9da5ee698bef0d/miracl-corpus-v1.0-ko/docs-2.jsonl.gz
+topics/dev.tsv	12597	a365552cfc997a8915e948a3b5994883f641e7c3f12b6af87bbfaf89729e32a8	https://huggingface.co/datasets/miracl/miracl/resolve/5be20db9509754dadad47689368639fcec739c00/miracl-v1.0-ko/topics/topics.miracl-v1.0-ko-dev.tsv
+topics/train.tsv	53825	552c5fe3c6d71fa35150172a160a6cea144f8b73b478795059dbf97aa294b2b7	https://huggingface.co/datasets/miracl/miracl/resolve/5be20db9509754dadad47689368639fcec739c00/miracl-v1.0-ko/topics/topics.miracl-v1.0-ko-train.tsv
+qrels/dev.tsv	55675	88827ccc5b64e531b25f70eef30202d33daa9bfa3ac8cceadf5cdbd5ca5034df	https://huggingface.co/datasets/miracl/miracl/resolve/5be20db9509754dadad47689368639fcec739c00/miracl-v1.0-ko/qrels/qrels.miracl-v1.0-ko-dev.tsv
+qrels/train.tsv	232882	7719e296a61f599a64fd102f62a1ce0d257199c8da2aca90e1c66ddcb9644a93	https://huggingface.co/datasets/miracl/miracl/resolve/5be20db9509754dadad47689368639fcec739c00/miracl-v1.0-ko/qrels/qrels.miracl-v1.0-ko-train.tsv
