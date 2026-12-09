@@ -110,29 +110,32 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
   - 질의마다 판정 조건(모델·기준 fingerprint·판정자에게 준 글의 fingerprint·플래그·CLI 판·환경)과 실제 모델·토큰·비용을 `<qid>.meta.json` 에 남긴다. 파일은 임시 이름으로 쓴 뒤 바꾸고, `<qid>.qrels` 를 마지막에 쓴다.
   - 판정을 못 얻은 시도는 모두 `<qid>.failed-<n>.meta.json`(조건·사유·비용·시간)과, 출력이 있으면 `<qid>.failed-<n>.json` 으로 남는다. 번호는 실행을 넘어 이어 매긴다. 다 실패해 멈춘 실행의 비용도 다음 요약에 들어간다. 요약은 지금 조건과 같은 실패만 비용에 넣고, 다른 조건의 실패는 수만 센다. `claude` 실행 파일을 못 찾거나 띄우지 못하면 판정 실패로 세지 않고 바로 멈춘다.
   - 이미 판정한 질의는 건너뛰어 끊긴 판정을 이어 간다. 부르기 전에 남은 판정을 모두 지금 조건(모델 이름·기준·묶음·플래그·CLI 판)과 문서 집합으로 대조하고, 다르면 멈춘다. `--model` 별칭이 가리키는 실제 모델이 바뀌어도 새 판정을 쓰기 전에 멈춘다. 그래서 한 출력 폴더의 `all.qrels` 는 늘 한 조건의 판정이다. `summary.json` 은 폴더 전체를 모은다.
+  - `summary.json` 에는 판정 조건(기준 지문·플래그·CLI 판·실제 모델·`env`·`excerpt`·snapshot)과 질의마다 묶음 지문, 그리고 묶음 폴더 `pool.json`·`pool.tsv` 의 sha256 과 `pool.json` 의 `like` 가 남는다. `hapax-eval disagree`·`median --judged` 가 이것으로 판정 폴더끼리 조건을 견준다.
   - 환경 조건(`env`)은 `allowlist` 다. 이 칸이 없는 옛 판정(파일럿 공식 판정 등)은 부모 환경을 물려받은 `inherit` 로 읽는다. 한 폴더에 두 값이 섞이면 멈춘다. 옛 폴더를 새 코드로 이어 가면(새로 부를 질의가 있으면) 부르기 전에 멈추고, 부를 것이 없으면 요약(`summary.json` 의 `env` 는 `inherit`)은 그대로 된다.
   - CLI 판이 다르면 이어 가지 못하므로, 한 평가셋을 판정하는 동안에는 Claude Code 판이 바뀌지 않게 한다(자동 업데이트를 끄거나 한 번에 끝낸다). 판이 바뀌었으면 새 폴더에서 전부 다시 판정한다.
   - 판정 일치도는 `hapax-eval agree` 로 잰다.
   - 환경 허용 목록은 `ab-run` 과 같은 함수로 넘긴다(`HOME`·`PATH`·`USER`·`LOGNAME`·`SHELL`·`LANG`·`LANGUAGE`·`LC_*`·`TERM`·`TMPDIR`·`TZ`). Claude Code 세션 안에서 돌려도 부모 세션의 `CLAUDE_*` 변수(플러그인 폴더·context 한도 등), 셸의 비밀 토큰이 판정자 프로세스에 가지 않는다. 인증은 `HOME` 아래 구독 로그인을 쓴다(`ANTHROPIC_API_KEY` 등은 넘기지 않는다). `ab-run` 과 달리 `ZDOTDIR` 은 주지 않는다. 판정자는 도구가 없어 셸 명령을 돌리지 않으므로, 셸 시작 파일이 변수를 다시 실을 곳이 없다.
   - `--claude` 를 주지 않으면 PATH 의 `claude` 를 부를 때마다 찾는다. 판정 중에 다른 세션의 자동 업데이트가 링크를 바꾸면 판이 섞여 멈추므로, 판 파일 경로(예: `~/.local/share/claude/versions/<판>`)를 주는 것이 안전하다.
-- **잠금셋 판정 순서**(결정 017: 판정자 둘이 한 번씩, 갈린 쌍만 셋째 판정자, 쌍마다 중앙값). 판정자 둘은 같은 묶음을 판정하고, 셋째 판정자는 갈린 쌍만 담은 새 묶음을 판정한다.
+- **잠금셋 판정 순서**(결정 017: 판정자 둘이 한 번씩, 갈린 쌍만 셋째 판정자, 쌍마다 중앙값). 판정자 둘은 같은 묶음을 판정하고, 셋째 판정자는 갈린 쌍만 담은 새 묶음을 판정한다. 모델 이름은 예시다. 둘째 판정자로 Haiku 를 쓴 것은, 파일럿 같은 묶음을 다시 판정했을 때 Opus 대비 κ 가 0.815 였기 때문이다.
 
   ```sh
   hapax-bench pool  --corpus corpus.json --topics lock.tsv --needs lock-needs.tsv \
                     --run ws.run --run m.run --out-dir lock/packets                 # 풀·묶음(v2)
-  hapax-bench judge --packets lock/packets --model opus   --out lock/judgments/opus
-  hapax-bench judge --packets lock/packets --model sonnet --out lock/judgments/sonnet
-  hapax-eval disagree --qrels lock/judgments/opus/all.qrels --qrels lock/judgments/sonnet/all.qrels \
+  hapax-bench judge --packets lock/packets --model opus  --out lock/judgments/opus
+  hapax-bench judge --packets lock/packets --model haiku --out lock/judgments/haiku
+  hapax-eval disagree --judged lock/judgments/opus --judged lock/judgments/haiku \
                       --out lock/split.tsv                                          # 갈린 쌍(qid 탭 docid)
   hapax-bench pool  --corpus corpus.json --topics lock.tsv --needs lock-needs.tsv \
                     --run ws.run --run m.run --depth 0 --extra lock/split.tsv \
-                    --out-dir lock/packets-split                                     # 갈린 쌍만 든 묶음
+                    --like lock/packets --out-dir lock/packets-split                 # 갈린 쌍만 든 묶음
   hapax-bench judge --packets lock/packets-split --model fable --out lock/judgments/fable-split
-  hapax-eval median --qrels lock/judgments/opus/all.qrels --qrels lock/judgments/sonnet/all.qrels \
-                    --qrels lock/judgments/fable-split/all.qrels --out lock/merged.qrels
+  hapax-eval median --judged lock/judgments/opus --judged lock/judgments/haiku \
+                    --judged lock/judgments/fable-split --out lock/merged.qrels      # + merged.qrels.meta.json
   ```
 
-  - 셋째 묶음도 같은 사본·`--seed`·`--max-chars`·`--excerpt` 로 만든다. `--run` 은 사본 확인과 `pool.json` 기록에만 쓰인다(`--depth 0`).
+  - `disagree --judged` 는 두 판정이 같은 묶음을 같은 조건(사본·기준·플래그·CLI 판·환경·발췌 규칙·질의별 묶음 지문)으로 판정했는지 견준다. 그래서 둘째 판정 전에 Claude Code 판이 바뀌면 여기서 멈춘다.
+  - 셋째 묶음은 `--like lock/packets` 로 만든다. 처음 묶음과 사본·`--seed`·`--max-chars`·`--excerpt`·질의 파일·정보 요구 파일이 하나라도 다르면 묶음을 쓰기 전에 멈춘다. `--run` 은 사본 확인과 `pool.json` 기록에만 쓰인다(`--depth 0`).
+  - `median --judged` 는 셋째 판정이 처음 두 판정과 같은 조건이고, 그 묶음의 `like` 가 처음 묶음을 가리키는지 본다. 합친 판정 옆 `merged.qrels.meta.json` 에 입력 sha256·판정 조건(모델 포함)·쌍 수(같음·중앙값)를 남긴다.
   - 한계: 셋째 판정자는 갈린 쌍만 든 묶음을 본다. 그래서 묶음 안 다른 문서(맥락)가 처음 두 판정자와 다르다. 묶음 안 다른 문서의 표시량이 쌍의 판정을 흔드는지는 파일럿에서 재판정 흔들림과 가르지 못했다(결정 011 의 "묶음 맥락 효과", 근거 약함). 셋째 등급은 맥락이 다른 판정이라는 것을 결과에 적는다.
 - **에이전트 과제 A/B**(결정 009)는 Claude Code 에이전트에게 정보 요구를 주고 맞는 노트를 최대 3개 고르게 한다. A 는 Read·Grep·Glob, B 는 A 에 Bash 로 `vault-search` 를 더한다(`--allowedTools "Bash(vault-search:*)"`).
   - 한계: B 의 Bash 는 `vault-search` 하나로 묶이지 않는다. Claude Code 2.1.340 은 `dontAsk` 에서도 작업 폴더 안의 읽기 전용 명령(`ls`·`cat`·`grep`·`find`·`wc`, `vault-search … | head` 같은 파이프)을 허용 규칙과 따로 통과시켰다. 잰 꼴 가운데 환경 읽기(`printenv`·`echo $VAR`)·파일로 보내는 리다이렉트(`> f`)·쓰기(`touch`)·작업 폴더 밖 경로는 거절했다(2026-12-09 실측). `env`·`set`·`2>&1` 같은 꼴은 재지 않았다. `ab-score` 가 이런 명령 조각을 `other_bash` 로 센다.

@@ -16,6 +16,8 @@
 //!   확인한다. `--model` 별칭이 가리키는 실제 모델과 환경 조건도 폴더 안에서 하나여야 한다. 다르면 오류로 멈춘다.
 //!   그래서 한 출력 폴더의 `all.qrels` 는 늘 한 조건의 판정이다. 환경 조건이 없는 옛 판정(`inherit`)만 든 폴더는
 //!   요약만 할 수 있고, 새로 부를 질의가 있으면 멈춘다.
+//! - `summary.json`([`Summary`])은 `hapax-eval disagree`·`median --judged` 가 읽어 판정 폴더끼리 조건을 견준다
+//!   (`hapax_eval::judged`). 칸 이름을 바꾸면 그쪽도 바꾼다 — 시험 `summary_is_what_hapax_eval_reads` 가 지킨다.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -424,6 +426,13 @@ pub struct Summary {
     pub models: BTreeSet<String>,
     /// 묶음을 만든 노트 사본의 sha256(`pool.json` 이 있으면).
     pub snapshot: Option<String>,
+    /// 묶음 폴더 `pool.json` 의 sha256(없으면 비어 있다). `hapax-eval disagree`·`median --judged` 가 판정 폴더끼리
+    /// 같은 묶음인지, 셋째 묶음의 `like` 가 이 묶음을 가리키는지 견준다.
+    pub pool_json_sha256: Option<String>,
+    /// 묶음 폴더 `pool.tsv` 의 sha256.
+    pub pool_tsv_sha256: String,
+    /// 묶음 `pool.json` 의 `like`(`pool --like` 로 만든 셋째 묶음이면 처음 묶음의 `pool.json`·`pool.tsv` sha256).
+    pub like: Option<serde_json::Value>,
     pub judged_now: usize,
     pub skipped: usize,
     /// 판정이 끝난 질의 수와 아직 안 한 질의 수.
@@ -607,12 +616,17 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         claude.display()
     );
     // 묶음 폴더의 기록. 없으면(파일럿 공식 묶음) 사본도 규칙도 모른다 — 규칙은 v2 전의 것(v1)이다.
-    let pool_meta: Option<serde_json::Value> =
-        match fs::read_to_string(options.packets.join("pool.json")) {
-            Ok(text) => Some(serde_json::from_str(&text).context("pool.json 을 읽지 못했다")?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("pool.json 을 읽지 못했다"),
-        };
+    let pool_json: Option<Vec<u8>> = match fs::read(options.packets.join("pool.json")) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("pool.json 을 읽지 못했다"),
+    };
+    let pool_meta: Option<serde_json::Value> = pool_json
+        .as_deref()
+        .map(|bytes| serde_json::from_slice(bytes).context("pool.json 을 읽지 못했다"))
+        .transpose()?;
+    let pool_json_sha256 = pool_json.as_deref().map(crate::pool::sha256_hex);
+    let pool_tsv_sha256 = crate::pool::sha256_hex(&fs::read(options.packets.join("pool.tsv"))?);
     let excerpt = match pool_meta.as_ref().map(|meta| &meta["excerpt"]) {
         None | Some(serde_json::Value::Null) => EXCERPT_BEFORE_V2.to_owned(),
         Some(serde_json::Value::String(rule)) => rule.clone(),
@@ -798,6 +812,10 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
     let snapshot = pool_meta
         .as_ref()
         .and_then(|meta| meta["snapshot"].as_str().map(str::to_owned));
+    let like = pool_meta
+        .as_ref()
+        .map(|meta| meta["like"].clone())
+        .filter(|like| !like.is_null());
     let mut summary = Summary {
         model: options.model.to_owned(),
         rubric: rubric_fingerprint(),
@@ -807,6 +825,9 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         cli_versions: BTreeSet::new(),
         models: BTreeSet::new(),
         snapshot,
+        pool_json_sha256,
+        pool_tsv_sha256,
+        like,
         judged_now,
         skipped,
         judged: 0,
@@ -1386,6 +1407,101 @@ printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"us
             format!("{error:#}").contains("환경 조건이 섞여 있다"),
             "{error:#}"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `summary.json` 의 칸을 `hapax-eval disagree`·`median --judged` 가 그대로 읽는다(칸 이름의 계약). 판정자 A·B 가
+    /// 같은 묶음을, C 가 `like` 로 그 묶음을 가리키는 셋째 묶음을 판정하면 조건 확인을 지나 합쳐진다.
+    #[cfg(unix)]
+    #[test]
+    fn summary_is_what_hapax_eval_reads() {
+        use hapax_eval::{judged, merge};
+        let dir = std::env::temp_dir().join(format!("hapax-judge-eval-{}", std::process::id()));
+        let packets = dir.join("packets");
+        let split = dir.join("packets-split");
+        fs::create_dir_all(&packets).unwrap();
+        fs::create_dir_all(&split).unwrap();
+        fs::write(packets.join("pool.tsv"), "q1\ta\nq1\tb\n").unwrap();
+        fs::write(packets.join("q1.md"), "# q1\n").unwrap();
+        fs::write(
+            packets.join("pool.json"),
+            r#"{"snapshot":"s","excerpt":"v2"}"#,
+        )
+        .unwrap();
+        // 모델 이름을 실제 모델로 적고, 모델 b 는 문서 b 를 1, 다른 모델은 0 으로 판정한다. 셋째 묶음에는 b 만 있다.
+        let script = dir.join("fake-claude");
+        write_fake_claude(
+            &script,
+            r##"#!/bin/sh
+[ "$1" = "--version" ] && { echo "fake 1.0"; exit 0; }
+prev=""; for a in "$@"; do [ "$prev" = "--model" ] && m=$a; prev=$a; done
+input=$(cat)
+g=0; [ "$m" = "b" ] && g=1; [ "$m" = "c" ] && g=2
+case "$input" in
+  *"# q1 split"*) answer="q1\tb\t$g\tz" ;;
+  *) answer="q1\ta\t2\tx\nq1\tb\t$g\ty" ;;
+esac
+printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"usage":{},"modelUsage":{"fake-%s":{}}}' "$answer" "$m"
+"##,
+        );
+        let claude = script.to_string_lossy().into_owned();
+        let judge = |packets: &Path, model: &str| {
+            let out = dir.join(format!("out-{model}"));
+            run(&Options {
+                packets,
+                out: &out,
+                model,
+                claude: &claude,
+                attempts: 1,
+                qids: &[],
+                env_pass: &PASS,
+            })
+            .unwrap();
+            judged::read_folder(&out).unwrap()
+        };
+        let a = judge(&packets, "a");
+        let b = judge(&packets, "b");
+        let (ca, cb) = (a.condition.as_ref().unwrap(), b.condition.as_ref().unwrap());
+        assert_eq!(
+            (ca.models.as_slice(), ca.env.as_str(), ca.excerpt.as_str()),
+            (["fake-a".to_owned()].as_slice(), ENV_ALLOWLIST, "v2")
+        );
+        judged::check_same_packets(ca, cb).unwrap();
+        let found = merge::disagreements(&a.qrels, &b.qrels).unwrap();
+        assert_eq!(found.split, [("q1".to_owned(), "b".to_owned())]);
+        // 셋째 묶음: 처음 묶음을 가리키는 like 가 있어야 한다.
+        fs::write(split.join("pool.tsv"), "q1\tb\n").unwrap();
+        fs::write(split.join("q1.md"), "# q1 split\n").unwrap();
+        let like = |json: &str, tsv: &str| {
+            serde_json::json!({
+                "snapshot": "s", "excerpt": "v2",
+                "like": {"pool_json_sha256": json, "pool_tsv_sha256": tsv},
+            })
+            .to_string()
+        };
+        let sha = |name: &str| crate::pool::sha256_hex(&fs::read(packets.join(name)).unwrap());
+        fs::write(
+            split.join("pool.json"),
+            like(&sha("pool.json"), &sha("pool.tsv")),
+        )
+        .unwrap();
+        let c = judge(&split, "c");
+        let cc = c.condition.as_ref().unwrap();
+        judged::check_third(ca, cc).unwrap();
+        assert!(
+            judged::check_same_packets(ca, cc).is_err(),
+            "셋째 묶음은 다른 묶음이다"
+        );
+        let merged = merge::median(&a.qrels, &b.qrels, Some(&c.qrels)).unwrap();
+        assert_eq!((merged.agreed, merged.resolved), (1, 1));
+        assert_eq!(merged.grades[&("q1".to_owned(), "b".to_owned())], 1);
+        // 다른 묶음을 가리키는 셋째 판정은 멈춘다(요약만 다시 쓴다 — 묶음 지문은 그대로라 이어 가기는 된다).
+        fs::write(split.join("pool.json"), like(&sha("pool.json"), "다른")).unwrap();
+        let c = judge(&split, "c");
+        let error = judged::check_third(ca, c.condition.as_ref().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("가리키지 않는다"), "{error}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

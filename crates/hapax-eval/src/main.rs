@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use hapax_eval::compare::{GUARD, PRIMARY};
 use hapax_eval::{
     Agreement, CompareConfig, Evaluation, Metric, Paired, Qrels, Report, Run, agreement, compare,
-    merge, paired,
+    judged, merge, paired,
 };
 use serde_json::json;
 
@@ -100,24 +100,60 @@ enum Command {
         json: bool,
     },
     /// 두 판정에서 등급이 갈린 쌍을 `qid<TAB>docid` 로 쓴다(`hapax-bench pool --depth 0 --extra` 의 입력).
-    /// 한쪽에만 있는 쌍이 있으면 오류다
+    /// 한쪽에만 있는 쌍이 있거나 쌍이 없으면 오류다
     Disagree {
-        /// 판정 집합(qrels) 두 개. 같은 묶음을 판정한 것이어야 한다
-        #[arg(long = "qrels", required = true)]
+        /// `hapax-bench judge` 출력 폴더 두 개(all.qrels·summary.json). 같은 묶음을 같은 조건(사본·기준·플래그·
+        /// CLI 판·환경·발췌 규칙·질의별 묶음 지문)으로 판정했는지 견주고, 다르면 멈춘다
+        #[arg(long = "judged")]
+        judged: Vec<PathBuf>,
+        /// 판정 집합(qrels) 두 개. 판정 조건은 견주지 않는다(--judged 대신 쓸 때만)
+        #[arg(long = "qrels", conflicts_with = "judged")]
         qrels: Vec<PathBuf>,
         /// 갈린 쌍 TSV
         #[arg(long)]
         out: PathBuf,
     },
-    /// 두 판정(A·B)을 합친다: 같으면 그 등급, 갈리면 셋째 판정(C)과 세 등급의 중앙값
+    /// 두 판정(A·B)을 합친다: 같으면 그 등급, 갈리면 셋째 판정(C)과 세 등급의 중앙값. 합친 qrels 옆에
+    /// `<out>.meta.json`(입력 sha256·판정 조건·쌍 수)을 쓴다
     Median {
-        /// 판정 집합 A·B, 그리고 갈린 쌍의 셋째 판정 C(갈린 쌍이 없으면 생략)
-        #[arg(long = "qrels", required = true)]
+        /// `hapax-bench judge` 출력 폴더 A·B, 그리고 갈린 쌍의 셋째 판정 C(갈린 쌍이 없으면 생략). A·B 는 같은
+        /// 묶음·조건이어야 하고, C 는 A 와 같은 조건이며 그 묶음이 `pool --like` 로 A 의 묶음을 가리켜야 한다
+        #[arg(long = "judged")]
+        judged: Vec<PathBuf>,
+        /// 판정 집합(qrels) A·B(·C). 판정 조건은 견주지 않는다(--judged 대신 쓸 때만)
+        #[arg(long = "qrels", conflicts_with = "judged")]
         qrels: Vec<PathBuf>,
         /// 합친 qrels
         #[arg(long)]
         out: PathBuf,
     },
+}
+
+/// `--judged`(판정 폴더) 또는 `--qrels`(파일)로 받은 판정들을 읽는다. 수가 `counts` 밖이면 `usage` 로 멈춘다.
+/// 파일로 받으면 조건을 견주지 못했다고 stderr 에 알린다.
+fn load_judgments(
+    judged: &[PathBuf],
+    qrels: &[PathBuf],
+    counts: std::ops::RangeInclusive<usize>,
+    usage: &str,
+) -> Result<Vec<judged::Judged>> {
+    if judged.is_empty() {
+        ensure!(counts.contains(&qrels.len()), "{usage}");
+        eprintln!(
+            "판정 조건을 확인하지 않았다 — --qrels 는 qrels 파일만 읽는다. 판정 폴더를 --judged 로 주면 사본·기준·플래그·CLI 판·환경·발췌 규칙·묶음을 견준다"
+        );
+        qrels.iter().map(|path| judged::read_qrels(path)).collect()
+    } else {
+        ensure!(counts.contains(&judged.len()), "{usage}");
+        judged.iter().map(|dir| judged::read_folder(dir)).collect()
+    }
+}
+
+/// `path` 옆에 붙일 `<path>.meta.json` 경로.
+fn meta_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".meta.json");
+    PathBuf::from(name)
 }
 
 /// 지표 목록의 중복을 지운다(처음 나온 순서 유지).
@@ -237,11 +273,18 @@ fn main() -> Result<()> {
                 print_agreement(&mut out, &result)?;
             }
         }
-        Command::Disagree { qrels, out } => {
-            ensure!(qrels.len() == 2, "--qrels 는 정확히 두 번 준다");
-            let a = Qrels::from_path(&qrels[0])?;
-            let b = Qrels::from_path(&qrels[1])?;
-            let found = merge::disagreements(&a, &b)?;
+        Command::Disagree { judged, qrels, out } => {
+            let inputs = load_judgments(
+                &judged,
+                &qrels,
+                2..=2,
+                "--judged(또는 --qrels)는 정확히 두 번 준다",
+            )?;
+            let (a, b) = (&inputs[0], &inputs[1]);
+            if let (Some(ca), Some(cb)) = (&a.condition, &b.condition) {
+                judged::check_same_packets(ca, cb)?;
+            }
+            let found = merge::disagreements(&a.qrels, &b.qrels)?;
             write_file(&out, |file| merge::write_pairs(file, &found.split))?;
             println!(
                 "쌍 {} · 갈린 쌍 {} ({:.1}%) → {}",
@@ -251,19 +294,43 @@ fn main() -> Result<()> {
                 out.display()
             );
         }
-        Command::Median { qrels, out } => {
-            ensure!(
-                (2..=3).contains(&qrels.len()),
-                "--qrels 는 A·B 두 번, 셋째 판정이 있으면 세 번 준다"
-            );
-            let a = Qrels::from_path(&qrels[0])?;
-            let b = Qrels::from_path(&qrels[1])?;
-            let c = qrels
-                .get(2)
-                .map(|path| Qrels::from_path(path))
-                .transpose()?;
-            let merged = merge::median(&a, &b, c.as_ref())?;
+        Command::Median { judged, qrels, out } => {
+            let inputs = load_judgments(
+                &judged,
+                &qrels,
+                2..=3,
+                "--judged(또는 --qrels)는 A·B 두 번, 셋째 판정이 있으면 세 번 준다",
+            )?;
+            if let (Some(ca), Some(cb)) = (&inputs[0].condition, &inputs[1].condition) {
+                judged::check_same_packets(ca, cb)?;
+                if let Some(cc) = inputs.get(2).and_then(|c| c.condition.as_ref()) {
+                    judged::check_third(ca, cc)?;
+                }
+            }
+            let merged = merge::median(
+                &inputs[0].qrels,
+                &inputs[1].qrels,
+                inputs.get(2).map(|c| &c.qrels),
+            )?;
             write_file(&out, |file| merge::write_qrels(file, &merged.grades))?;
+            // 무엇을 합쳤는지: 입력 파일 sha256, 판정 폴더의 조건(모델 포함), 쌍 수.
+            let meta = json!({
+                "checked": !judged.is_empty(),
+                "inputs": inputs
+                    .iter()
+                    .zip(["A", "B", "C"])
+                    .map(|(input, role)| json!({
+                        "role": role,
+                        "qrels": input.qrels_path.display().to_string(),
+                        "sha256": input.qrels_sha256,
+                        "condition": input.condition,
+                    }))
+                    .collect::<Vec<_>>(),
+                "merged": merged,
+            });
+            let meta_out = meta_path(&out);
+            std::fs::write(&meta_out, serde_json::to_string_pretty(&meta)? + "\n")
+                .with_context(|| format!("{} 를 쓰지 못했다", meta_out.display()))?;
             println!(
                 "쌍 {} · A·B 같음 {} · 갈려 중앙값 {}(셋째 등급 {}) · 셋째 판정에 있었지만 A·B 가 같아 쓰지 않음 {} → {}",
                 merged.pairs,
