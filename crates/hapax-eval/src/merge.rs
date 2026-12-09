@@ -10,10 +10,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 
 use crate::trec::Qrels;
+
+/// 쌍이 하나도 없으면 멈춘다. 경로를 잘못 줬거나 판정이 쓰이기 전의 `all.qrels` 를 준 것이라, 그대로 두면
+/// "갈린 쌍 없음 → 셋째 판정 생략"으로 이어진다(PR #10 리뷰).
+fn not_empty(pairs: &Graded) -> Result<()> {
+    ensure!(
+        !pairs.is_empty(),
+        "판정 쌍이 0개다 — 빈 qrels 다(경로가 틀렸거나 판정이 아직 쓰이지 않았다)"
+    );
+    Ok(())
+}
 
 /// (qid, docid) → 등급. qid·docid 순으로 돈다.
 pub type Graded = BTreeMap<(String, String), i32>;
@@ -73,10 +83,11 @@ impl Disagreement {
     }
 }
 
-/// 두 판정에서 등급이 갈린 쌍을 고른다. 한쪽에만 있는 쌍이 있으면 오류다.
+/// 두 판정에서 등급이 갈린 쌍을 고른다. 한쪽에만 있는 쌍이 있거나 쌍이 하나도 없으면 오류다.
 pub fn disagreements(a: &Qrels, b: &Qrels) -> Result<Disagreement> {
     let (a, b) = (graded(a), graded(b));
     same_pairs(&a, &b)?;
+    not_empty(&a)?;
     let split = a
         .iter()
         .filter(|(key, grade)| b[*key] != **grade)
@@ -119,7 +130,7 @@ fn median3(a: i32, b: i32, c: i32) -> i32 {
 
 /// A·B 가 같은 쌍은 그 등급, 갈린 쌍은 A·B·C 의 중앙값.
 ///
-/// - A·B 의 쌍 집합이 다르면 오류다.
+/// - A·B 의 쌍 집합이 다르거나 쌍이 하나도 없으면 오류다.
 /// - 갈린 쌍이 있는데 C 가 없거나 C 에 그 쌍이 없으면 오류다.
 /// - C 에 A·B 에 없는 쌍이 있으면 오류다(다른 풀의 판정).
 /// - C 에 A·B 가 같은 쌍이 있어도 쓰지 않는다(`third_unused` 로 센다). 셋째 판정자가 갈린 쌍만 판정한다는 계획을
@@ -127,6 +138,7 @@ fn median3(a: i32, b: i32, c: i32) -> i32 {
 pub fn median(a: &Qrels, b: &Qrels, c: Option<&Qrels>) -> Result<Merged> {
     let (a, b) = (graded(a), graded(b));
     same_pairs(&a, &b)?;
+    not_empty(&a)?;
     let c = c.map(graded).unwrap_or_default();
     let outside: Vec<&(String, String)> = c.keys().filter(|key| !a.contains_key(*key)).collect();
     if let Some((qid, docid)) = outside.first() {
@@ -218,6 +230,17 @@ mod tests {
         let mut text = Vec::new();
         write_pairs(&mut text, &found.split).unwrap();
         assert_eq!(String::from_utf8(text).unwrap(), "q1\tb\nq1\tc\n");
+    }
+
+    #[test]
+    fn empty_judgments_are_errors() {
+        let empty = qrels("");
+        let error = disagreements(&empty, &empty).unwrap_err().to_string();
+        assert!(error.contains("판정 쌍이 0개다"), "{error}");
+        assert!(median(&empty, &empty, None).is_err());
+        // 갈린 쌍이 없는 것은 오류가 아니다(쌍이 있으면).
+        let one = qrels("q1 0 a 1\n");
+        assert!(disagreements(&one, &one).unwrap().split.is_empty());
     }
 
     #[test]
