@@ -72,7 +72,7 @@ hapax-bench notes-snapshot --corpus corpus.json                     # 노트를 
 hapax-bench notes-index    --corpus corpus.json --arm m
 hapax-bench notes-search   --corpus corpus.json --arm m --topics topics.tsv --out m.run
 hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.run \
-                  [--extra extra.tsv] [--needs needs.tsv] --out-dir packets   # 판정 풀·묶음
+                  [--extra extra.tsv] [--needs needs.tsv] [--excerpt v2] --out-dir packets   # 판정 풀·묶음
 hapax-bench judge --packets packets --model opus --out judgments/opus [--qid q1]   # LLM 판정 → qrels
 
 # 에이전트 과제 A/B — 작업 폴더(내보낸 트리)는 git 저장소 밖에 둔다
@@ -92,8 +92,10 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
 - **snapshot.** 노트 폴더는 계속 바뀐다. 색인·검색·풀은 `notes-snapshot` 이 뜬 snapshot(`$CACHE/notes/<이름>/snapshot.jsonl`)만 읽는다. 색인 조건의 말뭉치 fingerprint 는 이 snapshot 의 sha256 이다. 숨김 폴더·심볼릭 링크는 따라가지 않고, UTF-8 이 아닌 파일은 건너뛰며 그 수를 출력한다. 본문 앞 BOM 은 지운다.
 - **docid** 는 노트 상대 경로의 FNV-1a 64 해시(`n` + 16진수)다.
 - **풀**은 질의마다 run 들의 상위 `--depth`(기본 10)와 `--extra` 문서의 합집합이다. (시드, qid)로 섞어서 판정자는 어느 run 이 무엇을 냈는지 모른다.
-  - 본문은 `--max-chars`(기본 20,000자)까지 다 보인다. 더 긴 노트는 앞부분과, 그 뒤에서 질의 낱말이 나오는 곳 최대 3군데(앞뒤 400자)를 보인다. 낱말은 질의 어절 원문(두 글자 이상)의 부분 문자열로 찾는다.
-    - 한계: 이 방식은 `ws` 가 맞추는 표면형 자리를 찾는다. 어절에 조사가 붙어 있으면 본문의 어간만 있는 자리를 못 찾고, `m` 만 맞추는 다른 활용형 자리도 못 찾는다. 발췌는 문서 순서로 앞 3군데라 흔한 낱말이 자리를 다 차지할 수 있다. 낱말이 안 나오면 "그 뒤에는 질의 낱말이 없다"고 적는데, 원문 조각이 없다는 뜻일 뿐이다. 파일럿에서 이 규칙을 받은 쌍은 294쌍 중 10쌍이었다. 평가셋을 키우기 전에 낱말마다 첫 자리를 먼저 고르고 문구를 약하게 고친다(그때 풀을 새로 만든다).
+  - 본문은 `--max-chars`(기본 20,000자)까지 다 보인다. 더 긴 노트는 앞부분과, 그 뒤에서 질의 낱말이 나오는 곳 최대 3군데(앞뒤 400자)를 보인다. 낱말은 질의 어절 원문(두 글자 이상)의 부분 문자열로 찾는다. 이미 고른 발췌와 겹치는 자리는 건너뛰고, 발췌는 문서 순서로 보인다.
+    - `--excerpt`(기본 `v2`)가 자리를 고르는 규칙이다. `v2` 는 낱말마다 첫 자리를 먼저 고르고(질의 낱말 순서대로), 남은 자리를 문서 순서로 채운다. 못 찾으면 "그 뒤에서 질의 어절이 그대로 나오는 곳은 찾지 못했다"고 적는다. `v1` 은 문서 순서로 앞 3군데를 고르고 못 찾으면 "그 뒤에는 질의 낱말이 없다"고 적는다. 파일럿 공식 묶음을 바이트 그대로 다시 만들 때만 쓴다.
+    - 규칙은 `pool.json` 의 `excerpt` 에 남는다(이 칸이 없는 `pool.json` 이나 `pool.json` 이 없는 묶음은 `v1`). 판정은 `v1` 이 아닌 묶음이면 규칙 이름을 묶음 지문에 함께 해시한다. 긴 노트가 없는 묶음은 두 규칙의 바이트가 같아도, v1 묶음과 v2 묶음의 판정이 한 폴더에 섞이지 않는다. `v1` 묶음의 지문은 v2 전과 같다.
+    - 한계: 이 방식은 `ws` 가 맞추는 표면형 자리를 찾는다. 어절에 조사가 붙어 있으면 본문의 어간만 있는 자리를 못 찾고, `m` 만 맞추는 다른 활용형 자리도 못 찾는다. `v2` 에서도 낱말의 첫 자리가 이미 고른 발췌와 겹치면 건너뛴다. 그 자리가 발췌 밖(앞뒤 400–800자)이면 그 낱말은 보이지 않을 수 있다. 파일럿에서 긴 노트 규칙을 받은 쌍은 294쌍 중 10쌍이었다.
   - run 은 지금 snapshot 에서 나온 것이어야 한다. `notes-search` 가 run 옆에 쓰는 `<run>.cond.json`(snapshot fingerprint·검색 조건)으로 확인한다. 이 파일은 run 의 내용과는 묶여 있지 않아서, run 만 바꿔치기하면 잡지 못한다. 그래서 `pool.json` 에 run 마다 sha256 을 적어 둔다.
   - 질의·정보 요구 파일에 같은 qid 가 두 번 있거나, 추가 문서의 qid 가 질의에 없거나, 추가 문서가 snapshot 에 없으면 오류다.
 - **판정**은 묶음마다 새 context 의 `claude -p` 를 부른다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고(`--safe-mode --setting-sources ""`), effort 를 `--effort high` 로 못 박고, 도구 없이 부른다. 환경은 비우고 `ab-run` 과 같은 허용 목록(아래)만 넘기며 자동 업데이트를 끈다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)다. 답의 문서 집합이 풀과 다르면 다시 부른다.

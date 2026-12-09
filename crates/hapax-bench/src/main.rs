@@ -286,6 +286,9 @@ enum Command {
         /// 이 길이(문자)까지는 본문을 다 보인다. 더 길면 앞부분과 뒤쪽 발췌(질의 낱말 주변)를 보인다
         #[arg(long, default_value_t = 20_000)]
         max_chars: usize,
+        /// 긴 본문의 발췌 규칙. v2 는 낱말마다 첫 자리를 먼저 보인다. v1 은 파일럿 공식 묶음을 다시 만들 때만 쓴다
+        #[arg(long, value_enum, default_value_t = pool::Excerpt::V2)]
+        excerpt: pool::Excerpt,
         #[arg(long, default_value_t = 20_261_208)]
         seed: u64,
         /// 출력 폴더(비공개): pool.tsv 와 질의별 <qid>.md
@@ -1043,6 +1046,7 @@ fn main() -> Result<()> {
             extra,
             needs,
             max_chars,
+            excerpt,
             seed,
             out_dir,
         } => {
@@ -1125,12 +1129,14 @@ fn main() -> Result<()> {
                 None => HashMap::new(),
             };
             let (built, stats) = pool::build(&runs, &qids, depth, &extra_docs, seed);
-            pool::write(&out_dir, &built, &topics, &needs, &docs, max_chars)?;
+            pool::write(&out_dir, &built, &topics, &needs, &docs, max_chars, excerpt)?;
+            // `excerpt` 칸이 없는 pool.json 은 v2 전의 묶음이다(판정은 v1 로 읽는다).
             let meta = serde_json::json!({
                 "snapshot": notes.fingerprint,
                 "depth": depth,
                 "seed": seed,
                 "max_chars": max_chars,
+                "excerpt": excerpt.label(),
                 "excerpt_radius": pool::EXCERPT_RADIUS,
                 "max_excerpts": pool::MAX_EXCERPTS,
                 "runs": run_files,
@@ -1142,7 +1148,7 @@ fn main() -> Result<()> {
             )?;
             println!(
                 "{}",
-                serde_json::json!({ "pool": stats, "snapshot": notes.fingerprint })
+                serde_json::json!({ "pool": stats, "snapshot": notes.fingerprint, "excerpt": excerpt.label() })
             );
         }
         Command::CliLatency {
