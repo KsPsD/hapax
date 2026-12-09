@@ -544,7 +544,12 @@ fn same_condition(log: &QueryLog, expected: &QueryLog) -> std::result::Result<()
 }
 
 pub(crate) fn claude_version(claude: &Path) -> String {
-    Command::new(claude)
+    version_of(Command::new(claude))
+}
+
+/// `command` 에 `--version` 을 붙여 부른 출력. 실패하면 `?`.
+fn version_of(mut command: Command) -> String {
+    command
         .arg("--version")
         .output()
         .ok()
@@ -591,7 +596,10 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             .collect::<Result<_>>()?
     };
     fs::create_dir_all(options.out)?;
-    let cli_version = claude_version(&claude);
+    // 판 확인도 판정 호출과 같은 비운 환경으로 부른다(부모 환경이 판정자 실행 파일에 가지 않게).
+    let mut version = Command::new(&claude);
+    crate::ab::set_child_env(&mut version, options.env_pass, None, None)?;
+    let cli_version = version_of(version);
     // 판을 못 읽으면 실행 파일부터 잘못됐다. 판정 실패로 세지 않고 바로 멈춘다.
     ensure!(
         cli_version != "?",
@@ -1270,7 +1278,7 @@ printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"us
             &script,
             r##"#!/bin/sh
 d=$(dirname "$0")
-[ "$1" = "--version" ] && { echo "fake 1.0"; exit 0; }
+[ "$1" = "--version" ] && { env | sed 's/=.*//' | sort > "$d/version.env"; echo "fake 1.0"; exit 0; }
 input=$(cat)
 env | sed 's/=.*//' | sort > "$d/env.names"
 echo "${DISABLE_AUTOUPDATER:-unset}" > "$d/autoupdate"
@@ -1310,6 +1318,8 @@ printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"us
             names.lines().collect::<Vec<_>>(),
             ["DISABLE_AUTOUPDATER", "LANG", "PATH", "PWD"]
         );
+        // 판 확인(`--version`)도 같은 환경으로 부른다.
+        assert_eq!(fs::read_to_string(dir.join("version.env")).unwrap(), names);
         assert_eq!(fs::read_to_string(dir.join("autoupdate")).unwrap(), "1\n");
         let meta = |qid: &str| out.join(format!("{qid}.meta.json"));
         let q2_meta = fs::read_to_string(meta("q2")).unwrap();
