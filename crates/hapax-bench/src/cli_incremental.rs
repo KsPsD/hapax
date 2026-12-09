@@ -224,6 +224,18 @@ fn manifest_path(cache: &Path, arm: &str) -> PathBuf {
     cache.join(format!("manifest-{arm}.json"))
 }
 
+/// 두 캐시 폴더가 같은 곳인지 본다(있으면 canonicalize 해서, 없으면 경로 그대로).
+fn check_cache(cli: &Path, bench: &Path) -> Result<()> {
+    let norm = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    ensure!(
+        norm(cli) == norm(bench),
+        "bench 의 캐시({})가 hapax 가 쓰는 캐시({})와 다르다 — --cache 를 빼거나 HAPAX_CACHE 와 맞춘다",
+        bench.display(),
+        cli.display()
+    );
+    Ok(())
+}
+
 fn index_path(cache: &Path, arm: &str) -> PathBuf {
     cache.join(format!("index-{arm}.idx"))
 }
@@ -243,8 +255,16 @@ fn apply(root: &Path, files: &[String], edit: Edit, tag: &str, rng: &mut Rng) ->
     match edit {
         Edit::Modify(n) => {
             for (k, path) in pick(rng, files, n)?.iter().enumerate() {
-                let mut file = fs::OpenOptions::new().append(true).open(root.join(path))?;
-                write!(file, "\n\nhapax 증분 측정 낱말 {tag}x{k} 덧붙임\n")?;
+                // 제자리 append 가 아니라 새 파일 → rename 으로 바꾼다. 사본이 하드링크(`cp -al`·
+                // `rsync --link-dest`)로 만들어졌어도 원본 inode 는 그대로 남는다.
+                let target = root.join(path);
+                let mut bytes = fs::read(&target)?;
+                write!(bytes, "\n\nhapax 증분 측정 낱말 {tag}x{k} 덧붙임\n")?;
+                let mut tmp = target.clone().into_os_string();
+                tmp.push(".hapax-incr-tmp");
+                let tmp = PathBuf::from(tmp);
+                fs::write(&tmp, &bytes)?;
+                fs::rename(&tmp, &target)?;
             }
         }
         Edit::Add => {
@@ -382,6 +402,8 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         Ok(Corpus::load(options.corpus)?.root().to_path_buf())
     })?;
     let root = copy.as_path();
+    // bench 가 읽는 캐시가 `hapax` 가 실제로 쓰는 캐시와 다르면 병합·`--full` 바이트 비교가 늘 "같음"이 된다.
+    check_cache(&Corpus::load(options.corpus)?.dir, &options.cache)?;
     ensure!(!options.arms.is_empty() && options.trials > 0, "arm·trials");
     let mut rng = Rng(options.seed);
     let search = |arm: &str| -> Result<Run> {
@@ -570,6 +592,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// 하드링크 사본을 고쳐도 원본 파일은 바뀌지 않는다(제자리 쓰기가 아니라 rename).
+    #[test]
+    fn modify_breaks_hard_links() {
+        let dir = temp("hardlink");
+        let real = dir.join("real");
+        let copy = dir.join("copy");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&copy).unwrap();
+        fs::write(real.join("a.md"), "원본\n").unwrap();
+        fs::hard_link(real.join("a.md"), copy.join("a.md")).unwrap();
+        apply(
+            &copy,
+            &["a.md".to_owned()],
+            Edit::Modify(1),
+            "t",
+            &mut Rng(1),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(real.join("a.md")).unwrap(), "원본\n");
+        assert!(
+            fs::read_to_string(copy.join("a.md"))
+                .unwrap()
+                .contains("덧붙임")
+        );
+        assert!(!copy.join("a.md.hapax-incr-tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_must_be_the_one_hapax_uses() {
+        let dir = temp("cache");
+        let a = dir.join("a");
+        fs::create_dir_all(&a).unwrap();
+        assert!(check_cache(&a, &a).is_ok());
+        assert!(check_cache(&a, &dir.join("b")).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 표지 파일은 있기만 해서는 안 되고 사본 경로(canonicalize)를 담아야 한다.
