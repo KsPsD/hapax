@@ -6,7 +6,7 @@ hapax 검색 엔진의 핵심이다. 평문을 분석해 단일 파일 역색인
 |---|---|
 | `analysis` | 글 → 토큰 열(단어, 위치). `Arm::Ws`(tantivy `default` 와 같은 토큰 열), `Arm::M`(lindera ko-dic + Nori 기본값) |
 | `vbyte` | u32 VByte 부호화 |
-| `index` | 빌드(분석 → `HashMap` 누적 → 정렬 → `fst::Map` + VByte 포스팅·위치 → 파일 하나)와 읽기 |
+| `index` | 빌드(분석 → `HashMap` 누적 → 정렬 → `fst::Map` + VByte 포스팅·위치 → 파일 하나), 이전 색인과의 병합 빌드, 읽기 |
 | `search` | TAAT 전수 누적 BM25(k1·b 인자), 상위 k 힙 |
 | `oracle` | 압축·사전 없이 토큰 열에서 바로 세어 모든 문서를 채점하는 대조용 구현 |
 | `corpus` | 노트 말뭉치 설정(`CorpusConfig`)과 읽기 규칙: `.md` 걷기, 제외, BOM·제목 줄, 비밀처럼 보이는 줄 빼기, 경로 → docid. 벤치의 노트 평가와 `hapax` CLI 가 같이 쓴다 |
@@ -27,6 +27,32 @@ let hits = searcher.search(&analyzer.terms("검색")?, 10)?;
 
 MIRACL-ko 로 돌리는 명령은 [`hapax-bench`](../hapax-bench) 의 `core-index`·`core-search`·`core-oracle-check` 다.
 
+### 병합 빌드
+
+바뀐 문서만 분석하고 나머지는 이전 색인에서 옮긴다. 최종 문서 열을 `Doc` 으로 준다.
+
+```rust
+use hapax_core::index::{Builder, Doc};
+
+let previous = Index::open("x.idx".as_ref())?;
+let mut builder = Builder::new(&analyzer, 4)?.with_base(&previous, corpus_fingerprint)?;
+builder.add_docs(&[
+    Doc::Base(0),                          // 이전 docid 0 을 그대로(엄격히 늘어나는 순서로만)
+    Doc::New("d2", "새로 쓰거나 고친 글"),  // 분석한다
+])?;                                       // 이전 docid 1 은 주지 않았으니 지워진다
+builder.write("x.idx".as_ref())?;
+```
+
+- **결과는 같은 최종 열을 전체 빌드한 파일과 바이트가 같다**(I1). 말뭉치 fingerprint 는 바깥에서 준다(병합하는 쪽은 옮긴
+  문서의 글을 모르므로 기본 정의 — 글의 sha256 — 를 계산할 수 없다). 전체 빌드도 `with_corpus_fingerprint` 로 같은 값을
+  주면 된다. `tests/merge.rs` 가 무작위 편집 열(추가·수정·삭제, 단어가 생기고 사라지는 수정)과 경계(모두 삭제, 빈 이전
+  색인, 모두 수정, 첫·마지막 문서, 위치가 많은 긴 문서)에서 스레드 1·3 으로 바이트를 견준다.
+- 단어마다 사전 순서로 이전 사전을 흘려 읽으며 새 단어와 합친다. 이전 포스팅은 단어 하나씩만 디코딩한다. 새 포스팅이 없고
+  빠진 문서도 없는 단어는 위치 블록을 통째로 옮기고 문서 블록만 새 docid 로 다시 부호화한다.
+- 이전 색인이 깨졌는지는 통째로 옮긴 위치 블록의 값 개수 = Σ tf, 사전 오프셋의 순서, 문서마다 Σ tf = dl 로 본다. 어긋나면
+  오류다(`check_invariants` 만큼 다 보지는 않는다 — 체크섬이 맞는 남의 파일을 믿지 않는 것은 같다).
+- 이전 색인과 arm·분석 fingerprint 가 다르면 거부한다. 형식 판은 그대로다(파일 형식이 바뀌지 않는다).
+
 ## 분석
 
 - **ws** 는 tantivy 0.27 `default`(`SimpleTokenizer` → `RemoveLongFilter::limit(40)` → `LowerCaser`)와 (단어, 위치) 열이 같다.
@@ -44,7 +70,8 @@ MIRACL-ko 로 돌리는 명령은 [`hapax-bench`](../hapax-bench) 의 `core-inde
 
 ```text
 헤더 208 B   magic · 체크섬(sha256, 이 칸만 빼고 파일 전체) · 형식 판 · arm · 분석 fingerprint
-             · 말뭉치 fingerprint(입력 (id, 글) 열의 sha256) · N · 단어 수 · 총 토큰 수 · 구역 표
+             · 말뭉치 fingerprint(기본은 입력 (id, 글) 열의 sha256, 바깥 값을 줄 수 있다) · N · 단어 수
+             · 총 토큰 수 · 구역 표
 사전         fst::Map: 단어 → 포스팅 항목 오프셋
 포스팅       단어마다: VByte df · VByte 문서 블록 길이 · 문서 블록 · 위치 블록
                문서 블록: VByte(docid 간격 << 1 | tf==1) [+ VByte tf]
