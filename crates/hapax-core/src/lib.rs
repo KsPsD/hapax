@@ -7,6 +7,7 @@
 //! - [`index`]: 단일 파일 역색인(fst 사전 + VByte 포스팅·위치 + 정확한 문서 길이)의 빌드와 읽기.
 //! - [`search`]: TAAT 전수 누적 BM25 와 상위 k 선택.
 //! - [`oracle`]: 압축·사전 없이 토큰 열에서 바로 채점하는 대조용 구현.
+//! - [`fusion`]: 팔별 상위 목록을 질의 때 합치는 RRF(Σ 1/(k + rank)).
 //!
 //! ```no_run
 //! use hapax_core::analysis::{Analyzer, Arm};
@@ -26,6 +27,7 @@
 
 pub mod analysis;
 pub mod corpus;
+pub mod fusion;
 pub mod index;
 pub mod oracle;
 pub mod search;
