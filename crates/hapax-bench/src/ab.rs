@@ -1389,8 +1389,10 @@ pub struct RunScore {
     pub wall_secs: f64,
     /// 명목 비용(결과 줄이 없으면 None).
     pub cost_usd: Option<f64>,
-    /// 실행 기록의 init 구성 지문.
+    /// 출력의 init 줄 구성 지문(init 이 없으면 빈 문자열). 조건 기록에 없는 옛 실행도 출력에서 다시 잰다.
     pub init_profile: String,
+    /// init 줄의 플러그인 이름.
+    pub plugins: Vec<String>,
 }
 
 fn usage_input(usage: &Value) -> u64 {
@@ -1554,7 +1556,16 @@ pub fn score_run(
         other_bash,
         wall_secs: log.wall_secs,
         cost_usd,
-        init_profile: log.init_profile.clone(),
+        init_profile: transcript
+            .init
+            .as_ref()
+            .map(init_profile)
+            .unwrap_or_default(),
+        plugins: transcript
+            .init
+            .as_ref()
+            .map(plugin_names)
+            .unwrap_or_default(),
     }
 }
 
@@ -2022,11 +2033,8 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
                 .entry(s.init_profile.clone())
                 .or_insert(0) += 1;
         }
-        for log in logs.iter().filter(|log| log.tools == tools) {
-            *summary
-                .plugin_sets
-                .entry(log.plugins.join(","))
-                .or_insert(0) += 1;
+        for s in &runs {
+            *summary.plugin_sets.entry(s.plugins.join(",")).or_insert(0) += 1;
         }
         arms.insert(tools.name().to_owned(), summary);
     }
@@ -2673,6 +2681,9 @@ echo "$result"
             (Some(1.0), Some(1.0), Some(1.0), 1)
         );
         assert_eq!(score.answer_format, "strict");
+        // 조건 기록("i")이 아니라 출력의 init 줄에서 잰다.
+        assert_eq!(score.init_profile, init_profile(init));
+        assert_eq!(score.plugins, ["p"]);
         // 결과 줄 합계를 쓴다. 턴 합(같은 메시지 id 는 한 번)은 대조용으로 따로 둔다.
         assert_eq!((score.input_tokens, score.output_tokens), (380, Some(36)));
         assert_eq!(score.turn_input_tokens, 110 + 133 + 137);
