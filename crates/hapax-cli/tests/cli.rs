@@ -1666,11 +1666,26 @@ fn old_manifest_format_forces_a_full_rebuild() {
     let out = f.run(&["search", "rust", "--corpus", "t", "--refresh", "never"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("형식 판 1"));
+    // status 는 "색인 없음" 대신 쓸 수 없는 까닭을 보인다.
+    let human = String::from_utf8(f.ok(&["status", "--corpus", "t"]).stdout).unwrap();
+    assert!(
+        human.contains("ws: 쓸 수 없음: manifest 를 쓸 수 없다"),
+        "{human}"
+    );
+    assert!(human.contains("형식 판 1"), "{human}");
+    assert!(human.contains("m: 색인 없음"), "{human}");
     let r = f.search("rust", &[]);
     assert_eq!(r["refresh_kind"], "full");
     assert_eq!(f.manifest("ws")["format"], 2);
     f.write("rust.md", "바뀐 rust\n");
     assert_eq!(f.search("rust", &[])["refresh_kind"], "merge");
+    // 색인 파일만 남고 manifest 가 없어도 "색인 없음"이 아니라 그 까닭을 보인다.
+    fs::remove_file(&path).unwrap();
+    let human = String::from_utf8(f.ok(&["status", "--corpus", "t"]).stdout).unwrap();
+    assert!(
+        human.contains("ws: 쓸 수 없음: manifest 가 없다(색인 파일만 있다)"),
+        "{human}"
+    );
 }
 
 /// 이전 색인 본문이 깨졌으면(헤더 체크섬 칸은 manifest 와 짝이라 쓸 수 있어 보인다) 병합이 실패하고 같은 잠금 아래서

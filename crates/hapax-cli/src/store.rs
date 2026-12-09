@@ -240,7 +240,11 @@ fn inspect(corpus: &Corpus, arm: Arm, analysis: &str, scan: &Scan) -> (Check, Op
     let loaded = match Manifest::load(&corpus.manifest_path(arm)) {
         Ok(Some(loaded)) => loaded,
         Ok(None) => {
-            check.missing = Some("색인이 없다".to_owned());
+            check.missing = Some(if corpus.index_path(arm).exists() {
+                "manifest 가 없다(색인 파일만 있다)".to_owned()
+            } else {
+                "색인이 없다".to_owned()
+            });
             return (check, None);
         }
         Err(e) => {

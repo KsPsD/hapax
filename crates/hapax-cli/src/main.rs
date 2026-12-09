@@ -276,10 +276,12 @@ fn run() -> Result<()> {
             } else {
                 println!("{}: 지금 .md 후보 {}", corpus.name, current.files.len());
                 for s in &arms {
-                    let state = if !s.index {
-                        "색인 없음".to_owned()
-                    } else if let Some(problem) = &s.problem {
+                    // 색인 파일이나 manifest 가 있는데 쓸 수 없으면(형식 판이 다르다 등) "색인 없음" 대신 그 까닭을 보인다.
+                    let present = s.index_bytes.is_some() || s.snapshot.is_some();
+                    let state = if let Some(problem) = s.problem.as_ref().filter(|_| present) {
                         format!("쓸 수 없음: {problem}")
+                    } else if !s.index {
+                        "색인 없음".to_owned()
                     } else if s.fresh {
                         "최신".to_owned()
                     } else {
