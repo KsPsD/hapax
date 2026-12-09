@@ -721,15 +721,17 @@ mod tests {
         assert_eq!(make_t(&only, &ws(), &t).unwrap(), Snippet::empty());
     }
 
-    /// 문맥으로 잡는 비밀 줄(라벨 아래 값, 펜스 안 값, URL 인코딩 Bearer, 따옴표 값)은 창에도 헤딩에도 없다.
-    /// 값은 합성이다.
+    /// 문맥으로 잡는 비밀 줄(라벨 아래 값, 펜스 안 값, URL 인코딩 Bearer, 따옴표 값, 문장 안 무작위 값)은
+    /// 창에도 헤딩에도 없다. 값은 합성이다(무작위 값은 고정 시드).
     #[test]
     fn context_secret_lines_never_appear() {
         let value = "qwertzuiopasdfghjklyxcvbnm";
-        let mixed = "Q9xV2mK7pL4tR8wZ3nB6yH1c";
+        let mixed = crate::secret::test_value(1, 24);
+        let mixed = mixed.as_str();
         let text = format!(
-            "# 접속\nrust 앞\nAPI token:\n{value}\nrust 뒤\n설정:\n\n```\n{value}\n```\n\
-             rust curl -H Authorization%3A%20Bearer%20{mixed}\n\"{mixed}\"\n## {mixed}\nrust 끝\n"
+            "# 접속\nrust 앞\nAPI token:\n{value}\nrust 뒤\n접속 토큰:\n\n```\n{value}\n```\n\
+             rust curl -H Authorization%3A%20Bearer%20{mixed}\n\"{mixed}\"\n## {mixed}\n\
+             rust 문장 안 {mixed} 값\nrust 끝\n"
         );
         let t = terms(&[("rust", 1.0), ("token", 3.0)]);
         let s = make_t(&text, &ws(), &t).unwrap();
@@ -828,10 +830,10 @@ mod tests {
         // 펜스 안은 헤딩이 아니다.
         assert!(path_at("```\n가짜\n===\n```\n본문", 5).is_empty());
         // 비밀 글 줄
-        let text = "Q9xV2mK7pL4tR8wZ3nB6yH1c\n===\n본문";
-        let lines = lines(text);
-        let secret = secret_lines(text, "t", &lines);
-        assert!(heading_path(text, &lines, &secret, 2).is_empty());
+        let text = format!("{}\n===\n본문", crate::secret::test_value(2, 24));
+        let lines = lines(&text);
+        let secret = secret_lines(&text, "t", &lines);
+        assert!(heading_path(&text, &lines, &secret, 2).is_empty());
     }
 
     #[test]

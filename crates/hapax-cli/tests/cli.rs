@@ -758,22 +758,51 @@ fn secret_lines_never_reach_the_output() {
     }
 }
 
-/// 문맥으로 잡는 비밀(라벨 아래 값, 펜스 안 값, URL 인코딩 Bearer, 따옴표 값)은 색인에도 출력에도 없다.
-/// 값으로 질의해도 hit 가 없고, 모든 문서를 맞히는 질의의 snippet·헤딩 경로에도 값이 없다. 값은 합성이다.
+/// 테스트 값: 고정 시드 splitmix64 로 만든 영숫자 `len` 자. 무작위 조각 규칙을 만족할 때까지 시드를 올린다.
+/// 실제 비밀처럼 보이는 상수를 소스에 두지 않으려는 것이다.
+fn random_value(seed: u64, len: usize) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    (seed..)
+        .map(|s| {
+            let mut state = s;
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    z ^= z >> 31;
+                    char::from(ALPHABET[(z % 62) as usize])
+                })
+                .collect::<String>()
+        })
+        .find(|v| hapax_cli::secret::random_pieces(v) == 1)
+        .unwrap()
+}
+
+/// 비밀 줄(판 3)은 색인에도 출력에도 없다. 값으로 질의해도, 그 줄의 다른 낱말로 질의해도 hit 가 없고, 모든 문서를
+/// 맞히는 질의의 snippet·헤딩 경로에도 값이 없다. 앞의 넷(라벨 아래 값, 펜스 안 값, URL 인코딩 Bearer, 따옴표 값)과
+/// 새 넷(한 줄의 클라이언트 시크릿 둘, 웹훅 경로의 무작위 조각, 문장 안 무작위 값, `AWS_SECRET_ACCESS_KEY=`)이다.
 #[test]
-fn context_secrets_are_neither_indexed_nor_shown() {
+fn secret_lines_are_neither_indexed_nor_shown() {
     let f = Fixture::new();
+    // 윗줄 라벨로만 걸리는 값(숫자·대문자 없음)
     let label_value = "qwertzuiopasdfghjklyxcvbnm";
     let fence_value = "mnbvcxylkjhgfdsapoiuztrewq";
-    let bearer_value = "Q9xV2mK7pL4tR8wZ3nB6yH1c";
-    let quoted_value = "Z8yX7wV6uT5sR4qP3oN2mL1k";
+    let bearer_value = random_value(11, 24);
+    let quoted_value = random_value(12, 24);
+    let client_id = random_value(13, 34);
+    let client_secret = random_value(14, 50);
+    let hook_value = random_value(15, 24);
+    let inline_value = random_value(16, 40);
+    let aws_value = random_value(17, 40);
     f.write(
         "label.md",
         format!("# 접속\n공통 rust\nAPI token:\n{label_value}\n다음 rust 줄\n"),
     );
     f.write(
         "fence.md",
-        format!("설정:\n\n```\n{fence_value}\n```\nrust 공통 끝\n"),
+        format!("접속 토큰:\n\n```\n{fence_value}\n```\nrust 공통 끝\n"),
     );
     f.write(
         "bearer.md",
@@ -783,15 +812,57 @@ fn context_secrets_are_neither_indexed_nor_shown() {
         "quoted.md",
         format!("## \"{quoted_value}\"\nrust 공통 따옴표\n"),
     );
-    let values = [label_value, fence_value, bearer_value, quoted_value];
+    f.write(
+        "client.md",
+        format!("rust 공통 앱 설정\n클라이언트 시크릿 ID {client_id} 클라이언트 시크릿 {client_secret}\n"),
+    );
+    f.write(
+        "hook.md",
+        format!(
+            "rust 공통 알림\nSlack 웹훅 https://hooks.example.com/services/T0AAAAAAA/B0BBBBBBB/{hook_value}\n"
+        ),
+    );
+    f.write(
+        "inline.md",
+        format!("rust 공통 메모\n어제 받은 값 {inline_value} 을 넣어 두었다\n"),
+    );
+    f.write(
+        "aws.md",
+        format!("rust 공통 환경\nAWS_SECRET_ACCESS_KEY={aws_value}\n"),
+    );
+    let values = [
+        label_value,
+        fence_value,
+        &bearer_value,
+        &quoted_value,
+        &client_id,
+        &client_secret,
+        &hook_value,
+        &inline_value,
+        &aws_value,
+    ];
     for arm in ["ws", "m"] {
         for value in values {
-            let r = f.search(value, &["--arm", arm]);
-            assert!(r["hits"].as_array().unwrap().is_empty(), "{arm}: {r}");
+            // ws 는 40바이트 이상 낱말을 버리므로 긴 값은 질의가 단어 없음 오류로 끝난다. 그것도 못 찾는 것이다.
+            let out = f.run(&["search", value, "--corpus", "t", "--json", "--arm", arm]);
+            if out.status.success() {
+                let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert!(r["hits"].as_array().unwrap().is_empty(), "{arm}: {r}");
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("단어가 남지 않는다"),
+                    "{arm}"
+                );
+            }
         }
         // 줄의 다른 낱말로도 그 줄은 찾을 수 없다.
-        let r = f.search("authorization", &["--arm", arm]);
-        assert!(r["hits"].as_array().unwrap().is_empty(), "{arm}: {r}");
+        for word in ["authorization", "클라이언트", "hooks", "어제"] {
+            let r = f.search(word, &["--arm", arm]);
+            assert!(
+                r["hits"].as_array().unwrap().is_empty(),
+                "{arm} {word}: {r}"
+            );
+        }
         let out = f.ok(&[
             "search",
             "rust 공통",
@@ -804,7 +875,7 @@ fn context_secrets_are_neither_indexed_nor_shown() {
         ]);
         let text = String::from_utf8(out.stdout).unwrap();
         let r: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(r["hits"].as_array().unwrap().len(), 4, "{arm}");
+        assert_eq!(r["hits"].as_array().unwrap().len(), 8, "{arm}");
         let human = String::from_utf8(
             f.ok(&["search", "rust 공통", "--corpus", "t", "--arm", arm])
                 .stdout,
@@ -814,8 +885,74 @@ fn context_secrets_are_neither_indexed_nor_shown() {
             assert!(!text.contains(value), "{arm}: {text}");
             assert!(!human.contains(value), "{arm}");
         }
-        assert_eq!(f.manifest(arm)["counts"]["redacted_lines"], 0);
-        assert_eq!(f.manifest(arm)["counts"]["redacted_lines_extra"], 4);
+        // core 는 `AWS_SECRET_ACCESS_KEY=` 줄만 잡는다(열쇠 낱말 secret·access_key). 나머지 일곱은 CLI 판정이다.
+        assert_eq!(f.manifest(arm)["counts"]["redacted_lines"], 1);
+        assert_eq!(f.manifest(arm)["counts"]["redacted_lines_extra"], 7);
+    }
+}
+
+/// 비밀이 아닌 경로·URL·파일 이름·커밋 해시 줄은 색인되고 snippet 에도 나온다. `tokenizer` 는 열쇠 낱말
+/// `token` 이 아니므로 그 아래의 경로 줄도 남는다.
+#[test]
+fn paths_urls_names_and_hashes_are_kept() {
+    let f = Fixture::new();
+    let hash = "1a695b5c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a";
+    let cases = [
+        (
+            "path.md",
+            "절대 경로\n/home/u/proj/crates/hapax-core/src/analysis.rs\n",
+            "analysis",
+            "/home/u/proj/crates/hapax-core/src/analysis.rs",
+        ),
+        (
+            "url.md",
+            "PR 주소\nhttps://github.com/org/repo/pull/123\n",
+            "github",
+            "https://github.com/org/repo/pull/123",
+        ),
+        (
+            "name.md",
+            "리뷰 노트 파일\n2026-12-09-W2-cli-review-notes.md\n",
+            "review",
+            "2026-12-09-W2-cli-review-notes.md",
+        ),
+        (
+            "tokenizer.md",
+            "tokenizer 를 바꾼 파일\ncrates/hapax-core/src/lexicon.rs\n",
+            "lexicon",
+            "crates/hapax-core/src/lexicon.rs",
+        ),
+        // ws 는 40바이트 이상 낱말을 버리므로 해시로는 찾지 않고 윗줄 낱말로 찾는다. 해시 줄이 색인 글에 남았는지는
+        // 아래 `redacted_lines_extra` 가 0 인 것으로 본다.
+        (
+            "hash.md",
+            "고친 커밋 메모\n1a695b5c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a\n",
+            "메모",
+            hash,
+        ),
+    ];
+    for (file, body, _, _) in cases {
+        f.write(file, body);
+    }
+    for arm in ["ws", "m"] {
+        for (file, _, query, line) in cases {
+            let r = f.search(query, &["--arm", arm]);
+            let hit = r["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["path"].as_str().unwrap().ends_with(file))
+                .unwrap_or_else(|| panic!("{arm} {query}: {r}"));
+            assert!(
+                hit["snippet"].as_str().unwrap().contains(line),
+                "{arm} {query}: {hit}"
+            );
+        }
+        assert_eq!(
+            f.manifest(arm)["counts"]["redacted_lines_extra"],
+            0,
+            "{arm}"
+        );
     }
 }
 

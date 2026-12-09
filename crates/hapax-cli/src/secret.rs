@@ -9,98 +9,264 @@
 //!
 //! 세 곳 모두 같은 줄 목록(파일 이름 한 줄 + 본문 줄)에서 판정한다. 그래서 문맥이 어긋나지 않는다. 파일 이름 줄
 //! 자체에는 core 판정만 건다. 이름은 hit 의 `path` 로 어차피 나가므로 색인에서 빼도 막는 것이 없고, 이름으로 찾지
-//! 못하게 될 뿐이다(긴 날짜·번호가 붙은 이름은 맨 값 규칙에 걸린다). 문맥(라벨)으로는 그대로 쓴다.
+//! 못하게 될 뿐이다. 문맥(라벨)으로는 그대로 쓴다.
 //!
-//! # 규칙
+//! # 토큰·조각·값
 //!
-//! 줄 `i` 는 다음 가운데 하나면 비밀이다. 연속 토큰은 ASCII 영숫자·`_-+/=.%` 가 이어진 것이다(`%` 는 URL 인코딩 값).
+//! - **토큰**: ASCII 영숫자와 `_-+/=.%` 가 이어진 것(`%` 는 URL 인코딩 값). ASCII 가 아닌 글자는 토큰을 끊는다.
+//! - **조각**: 토큰을 `/`·`=` 로 다시 자른 것. `?`·`&`·`#`·`:` 는 토큰 글자가 아니라 이미 토큰을 끊는다.
+//! - **경로 꼴 토큰**: `/`·`./`·`../` 로 시작하거나 `://` 를 담은 토큰. `~`·`:` 가 토큰 글자가 아니므로
+//!   `~/a` 와 `https://a` 의 토큰은 각각 `/a`·`//a` 이고 `/` 로 시작한다.
+//! - **값**: 경로 꼴 토큰은 조각마다, 아닌 토큰은 토큰 전체다. base64 값은 `/`·`=` 를 담으므로 조각으로 자르면
+//!   짧아져 놓친다. 경로·URL 은 조각으로 봐야 무작위 조각(웹훅 경로 끝 등)만 골라낼 수 있다.
+//! - **전환 비율**: 영숫자만 남겨 문자 부류(대문자·소문자·숫자)가 바뀌는 횟수를 `(영숫자 길이 − 1)` 로 나눈 것.
+//!   무작위 base64·키 값은 0.55–0.65, CamelCase 식별자·kebab 제목·날짜 붙은 파일 이름은 0.35 이하다.
+//! - **파일 이름 꼴**: `.` 뒤 영문자 1–5자로 끝난다.
+//!
+//! # 규칙(판 3)
+//!
+//! 줄 `i` 는 다음 가운데 하나면 비밀이다([`Rule`]).
 //!
 //! 1. core [`looks_secret`].
-//! 2. 같은 줄: 열쇠 낱말([`KEYS`])이 있고, 숫자와 영문자가 섞인 20자 이상 연속 토큰이 있다.
-//! 3. 맨 값 줄: 앞뒤 공백·따옴표·백틱을 뗀 줄 전체가 연속 토큰 하나이고, 20자 이상이며, 숫자와 영문자가 섞였다.
-//!    줄 머리의 마크다운 기호(`#`·`>`·목록 기호 `- `·`* `·`+ `)도 먼저 뗀다(헤딩이나 목록 항목인 값). 커밋 해시만
-//!    있는 줄도 여기에 걸린다.
-//! 4. 문맥: 위로 3줄 안에서 빈 줄·코드 펜스 줄을 건너뛴 가장 가까운 줄이 라벨(열쇠 낱말이 있거나 `:` 로 끝난다)이고,
-//!    이 줄에 20자 이상 연속 토큰이 있다. 숫자·영문자 혼합은 요구하지 않는다.
-//! 5. 고엔트로피 토큰: 32자 이상 연속 토큰이 줄(앞뒤 공백 제외)의 70% 이상을 차지하고, 문자 부류(대문자·소문자·
-//!    숫자·기호) 3개 이상이며, 글자당 Shannon 엔트로피가 3.5 bit 이상이다.
-//!
-//! 넉넉하게 잡는 쪽이다. 평범한 줄이 걸리면 그 줄이 snippet 과 색인에서 빠질 뿐이다.
+//! 2. 무작위 조각: 영숫자 24자 이상, 대문자·소문자·숫자가 다 있고, 전환 비율 0.45 이상인 조각이 있다. 경로 꼴이
+//!    아닌 토큰은 토큰 전체도 같은 기준으로 본다. 줄에서 차지하는 몫은 따지지 않는다.
+//! 3. 같은 줄 라벨: 열쇠 낱말([`has_key`])이 있고, 숫자와 영문자가 섞인 20자 이상 값이 있다. 파일 이름 꼴 값은 뺀다.
+//! 4. 맨 값 줄: 줄 머리의 마크다운 기호(`#`·`>`·`- `·`* `·`+ `)와 앞뒤 따옴표·백틱을 뗀 줄 전체가 경로 꼴이 아닌
+//!    토큰 하나이고, 20자 이상이며, 숫자와 영문자가 섞였고, 파일 이름 꼴이 아니다. 소문자 16진만으로 된 토큰
+//!    (커밋 해시 등)은 뺀다.
+//! 5. 윗줄 라벨: 위로 빈 줄·코드 펜스 줄을 2줄까지 건너뛴 가장 가까운 줄에 열쇠 낱말이 있고, 이 줄의 가장 긴 값이
+//!    20자 이상이며 줄의 공백 아닌 글자의 50% 이상이다. `:` 로 끝나는 것만으로는 라벨이 아니다.
 //!
 //! # 한계
 //!
-//! 줄 단위 판정이다. 여러 줄에 걸친 값(PEM 본문, 줄 바꿈된 JWT)과 라벨에서 3줄 넘게 떨어진 값은 못 잡는다.
-//! 파일 이름(hit 의 `path`)에 든 토큰은 막지 않는다.
+//! 줄 단위 판정이다. 다음은 못 잡는다.
+//!
+//! - 라벨 없는 소문자 16진 키(대소문자가 섞이지 않아 무작위 조각이 아니고, 맨 값 규칙도 16진은 뺀다).
+//! - 24자보다 짧은 무작위 값(라벨이 없을 때).
+//! - 여러 줄에 걸친 값(PEM 본문, 줄 바꿈된 JWT), 라벨에서 3줄 넘게 떨어진 값.
+//! - 파일 이름(hit 의 `path`)에 든 토큰.
 
 use std::path::Path;
 
 use hapax_core::corpus::{Filter, looks_secret};
 
 /// 이 판정의 판. 규칙을 바꾸면(결과가 달라지면) 올린다. manifest 에 적고, 다르면 색인이 낡았다고 본다.
-pub const SECRET_RULES_REVISION: u32 = 2;
+pub const SECRET_RULES_REVISION: u32 = 3;
 
-/// 열쇠 낱말(소문자). core 의 접두·낱말에 더해 `bearer`·`authorization`·`passphrase`·`private key`·
-/// `client key`·`키` 를 넣는다.
-pub const KEYS: [&str; 25] = [
-    "ghp_",
-    "gho_",
-    "github_pat_",
-    "xoxb-",
-    "xoxp-",
-    "sk-ant-",
-    "sk-proj-",
-    "akia",
-    "aiza",
+/// 영문 열쇠 낱말(소문자). 낱말 경계로 맞춘다: 앞뒤가 ASCII 영숫자가 아니어야 한다. `_`·`-` 는 띄어쓰기로 본다
+/// (`API_KEY`, `client-secret`, `CLIENT_ID`).
+pub const EN_KEYS: [&str; 17] = [
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
-    "api_key",
+    "api key",
     "apikey",
-    "access_key",
+    "access key",
     "credential",
-    "비밀번호",
-    "토큰",
+    "credentials",
     "bearer",
     "authorization",
-    "passphrase",
     "private key",
     "client key",
-    "키",
+    "client secret",
+    "client id",
+    "key",
 ];
 
-/// 문맥 규칙이 위로 보는 줄 수.
+/// 한국어 열쇠 낱말(영문 부분은 소문자). 부분 문자열로 맞춘다. `키` 하나는 [`has_key`] 가 따로 본다.
+pub const KO_KEYS: [&str; 16] = [
+    "비밀번호",
+    "비밀 키",
+    "비밀키",
+    "토큰",
+    "시크릿",
+    "인증키",
+    "인증 키",
+    "액세스 키",
+    "엑세스 키",
+    "클라이언트 키",
+    "클라이언트 id",
+    "개인 키",
+    "api 키",
+    "api키",
+    "앱 키",
+    "앱키",
+];
+
+/// 윗줄 라벨 규칙이 위로 보는 줄 수(빈 줄·펜스 줄을 2줄까지 건너뛴다).
 const CONTEXT_LINES: usize = 3;
+/// 같은 줄·맨 값·윗줄 라벨 규칙의 값 최소 길이.
+const VALUE_MIN: usize = 20;
+/// 무작위 조각의 영숫자 최소 길이.
+const RANDOM_MIN: usize = 24;
+/// 무작위 조각의 전환 비율 하한(%).
+const RANDOM_RATIO_PERCENT: usize = 45;
+/// 윗줄 라벨 규칙에서 값이 줄의 공백 아닌 글자에서 차지해야 하는 몫(%).
+const LABEL_SHARE_PERCENT: usize = 50;
+
+/// 줄이 비밀로 걸린 규칙(모듈 설명의 번호 순으로 본다).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    Core,
+    Random,
+    SameLine,
+    Bare,
+    Label,
+}
+
+/// 줄마다 비밀인가(문맥 포함).
+pub fn flags(lines: &[&str]) -> Vec<bool> {
+    (0..lines.len())
+        .map(|i| rule_at(lines, i).is_some())
+        .collect()
+}
+
+/// 줄 `i` 가 걸린 첫 규칙.
+pub fn rule_at(lines: &[&str], i: usize) -> Option<Rule> {
+    let line = lines[i];
+    if looks_secret(line) {
+        return Some(Rule::Core);
+    }
+    // 나머지 규칙은 모두 20자 이상 토큰이 있어야 한다. 대부분의 줄은 여기서 끝난다.
+    if !tokens(line).any(|t| t.len() >= VALUE_MIN) {
+        return None;
+    }
+    if random_pieces(line) > 0 {
+        return Some(Rule::Random);
+    }
+    if values(line).any(labeled_value) && has_key(line) {
+        return Some(Rule::SameLine);
+    }
+    if bare_value(line) {
+        return Some(Rule::Bare);
+    }
+    if label_value(line)
+        && lines[i.saturating_sub(CONTEXT_LINES)..i]
+            .iter()
+            .rev()
+            .find(|above| !skippable(above))
+            .is_some_and(|above| has_key(above))
+    {
+        return Some(Rule::Label);
+    }
+    None
+}
 
 fn token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"_-+/=.%".contains(&b)
 }
 
-/// 줄의 연속 토큰들(바이트 범위). ASCII 가 아닌 글자의 바이트는 모두 0x80 이상이라 연속을 끊는다.
-fn runs(line: &str) -> impl Iterator<Item = &str> {
+/// 줄의 토큰들. ASCII 가 아닌 글자는 토큰을 끊는다.
+fn tokens(line: &str) -> impl Iterator<Item = &str> {
     line.split(|c: char| !(c.is_ascii() && token_byte(c as u8)))
-        .filter(|run| !run.is_empty())
+        .filter(|t| !t.is_empty())
 }
 
-fn mixed(run: &str) -> bool {
-    let b = run.as_bytes();
+fn path_like(token: &str) -> bool {
+    token.starts_with('/')
+        || token.starts_with("./")
+        || token.starts_with("../")
+        || token.contains("://")
+}
+
+fn pieces(token: &str) -> impl Iterator<Item = &str> {
+    token.split(['/', '=']).filter(|p| !p.is_empty())
+}
+
+/// 규칙 3·4·5 의 값: 경로 꼴 토큰은 조각, 아닌 토큰은 토큰 전체.
+fn values(line: &str) -> impl Iterator<Item = &str> {
+    tokens(line).flat_map(|t| {
+        let path = path_like(t);
+        t.split(move |c| path && (c == '/' || c == '='))
+            .filter(|v| !v.is_empty())
+    })
+}
+
+/// 무작위 조각인가: 영숫자 24자 이상, 대·소문자·숫자가 다 있고, 전환 비율 0.45 이상.
+fn random(s: &str) -> bool {
+    let (mut n, mut changes, mut seen) = (0usize, 0usize, [false; 3]);
+    let mut previous = None;
+    for b in s.bytes() {
+        let class = if b.is_ascii_uppercase() {
+            0
+        } else if b.is_ascii_lowercase() {
+            1
+        } else if b.is_ascii_digit() {
+            2
+        } else {
+            continue;
+        };
+        seen[class] = true;
+        if previous.is_some_and(|p| p != class) {
+            changes += 1;
+        }
+        previous = Some(class);
+        n += 1;
+    }
+    n >= RANDOM_MIN && seen == [true; 3] && changes * 100 >= RANDOM_RATIO_PERCENT * (n - 1)
+}
+
+/// 줄에서 무작위 조각 규칙(규칙 2)을 만족하는 것의 개수. 토큰마다 무작위 조각 수를 세고, 무작위 조각이 없는데
+/// 경로 꼴이 아닌 토큰 전체가 무작위면 1로 센다. 0 이 아니면 그 줄은 비밀이다. 출력 검사에도 쓴다.
+pub fn random_pieces(line: &str) -> usize {
+    tokens(line)
+        .filter(|t| t.len() >= RANDOM_MIN)
+        .map(|t| {
+            let n = pieces(t).filter(|p| random(p)).count();
+            if n == 0 && !path_like(t) && random(t) {
+                1
+            } else {
+                n
+            }
+        })
+        .sum()
+}
+
+fn mixed(value: &str) -> bool {
+    let b = value.as_bytes();
     b.iter().any(u8::is_ascii_digit) && b.iter().any(u8::is_ascii_alphabetic)
 }
 
-fn has_key(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    KEYS.iter().any(|k| lower.contains(k))
+/// `.` 뒤 영문자 1–5자로 끝난다(`notes.md`, `analysis.rs`, `example.com`).
+fn file_name_like(value: &str) -> bool {
+    value.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (1..=5).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphabetic())
+    })
 }
 
-fn is_label(line: &str) -> bool {
-    let end = line.trim_end();
-    end.ends_with(':') || end.ends_with('：') || has_key(line)
+/// 같은 줄 라벨 규칙이 보는 값: 20자 이상, 숫자·영문자 혼합, 파일 이름 꼴이 아니다.
+fn labeled_value(value: &str) -> bool {
+    value.len() >= VALUE_MIN && mixed(value) && !file_name_like(value)
 }
 
-/// 문맥 규칙에서 건너뛰는 줄: 빈 줄과 코드 펜스 줄.
-fn skippable(line: &str) -> bool {
-    let t = line.trim();
-    t.is_empty() || t.starts_with("```") || t.starts_with("~~~")
+/// 열쇠 낱말이 있는가. 영문([`EN_KEYS`])은 낱말 경계, 한국어([`KO_KEYS`])는 부분 문자열, `키` 하나는 띄어쓰기로
+/// 자른 낱말 전체가 `키` 나 `키:` 일 때만 맞춘다(`키워드`·`스키마` 는 아니다).
+pub fn has_key(line: &str) -> bool {
+    let lower: String = line
+        .chars()
+        .map(|c| match c {
+            '_' | '-' => ' ',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect();
+    EN_KEYS.iter().any(|k| word_in(&lower, k))
+        || KO_KEYS.iter().any(|k| lower.contains(k))
+        || line.split_whitespace().any(|w| w == "키" || w == "키:")
+}
+
+/// `needle`(ASCII)이 앞뒤가 ASCII 영숫자가 아닌 자리에 있는가.
+fn word_in(hay: &str, needle: &str) -> bool {
+    let bytes = hay.as_bytes();
+    hay.match_indices(needle).any(|(at, _)| {
+        let before = at.checked_sub(1).map(|j| bytes[j]);
+        let after = bytes.get(at + needle.len()).copied();
+        !before.is_some_and(|b| b.is_ascii_alphanumeric())
+            && !after.is_some_and(|b| b.is_ascii_alphanumeric())
+    })
 }
 
 /// 줄 머리의 마크다운 기호(헤딩 `#`, 인용 `>`, 목록 `- `·`* `·`+ `)를 뗀다.
@@ -120,70 +286,35 @@ fn strip_block_markers(line: &str) -> &str {
     }
 }
 
+fn lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn bare_value(line: &str) -> bool {
     let value = strip_block_markers(line)
-        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .trim_matches(['"', '\'', '`'])
         .trim();
-    value.len() >= 20 && value.bytes().all(token_byte) && mixed(value)
+    value.len() >= VALUE_MIN
+        && value.bytes().all(token_byte)
+        && !path_like(value)
+        && mixed(value)
+        && !file_name_like(value)
+        && !lower_hex(value)
 }
 
-fn entropy_bits(run: &str) -> f64 {
-    let mut counts = [0u32; 128];
-    for b in run.bytes() {
-        counts[usize::from(b & 0x7f)] += 1;
-    }
-    let n = run.len() as f64;
-    counts
-        .iter()
-        .filter(|&&c| c > 0)
-        .map(|&c| {
-            let p = f64::from(c) / n;
-            -p * p.log2()
-        })
-        .sum()
+/// 윗줄 라벨 규칙의 값 조건: 가장 긴 값이 20자 이상이고 줄의 공백 아닌 글자의 50% 이상이다.
+fn label_value(line: &str) -> bool {
+    let longest = values(line).map(str::len).max().unwrap_or(0);
+    let visible = line.chars().filter(|c| !c.is_whitespace()).count();
+    longest >= VALUE_MIN && longest * 100 >= visible * LABEL_SHARE_PERCENT
 }
 
-fn high_entropy(line: &str, run: &str) -> bool {
-    let total = line.trim().chars().count();
-    if run.len() < 32 || run.len() * 10 < total * 7 {
-        return false;
-    }
-    let b = run.as_bytes();
-    let classes = [
-        b.iter().any(u8::is_ascii_uppercase),
-        b.iter().any(u8::is_ascii_lowercase),
-        b.iter().any(u8::is_ascii_digit),
-        b.iter().any(|c| !c.is_ascii_alphanumeric()),
-    ];
-    classes.iter().filter(|&&x| x).count() >= 3 && entropy_bits(run) >= 3.5
-}
-
-/// 줄마다 비밀인가(문맥 포함).
-pub fn flags(lines: &[&str]) -> Vec<bool> {
-    (0..lines.len()).map(|i| secret_at(lines, i)).collect()
-}
-
-fn secret_at(lines: &[&str], i: usize) -> bool {
-    let line = lines[i];
-    if looks_secret(line) {
-        return true;
-    }
-    // 나머지 규칙은 모두 20자 이상 연속 토큰이 있어야 한다.
-    let long: Vec<&str> = runs(line).filter(|run| run.len() >= 20).collect();
-    if long.is_empty() {
-        return false;
-    }
-    if long.iter().any(|run| mixed(run)) && has_key(line) {
-        return true;
-    }
-    if bare_value(line) || long.iter().any(|run| high_entropy(line, run)) {
-        return true;
-    }
-    lines[i.saturating_sub(CONTEXT_LINES)..i]
-        .iter()
-        .rev()
-        .find(|above| !skippable(above))
-        .is_some_and(|above| is_label(above))
+/// 윗줄 라벨 규칙에서 건너뛰는 줄: 빈 줄과 코드 펜스 줄.
+fn skippable(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty() || t.starts_with("```") || t.starts_with("~~~")
 }
 
 /// 파일 이름 줄(확장자 뺀 이름). core `note_text` 가 색인 글 앞에 붙이는 것과 같다.
@@ -222,6 +353,29 @@ pub fn index_text(filter: &Filter, file: &Path, body: &str) -> Option<(String, u
     Some((kept.join("\n"), core, extra))
 }
 
+/// 테스트 값: 고정 시드 splitmix64 로 만든 영숫자 `len` 자 가운데, 시드를 하나씩 올려 가며 처음으로 무작위 조각
+/// 규칙을 만족하는 것. 실제 비밀처럼 보이는 상수를 소스에 두지 않으려는 것이다.
+#[cfg(test)]
+pub(crate) fn test_value(seed: u64, len: usize) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    (seed..)
+        .map(|s| {
+            let mut state = s;
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    z ^= z >> 31;
+                    char::from(ALPHABET[(z % 62) as usize])
+                })
+                .collect::<String>()
+        })
+        .find(|v| random(v))
+        .expect("시드를 올리면 언젠가 맞는다")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,77 +384,277 @@ mod tests {
         flags(lines)[i]
     }
 
-    // 값은 모두 합성이다(어느 서비스의 실제 형식도 아니다).
-    const MIXED: &str = "Q9xV2mK7pL4tR8wZ3nB6yH1c";
+    fn rule(lines: &[&str], i: usize) -> Option<Rule> {
+        rule_at(lines, i)
+    }
+
+    /// 숫자 없는 소문자 값(윗줄 라벨로만 걸린다).
     const LETTERS: &str = "qwertzuiopasdfghjklyxcvbnm";
+    const HASH: &str = "1a695b5c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a";
 
     #[test]
-    fn core_rule_and_same_line_keys() {
-        assert!(at(&["password: Xy7pQ2rT9vW4zK8mN3bL"], 0));
-        assert!(at(&[&format!("Authorization: Bearer%20{MIXED}")], 0));
-        assert!(at(&[&format!("client key {MIXED}")], 0));
-        assert!(at(&[&format!("키 = {MIXED}")], 0));
-        assert!(!at(&["bearer 는 운반자라는 뜻이다"], 0));
-        assert!(!at(&["키보드 단축키를 정리한다"], 0));
+    fn tokens_pieces_and_values() {
+        let line = "a https://h.example.com/s/T0AA/B0BB/xyz?k=v&x=1#f ~/n/m.md ./r/s ../t/u w/x=y";
+        let toks: Vec<&str> = tokens(line).collect();
+        assert_eq!(
+            toks,
+            [
+                "a",
+                "https",
+                "//h.example.com/s/T0AA/B0BB/xyz",
+                "k=v",
+                "x=1",
+                "f",
+                "/n/m.md",
+                "./r/s",
+                "../t/u",
+                "w/x=y"
+            ]
+        );
+        let paths: Vec<bool> = toks.iter().map(|t| path_like(t)).collect();
+        assert_eq!(
+            paths,
+            [
+                false, false, true, false, false, false, true, true, true, false
+            ]
+        );
+        let vals: Vec<&str> = values(line).collect();
+        assert_eq!(
+            vals,
+            [
+                "a",
+                "https",
+                "h.example.com",
+                "s",
+                "T0AA",
+                "B0BB",
+                "xyz",
+                "k=v",
+                "x=1",
+                "f",
+                "n",
+                "m.md",
+                ".",
+                "r",
+                "s",
+                "..",
+                "t",
+                "u",
+                "w/x=y"
+            ]
+        );
+        assert!(file_name_like("analysis.rs") && file_name_like("2026-12-09-notes.md"));
+        assert!(
+            !file_name_like(".md") && !file_name_like("v2.10.3") && !file_name_like("a.json5x")
+        );
     }
 
     #[test]
-    fn bare_values() {
-        assert!(at(&[MIXED], 0));
-        assert!(at(&[&format!("  \"{MIXED}\"  ")], 0));
-        assert!(at(&[&format!("`{MIXED}`")], 0));
-        assert!(at(&[&format!("'{MIXED}'")], 0));
-        assert!(!at(&[LETTERS], 0), "숫자가 없으면 맨 값이 아니다");
-        assert!(!at(&["Q9xV2mK7pL4"], 0), "20자 미만");
-        assert!(!at(&[&format!("{MIXED} 를 보라")], 0), "줄 전체가 아니다");
-        // 헤딩·인용·목록 항목인 값
-        assert!(at(&[&format!("## {MIXED}")], 0));
-        assert!(at(&[&format!("> - `{MIXED}`")], 0));
-        assert!(!at(&["## 제목 Q9xV2mK7pL4tR8wZ3nB6yH1c 설명"], 0));
-        // 커밋 해시만 있는 줄도 맨 값이다(넉넉하게 잡는다).
-        assert!(at(&["1a695b5c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a"], 0));
+    fn transition_ratio_separates_random_from_names() {
+        for (seed, len) in [(1, 24), (2, 34), (3, 40), (4, 50)] {
+            let v = test_value(seed, len);
+            assert_eq!(v.len(), len);
+            assert!(random(&v));
+        }
+        for name in [
+            "TestHapaxCliIndexTextDropsFlaggedLines",
+            "2026-12-09-W2-cli-review-notes",
+            "Release-Notes-v2.10.3-Final-Draft-2026",
+            "ParseHTTPResponse2xxStatusCodes",
+            HASH,
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        ] {
+            assert!(!random(name), "{name}");
+        }
+        // 23자 무작위는 길이가 모자란다.
+        assert!(!random(&test_value(5, 24)[..23]));
     }
 
     #[test]
-    fn context_labels_reach_two_skipped_lines() {
-        assert!(at(&["API token:", LETTERS], 1));
-        assert!(at(&["접속 정보:", "", LETTERS], 2));
-        assert!(at(&["비밀번호", "```", LETTERS, "```"], 2));
-        assert!(at(&["설정 키", "", "```sh", LETTERS], 3));
-        // 라벨이 3줄 넘게 떨어지면 못 잡는다(한계).
-        assert!(!at(&["API token:", "", "", "", LETTERS], 4));
-        // 가장 가까운 줄만 본다.
-        assert!(!at(&["API token:", "평범한 줄", LETTERS], 2));
-        // 라벨 아래라도 20자 연속 토큰이 없으면 아니다.
-        assert!(!at(&["메모:", "짧은 값 abc123"], 1));
-        assert!(!at(&["", LETTERS], 1));
-        assert!(!at(&[LETTERS], 0));
+    fn random_pieces_rule() {
+        let v24 = test_value(1, 24);
+        let v40 = test_value(3, 40);
+        // 줄에서 차지하는 몫을 따지지 않는다: 문장 안 값 하나.
+        let line = format!("어제 받은 값 {v40} 을 넣어 두었고 설명은 이렇게 길게 이어진다");
+        assert_eq!(rule(&[&line], 0), Some(Rule::Random));
+        // 경로·URL 은 조각마다 본다: 웹훅 경로 끝의 무작위 조각.
+        let hook =
+            format!("Slack 웹훅 https://hooks.example.com/services/T0AAAAAAA/B0BBBBBBB/{v24}");
+        assert_eq!(random_pieces(&hook), 1);
+        assert_eq!(rule(&[&hook], 0), Some(Rule::Random));
+        // `/`·`+`·`=` 가 섞인 base64 는 조각이 짧아도 토큰 전체로 본다.
+        let b64 = format!("{}/{}/{}==", &v40[..12], &v40[12..26], &v40[26..]);
+        assert!(pieces(&b64).all(|p| !random(p)));
+        assert_eq!(random_pieces(&format!("값 {b64}")), 1);
+        // 경로 꼴 토큰은 전체를 보지 않는다.
+        assert_eq!(random_pieces(&format!("/{b64}")), 0);
+        // 한 줄에 둘.
+        let two = format!(
+            "클라이언트 시크릿 ID {} 클라이언트 시크릿 {}",
+            test_value(2, 34),
+            test_value(4, 50)
+        );
+        assert_eq!(random_pieces(&two), 2);
+        assert_eq!(rule(&[&two], 0), Some(Rule::Random));
     }
 
     #[test]
-    fn high_entropy_tokens() {
-        let token = "aZ3+bY4/cX5=dW6_eV7-fU8.gT9%hS0iR1jQ2kP";
-        assert!(at(&[token], 0));
-        assert!(at(&[&format!("값 {token}")], 0));
-        // 40자 hex(커밋 해시)는 부류가 둘이라 고엔트로피 규칙에는 걸리지 않는다.
-        let hash = "1a695b5c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a";
-        assert!(!high_entropy(hash, hash));
-        // 긴 토큰이 줄의 70% 에 못 미치면 아니다.
+    fn keys_match_words() {
+        for line in [
+            "password",
+            "API_KEY=x",
+            "export api-key",
+            "client-secret",
+            "CLIENT_ID",
+            "Authorization: Bearer x",
+            "the private key",
+            "access_key",
+            "AWS_SECRET_ACCESS_KEY",
+            "my credentials",
+            "token값",
+            "비밀번호",
+            "비밀 키",
+            "클라이언트 시크릿",
+            "클라이언트 ID 는",
+            "API키",
+            "앱 키",
+            "인증키 발급",
+            "액세스 키",
+            "엑세스 키",
+            "개인 키",
+            "키: 값",
+            "설정 키",
+            "접속 토큰:",
+        ] {
+            assert!(has_key(line), "{line}");
+        }
+        for line in [
+            "tokenizer",
+            "secretary",
+            "keyboard",
+            "monkey",
+            "keys",
+            "passwords",
+            "키워드",
+            "스키마",
+            "단축키를 정리한다",
+            "키보드",
+            "접속 정보:",
+        ] {
+            assert!(!has_key(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn same_line_labels() {
+        let mixed = "abc123def456ghi789jkl0mn";
+        // core 열쇠(`api_key` 등)가 든 줄은 core 가 먼저 잡는다. CLI 만의 열쇠로 시험한다.
+        assert_eq!(rule(&[&format!("API_KEY {mixed}")], 0), Some(Rule::Core));
+        assert_eq!(
+            rule(&[&format!("CLIENT-ID {mixed}")], 0),
+            Some(Rule::SameLine)
+        );
+        assert_eq!(rule(&[&format!("키 = {mixed}")], 0), Some(Rule::SameLine));
+        assert_eq!(
+            rule(
+                &[&format!("curl -H Authorization%3A%20Bearer%20{mixed}")],
+                0
+            ),
+            Some(Rule::SameLine)
+        );
+        // 파일 이름 꼴 값, 낱말 안의 열쇠, 숫자 없는 값은 아니다. (core 는 `token`·`secret` 을 부분 문자열로
+        // 보므로 core 열쇠가 아닌 `key` 로 시험한다.)
+        assert!(!at(&["key 파일은 hapax-core-2026-config.toml 에 있다"], 0));
+        assert!(!at(&[&format!("keyboard {mixed}")], 0));
+        assert!(!at(&["secret 은 qwertzuiopasdfghjklyxcvbnm 이다"], 0));
+        // 경로 꼴 토큰은 조각이 값이다: 조각이 20자 미만이면 아니다.
         assert!(!at(
-            &[&format!(
-                "이 줄은 설명이 길고 긴 문자열은 일부일 뿐이라 걸리지 않는다 {token}"
-            )],
+            &["key 경로 /home/u/proj/crates/hapax-core/src/analysis2.rs"],
             0
         ));
     }
 
     #[test]
-    fn ordinary_text_is_not_secret() {
+    fn bare_values() {
+        let mixed = "abc123def456ghi789jkl0mn";
+        assert_eq!(rule(&[mixed], 0), Some(Rule::Bare));
+        for line in [
+            format!("  \"{mixed}\"  "),
+            format!("`{mixed}`"),
+            format!("'{mixed}'"),
+            format!("## {mixed}"),
+            format!("> - `{mixed}`"),
+        ] {
+            assert_eq!(rule(&[&line], 0), Some(Rule::Bare), "{line}");
+        }
+        assert!(!at(&[LETTERS], 0), "숫자가 없으면 맨 값이 아니다");
+        assert!(!at(&["abc123def456ghi"], 0), "20자 미만");
+        assert!(!at(&[&format!("{mixed} 를 보라")], 0), "줄 전체가 아니다");
+        // 경로·URL·파일 이름·소문자 16진은 맨 값이 아니다.
+        for line in [
+            "/home/u/proj/crates/hapax-core/src/analysis.rs",
+            "https://github.com/org/repo/pull/123",
+            "2026-12-09-W2-cli-review-notes.md",
+            HASH,
+            &format!("- {HASH}"),
+        ] {
+            assert!(!at(&[line], 0), "{line}");
+        }
+    }
+
+    #[test]
+    fn above_line_labels() {
+        assert_eq!(rule(&["API token:", LETTERS], 1), Some(Rule::Label));
+        assert!(at(&["비밀번호", "```", LETTERS, "```"], 2));
+        assert!(at(&["설정 키", "", "```sh", LETTERS], 3));
+        assert!(at(&["접속 토큰:", "", "```", LETTERS, "```"], 3));
+        // `:` 로 끝나는 것만으로는 라벨이 아니다.
+        assert!(!at(&["접속 정보:", "", LETTERS], 2));
+        // 라벨이 3줄 넘게 떨어지면 못 잡는다(한계). 가장 가까운 줄만 본다.
+        assert!(!at(&["API token:", "", "", "", LETTERS], 4));
+        assert!(!at(&["API token:", "평범한 줄", LETTERS], 2));
+        // 값이 줄의 절반에 못 미치면 아니다.
+        assert!(!at(
+            &[
+                "API token:",
+                &format!(
+                    "값은 {LETTERS} 이고 뒤에 설명이 정말로 길게 붙어 있어서 이 줄의 절반을 넘지 못한다"
+                )
+            ],
+            1
+        ));
+        // 낱말 안의 열쇠는 라벨이 아니다. 경로 꼴 토큰은 조각이 값이라 짧다.
+        assert!(!at(
+            &["tokenizer 를 바꾼 파일", "crates/hapax-core/src/lexicon.rs"],
+            1
+        ));
+        assert!(at(
+            &["token 을 바꾼 파일", "crates/hapax-core/src/lexicon.rs"],
+            1
+        ));
+        assert!(!at(
+            &[
+                "API token:",
+                "/home/u/proj/crates/hapax-core/src/analysis.rs"
+            ],
+            1
+        ));
+        assert!(!at(&["메모:", "짧은 값 abc123"], 1));
+        assert!(!at(&["", LETTERS], 1));
+    }
+
+    #[test]
+    fn ordinary_lines_are_kept() {
         for line in [
             "# 제목",
             "토큰 수를 세는 방법은 BM25 문서에 있다",
-            "커밋 1a695b5c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a 를 보라",
+            &format!("커밋 {HASH} 를 보라"),
+            HASH,
             "https://example.com/path 에 있다",
+            "/home/u/proj/crates/hapax-core/src/analysis.rs",
+            "https://github.com/org/repo/pull/123",
+            "2026-12-09-W2-cli-review-notes.md",
+            "- [TestHapaxCliIndexTextDropsFlaggedLines](src/secret.rs)",
             "",
         ] {
             assert!(!at(&[line], 0), "{line}");
@@ -316,8 +670,8 @@ mod tests {
             exclude_if_contains: vec!["acme".into()],
         };
         let filter = Filter::new(&config);
-        let body =
-            format!("\u{feff}앞 줄\npassword: Xy7pQ2rT9vW4zK8mN3bL\nAPI token:\n{LETTERS}\n뒷 줄");
+        let password = format!("password: {}", test_value(7, 24));
+        let body = format!("\u{feff}앞 줄\n{password}\nAPI token:\n{LETTERS}\n뒷 줄");
         let (text, core, extra) = index_text(&filter, Path::new("/r/a/메모.md"), &body).unwrap();
         assert_eq!(text, "메모\n앞 줄\nAPI token:\n뒷 줄");
         assert_eq!((core, extra), (1, 1));
@@ -327,7 +681,7 @@ mod tests {
         // 이 판정에 더 걸리는 줄이 없으면 core `note_text` 와 같다.
         for body in [
             "\u{feff}첫 줄\r\n둘째 줄\r\n",
-            "앞\npassword: Xy7pQ2rT9vW4zK8mN3bL\n뒤",
+            &format!("앞\n{password}\n뒤"),
             "",
             "\n\n",
         ] {
@@ -341,22 +695,18 @@ mod tests {
         // 파일 이름 줄도 문맥이 된다: 이름이 라벨이면 첫 본문 줄의 값이 빠진다.
         let (text, _, extra) = index_text(&filter, Path::new("/r/api token.md"), LETTERS).unwrap();
         assert_eq!((text.as_str(), extra), ("api token", 1));
-        // 파일 이름 줄 자체는 이 판정으로 빼지 않는다(맨 값·고엔트로피 꼴의 이름). core 판정은 건다.
+        // 파일 이름 줄 자체는 이 판정으로 빼지 않는다(맨 값·무작위 꼴의 이름). core 판정은 건다.
         for name in [
-            "2026-12-09-w2-cli-design-review",
-            "Release-Notes-v2.10.3-Final-Draft-2026",
+            "2026-12-09-w2-cli-design-review".to_owned(),
+            test_value(8, 30),
         ] {
-            assert!(at(&[name], 0), "{name}");
+            assert!(at(&[&name], 0), "{name}");
             let file = format!("/r/{name}.md");
             let (text, core, extra) = index_text(&filter, Path::new(&file), "본문").unwrap();
             assert_eq!((text, core, extra), (format!("{name}\n본문"), 0, 0));
         }
-        let (text, core, _) = index_text(
-            &filter,
-            Path::new("/r/password Xy7pQ2rT9vW4zK8mN3bL.md"),
-            "본문",
-        )
-        .unwrap();
+        let file = format!("/r/{password}.md");
+        let (text, core, _) = index_text(&filter, Path::new(&file), "본문").unwrap();
         assert_eq!((text.as_str(), core), ("본문", 1));
     }
 }
