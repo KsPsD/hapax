@@ -1000,6 +1000,117 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 머리의 "문서 n개." 는 n 이 9 → 10 으로 넘어갈 때 한 자 길어진다. 조각 크기는 그 자릿수까지 잰다.
+    #[test]
+    fn part_size_counts_the_digits_of_the_document_count() {
+        let dir = std::env::temp_dir().join(format!("hapax-pool-digits-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ids: Vec<String> = (1..=11).map(|i| format!("d{i:02}")).collect();
+        let text = "x".repeat(50);
+        let docs: HashMap<String, Doc<'_>> = ids
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    Doc {
+                        path: "n.md",
+                        text: &text,
+                    },
+                )
+            })
+            .collect();
+        let pool = BTreeMap::from([("q".to_owned(), ids.clone())]);
+        let topics = [("q".to_owned(), "x".to_owned())];
+        let head = |n: usize| packet_head("q", "x", "(설명 없음)", n).chars().count();
+        assert_eq!(head(10), head(9) + 1);
+        // 쌍마다 절의 길이는 같다(docid 길이가 같다).
+        let section = format!("---\n\n## d01\n\n경로: n.md\n\n{text}\n\n")
+            .chars()
+            .count();
+        let write_with = |limit: usize| {
+            write(
+                &dir,
+                &pool,
+                &topics,
+                &HashMap::new(),
+                &docs,
+                10_000,
+                Excerpt::V2,
+                limit,
+            )
+            .unwrap()
+        };
+        let sizes =
+            |written: &Written| -> Vec<usize> { written.parts["q"].iter().map(Vec::len).collect() };
+        // 문서 10개짜리 조각이 꼭 맞는 한도: 앞 10쌍이 한 조각이다.
+        let fit = head(10) + 10 * section;
+        assert_eq!(sizes(&write_with(fit)), [10, 1]);
+        let first = fs::read_to_string(dir.join(part_file("q", 0, 2))).unwrap();
+        assert!(first.contains("\n문서 10개.\n"));
+        assert_eq!(first.chars().count(), fit);
+        // 한 자 모자라면 열째 쌍은 다음 조각으로 간다(문서 9개 머리로 재면 들어가 보인다).
+        assert_eq!(sizes(&write_with(fit - 1)), [9, 2]);
+        assert!(
+            fs::read_to_string(dir.join(part_file("q", 0, 2)))
+                .unwrap()
+                .contains("\n문서 9개.\n")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 같은 폴더에 다시 쓸 때 다른 꼴 지우기는 이번 질의의 남은 꼴만 지운다. 이름이 `<qid>.part-01` 꼴인 다른 질의의
+    /// 묶음은 남는다.
+    #[test]
+    fn rewriting_keeps_another_query_named_like_a_part() {
+        let dir = std::env::temp_dir().join(format!("hapax-pool-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let docs = HashMap::from([
+            (
+                "a".to_owned(),
+                Doc {
+                    path: "a.md",
+                    text: "본문",
+                },
+            ),
+            (
+                "b".to_owned(),
+                Doc {
+                    path: "b.md",
+                    text: "본문",
+                },
+            ),
+        ]);
+        let pool = BTreeMap::from([
+            ("q".to_owned(), vec!["a".to_owned()]),
+            ("q.part-01".to_owned(), vec!["b".to_owned()]),
+        ]);
+        // 조각 이름 꼴인 질의를 먼저 쓴다. 둘째 쓰기에서 q 의 다른 꼴 지우기가 그 묶음을 보게 된다.
+        let topics = [
+            ("q.part-01".to_owned(), "x".to_owned()),
+            ("q".to_owned(), "x".to_owned()),
+        ];
+        for round in 0..2 {
+            for limit in [0, 1_000] {
+                write(
+                    &dir,
+                    &pool,
+                    &topics,
+                    &HashMap::new(),
+                    &docs,
+                    1000,
+                    Excerpt::V2,
+                    limit,
+                )
+                .unwrap();
+                assert!(
+                    dir.join("q.md").exists() && dir.join("q.part-01.md").exists(),
+                    "{round}·{limit}"
+                );
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn short_documents_are_shown_whole() {
         for rule in [Excerpt::V1, Excerpt::V2] {
