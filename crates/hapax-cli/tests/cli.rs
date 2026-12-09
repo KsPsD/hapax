@@ -838,6 +838,33 @@ fn read_rule_revisions_are_checked() {
     }
 }
 
+/// 잘못된 질의(빈 질의, 4 KiB 초과, 분석 뒤 단어 0개)는 신선도 확인·재색인 전에 오류로 끝난다. 색인이 없거나
+/// 낡았어도 만들지 않는다.
+#[test]
+fn bad_queries_fail_before_any_reindex() {
+    let f = Fixture::new();
+    basic(&f);
+    let long = "가".repeat(2000);
+    for query in ["", "   ", "!!!", long.as_str()] {
+        let out = f.run(&["search", query, "--corpus", "t", "--json"]);
+        assert!(!out.status.success(), "{query:?}");
+        assert!(out.stdout.is_empty());
+        assert!(!f.cache().join("index-ws.idx").exists(), "{query:?}");
+    }
+    f.index("ws");
+    let before = f.index_bytes("ws");
+    f.write("new.md", "rust 새 노트\n");
+    for query in ["", "!!!", long.as_str()] {
+        let out = f.run(&["search", query, "--corpus", "t"]);
+        assert!(!out.status.success());
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("다시 만들었다"),
+            "{query:?}"
+        );
+    }
+    assert_eq!(f.index_bytes("ws"), before);
+}
+
 #[test]
 fn boundaries() {
     let f = Fixture::new();

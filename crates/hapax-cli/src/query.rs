@@ -60,12 +60,9 @@ pub struct HitOut {
     pub explain: Option<Vec<ExplainTerm>>,
 }
 
-/// 질의를 분석해 묶는다. 빈 질의·너무 긴 질의·분석해 단어가 남지 않는 질의는 오류다.
-pub fn analyze(
-    analyzer: &Analyzer,
-    index: &Index,
-    query: &str,
-) -> Result<(Vec<String>, Vec<QueryTerm>)> {
+/// 질의를 검사하고 분석한다. 빈 질의·너무 긴 질의·분석해 단어가 남지 않는 질의는 오류다. 색인이 필요 없으므로
+/// 신선도 확인·재색인보다 먼저 부른다(잘못된 질의가 재색인을 일으키지 않게).
+pub fn terms(analyzer: &Analyzer, query: &str) -> Result<Vec<String>> {
     ensure!(!query.trim().is_empty(), "빈 질의다");
     ensure!(
         query.len() <= MAX_QUERY_BYTES,
@@ -78,6 +75,16 @@ pub fn analyze(
         "질의 {query:?} 를 {} 로 분석하니 단어가 남지 않는다",
         analyzer.arm().name()
     );
+    Ok(terms)
+}
+
+/// 질의를 분석해 묶는다([`terms`] 의 검사를 거친다).
+pub fn analyze(
+    analyzer: &Analyzer,
+    index: &Index,
+    query: &str,
+) -> Result<(Vec<String>, Vec<QueryTerm>)> {
+    let terms = terms(analyzer, query)?;
     let n = index.num_docs();
     let mut grouped = Vec::new();
     for q in group_terms(&terms) {

@@ -117,6 +117,8 @@ fn run() -> Result<()> {
             timings.mark("config");
             let (analyzer, fingerprint) = analyzer(arm)?;
             timings.mark("analyzer");
+            // 잘못된 질의가 재색인을 일으키지 않게 신선도 확인보다 먼저 검사한다.
+            query::terms(&analyzer, &query)?;
             let prepared = store::prepare(
                 &corpus,
                 &analyzer,
