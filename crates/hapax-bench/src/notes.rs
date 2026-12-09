@@ -323,10 +323,14 @@ pub struct ExportMeta {
 pub const EXPORT_TREE: &str = "tree";
 pub const EXPORT_META: &str = "export.json";
 
-/// 절대 경로·`.`·`..`·빈 이름 없이 평범한 이름들로만 된 상대 경로인가.
+/// 절대 경로·`.`·`..`·빈 이름 없이 평범한 이름들로만 된 상대 경로인가. `a//b`·`a/./b` 처럼 `Path` 가 정규화해
+/// 받아 주는 꼴도 거부한다(디스크 경로와 docid·검색 출력의 경로가 갈리지 않게).
 fn plain_relative(relative: &str) -> bool {
     use std::path::Component;
     !relative.is_empty()
+        && relative
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
         && Path::new(relative)
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
@@ -504,9 +508,14 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("tree/c.md"), dir.join("tree/link.md")).unwrap();
         assert!(tree_fingerprint(&dir.join("tree")).is_err());
         fs::remove_dir_all(&dir).unwrap();
-        // 트리 밖을 가리키는 경로는 받지 않는다.
-        for bad in ["../x.md", "/x.md", "./x.md", ""] {
-            let other = dir.with_extension(format!("bad{}", bad.len()));
+        // 트리 밖을 가리키거나 정규화해야 맞는 경로는 받지 않는다.
+        for (i, bad) in [
+            "../x.md", "/x.md", "./x.md", "", "a//x.md", "a/./x.md", "a/",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let other = dir.with_extension(format!("bad{i}"));
             let _ = fs::remove_dir_all(&other);
             assert!(
                 export(&other, "t", &snapshot(&[(bad, "x")])).is_err(),

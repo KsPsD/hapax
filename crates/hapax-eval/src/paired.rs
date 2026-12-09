@@ -13,7 +13,8 @@ use serde::Serialize;
 use crate::compare::CompareConfig;
 use crate::stats::{self, SplitMix64};
 
-/// 비교 결과. Δ 와 신뢰구간은 (B − A) 이다.
+/// 비교 결과. Δ 와 신뢰구간은 (B − A) 이다. Δ 와 신뢰구간 경계는 반올림 오차 폭 안이면 0 으로 맞춘다
+/// ([`snap_zero`]).
 #[derive(Debug, Clone, Serialize)]
 pub struct Paired {
     pub n: usize,
@@ -67,6 +68,22 @@ pub fn parse_values(text: &str) -> Result<BTreeMap<String, f64>> {
     Ok(values)
 }
 
+/// 평균 하나(차이 n 개의 합 ÷ n)의 반올림 오차 폭 안이면 0 으로 맞춘다.
+///
+/// 과제마다 반복 3회의 평균(0, 1/3, 2/3, 1)을 빼면 참값이 같은 차이가 f64 로는 1 ulp 갈린다
+/// (`1 − 2/3 = 0.33333333333333337`, `1/3 − 0 = 0.3333333333333333`). 그래서 참값이 0 인 재표집 평균이
+/// ±1e-17 쯤으로 나와, "CI 하한 > 0" 같은 판정이 잡음으로 뒤집힐 수 있다(PR #5 리뷰 재현).
+///
+/// 폭: 차이 하나는 뺄셈 반올림 u·|d| 와 두 값의 오차 2·`value_error` 만큼 틀리고, n 항 차례 합은
+/// γ_{n−1}·Σ|d| ≤ (n−1)·u·n·max|d| 만큼 틀린다(Higham §4.2). n 으로 나누면 n·u·max|d| + 2·`value_error` 이하다.
+/// 여기에 여유를 두어 2·n·ε·max|d| + 4·`value_error` (ε = 2u)를 쓴다. 참값이 0 이 아닌 경계는 격자 간격
+/// (예: 1/(3n)) 만큼 떨어져 있어 이 폭(1e-14 대)에 들지 않는다.
+pub fn snap_zero(x: f64, diffs: &[f64], value_error: f64) -> f64 {
+    let largest = diffs.iter().fold(0.0_f64, |m, d| m.max(d.abs()));
+    let tolerance = 2.0 * diffs.len() as f64 * f64::EPSILON * largest + 4.0 * value_error;
+    if x.abs() <= tolerance { 0.0 } else { x }
+}
+
 /// 두 표를 단위로 짝지어 비교한다. 단위 집합이 다르면 오류다(조용히 버리지 않는다).
 /// `value_error` 는 값 하나의 반올림 오차 상한이다(부호 뒤집기의 동점 판정 폭).
 pub fn paired(
@@ -92,9 +109,13 @@ pub fn paired(
     let (ci_low, ci_high) =
         stats::bootstrap_ci(&diffs, config.bootstrap, config.level, &mut ci_rng);
     let p = stats::randomization_p(&diffs, value_error, config.permutations, &mut p_rng);
+    let (ci_low, ci_high) = (
+        snap_zero(ci_low, &diffs, value_error),
+        snap_zero(ci_high, &diffs, value_error),
+    );
     let sd_diff = stats::sample_sd(&diffs);
     let a_mean = stats::mean(&a_values);
-    let delta = stats::mean(&diffs);
+    let delta = snap_zero(stats::mean(&diffs), &diffs, value_error);
     Ok(Paired {
         n: diffs.len(),
         a_mean,
@@ -129,6 +150,35 @@ mod tests {
         assert!(parse_values("q1 0.5\n").is_err());
         assert!(parse_values("q1\tNaN\n").is_err());
         assert!(parse_values("q1\t1\t2\n").is_err());
+    }
+
+    #[test]
+    fn rounding_noise_at_zero_is_snapped() {
+        // 리뷰 재현: 1/3 격자에서 +1/3 을 `1 − 2/3` 으로 다섯, −1/3 을 `0 − 1/3` 으로 하나 만들면, 기본 시드의
+        // CI 하한이 참값 0 대신 2.8e-18 로 나왔다.
+        let mut a = BTreeMap::new();
+        let mut b = BTreeMap::new();
+        for i in 0..20 {
+            let (x, y) = match i {
+                0..5 => (2.0 / 3.0, 1.0),
+                5 => (1.0 / 3.0, 0.0),
+                _ => (0.0, 0.0),
+            };
+            a.insert(format!("p{i:02}"), x);
+            b.insert(format!("p{i:02}"), y);
+        }
+        let result = paired(&a, &b, 0.0, &CompareConfig::default()).unwrap();
+        assert!(
+            result.ci_low == 0.0 || result.ci_low.abs() > 1e-6,
+            "{}",
+            result.ci_low
+        );
+        assert!(result.ci_low <= 0.0, "{}", result.ci_low);
+        assert!((result.delta - 4.0 / 60.0).abs() < 1e-12);
+        let diffs = [1.0 - 2.0 / 3.0, -1.0 / 3.0];
+        assert_eq!(snap_zero(1e-17, &diffs, 0.0), 0.0);
+        assert_eq!(snap_zero(-1e-17, &diffs, 0.0), 0.0);
+        assert_eq!(snap_zero(1.0 / 60.0, &diffs, 0.0), 1.0 / 60.0);
     }
 
     #[test]

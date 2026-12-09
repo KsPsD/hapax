@@ -156,6 +156,8 @@ pub struct VaultSearchEnv {
     pub corpus: std::path::PathBuf,
     /// 팔(`HAPAX_VAULT_ARM`, 기본 ws).
     pub arm: Arm,
+    /// 기대하는 사본 지문(`HAPAX_VAULT_SNAPSHOT`). 있으면 지금 사본과 다를 때 검색하지 않는다.
+    pub snapshot: Option<String>,
 }
 
 pub fn vault_search_env() -> Result<VaultSearchEnv> {
@@ -169,6 +171,7 @@ pub fn vault_search_env() -> Result<VaultSearchEnv> {
     Ok(VaultSearchEnv {
         corpus: corpus.into(),
         arm,
+        snapshot: std::env::var("HAPAX_VAULT_SNAPSHOT").ok(),
     })
 }
 

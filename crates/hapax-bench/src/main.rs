@@ -265,7 +265,7 @@ enum Command {
         /// 동시에 돌릴 실행 수
         #[arg(long, default_value_t = 1)]
         jobs: usize,
-        /// 결과 없는 실행(API 오류 등)을 몇 번까지 돌릴지
+        /// 실행 하나의 총 시도 수(응답 없음·API 오류 등 결과 없는 시도 포함. 2 면 다시 한 번 돈다)
         #[arg(long, default_value_t = 2)]
         attempts: usize,
         #[arg(long, default_value = "claude")]
@@ -286,19 +286,32 @@ enum Command {
         /// 판정 qrels(여러 번 줄 수 있다 — 풀 밖 쌍을 따로 판정한 것을 더한다)
         #[arg(long = "qrels", required = true)]
         qrels: Vec<PathBuf>,
+        /// `ab-run` 에 준 과제 TSV. 과제 × 반복 × 두 조건이 다 차야 지표 파일을 쓴다
+        #[arg(long)]
+        tasks: PathBuf,
+        /// 이 과제만 계획으로 본다(`ab-run --qid` 와 같게, 여러 번 줄 수 있다)
+        #[arg(long = "qid")]
+        qids: Vec<String>,
+        #[arg(long, default_value_t = 3)]
+        reps: usize,
+        /// 계획이 다 차지 않아도 지표 파일을 쓴다(중간 점검용)
+        #[arg(long)]
+        allow_partial: bool,
         /// 출력 폴더(비공개)
         #[arg(long)]
         out: PathBuf,
     },
 }
 
-/// 노트 색인을 한 번 검색해 [`query::render`] 의 글을 낸다.
+/// 노트 색인을 한 번 검색해 [`query::render`] 의 글을 낸다. `expect_snapshot` 이 있으면 사본 지문이 그것과
+/// 같을 때만 검색한다(에이전트 A/B 가 실험 중에 바뀐 사본을 검색하지 않게).
 fn notes_query(
     cache: &Path,
     config: &notes::CorpusConfig,
     arm: Arm,
     k: usize,
     query: &str,
+    expect_snapshot: Option<&str>,
 ) -> Result<String> {
     ensure!(
         (1..=query::MAX_K).contains(&k),
@@ -307,6 +320,13 @@ fn notes_query(
     );
     let base = notes_dir(cache, config);
     let snapshot = notes::read_snapshot(&base)?;
+    if let Some(expected) = expect_snapshot {
+        ensure!(
+            snapshot.fingerprint == expected,
+            "노트 사본({})이 실험을 시작할 때({expected})와 다르다 — 검색하지 않는다",
+            snapshot.fingerprint
+        );
+    }
     let morph = morph_for(arm, false)?;
     let condition = notes_condition(arm, morph.as_ref(), &snapshot.fingerprint)?;
     let topics = vec![("q".to_owned(), query.to_owned())];
@@ -329,7 +349,10 @@ fn vault_search() -> Result<()> {
     let env = query::vault_search_env()?;
     let cache = miracl::cache_root()?;
     let config = notes::CorpusConfig::from_path(&env.corpus)?;
-    print!("{}", notes_query(&cache, &config, env.arm, k, &query)?);
+    print!(
+        "{}",
+        notes_query(&cache, &config, env.arm, k, &query, env.snapshot.as_deref())?
+    );
     Ok(())
 }
 
@@ -653,7 +676,7 @@ fn main() -> Result<()> {
             let config = notes::CorpusConfig::from_path(&corpus)?;
             print!(
                 "{}",
-                notes_query(&cache, &config, arm, k, &query.join(" "))?
+                notes_query(&cache, &config, arm, k, &query.join(" "), None)?
             );
         }
         Command::AbRun {
@@ -703,15 +726,15 @@ fn main() -> Result<()> {
             };
             arms.sort();
             arms.dedup();
-            let env_remove = ab::inherited_env_to_remove();
+            let env_pass = ab::inherited_env_to_pass();
             let search = if arms.contains(&ab::Tools::B) {
                 let condition = notes_condition(Arm::Ws, None, &snapshot)?;
                 let index = format!(
                     "{}/{}/{}",
                     condition.variant, condition.analyzer, condition.corpus
                 );
-                let setup = ab::prepare_search(&out, &corpus, &cache, &index)?;
-                let probe = ab::preflight_search(&setup, &env_remove, "노트")?;
+                let setup = ab::prepare_search(&out, &corpus, &cache, &index, &snapshot)?;
+                let probe = ab::preflight_search(&setup, &env_pass, "노트")?;
                 eprintln!("vault-search 시험 호출 통과({}줄)", probe.lines().count());
                 Some(setup)
             } else {
@@ -731,7 +754,7 @@ fn main() -> Result<()> {
                 attempts,
                 out: &out,
                 search: search.as_ref(),
-                env_remove: &env_remove,
+                env_pass: &env_pass,
             })?;
             println!("{}", serde_json::to_string(&summary)?);
         }
@@ -739,17 +762,34 @@ fn main() -> Result<()> {
             runs,
             export,
             qrels,
+            tasks,
+            qids,
+            reps,
+            allow_partial,
             out,
         } => {
             ensure_private(&out)?;
             let export = fs::canonicalize(&export)
                 .with_context(|| format!("{} 가 없다", export.display()))?;
             let meta = notes::read_export_meta(&export)?;
+            let mut planned: Vec<String> = pool::read_unique_pairs(&tasks)?
+                .into_iter()
+                .map(|(qid, _)| qid)
+                .collect();
+            if !qids.is_empty() {
+                for qid in &qids {
+                    ensure!(planned.contains(qid), "과제 {qid} 가 없다");
+                }
+                planned.retain(|qid| qids.contains(qid));
+            }
             let summary = ab::score(&ab::ScoreOptions {
                 runs: &runs,
                 qrels: &qrels,
                 tree: &export.join(notes::EXPORT_TREE),
                 tree_fingerprint: &meta.tree,
+                tasks: &planned,
+                reps,
+                allow_partial,
                 out: &out,
             })?;
             println!("{}", serde_json::to_string(&summary)?);

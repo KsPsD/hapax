@@ -14,8 +14,10 @@ serde.workspace = true
 serde_json.workspace = true
 hapax-eval = { path = "../hapax-eval" }
 flate2 = "1"
+libc = "0.2"
 lindera = { version = "7.3", features = ["embed-ko-dic"] }
 rayon = "1"
 sha2 = "0.10"
 tantivy = "0.27"
 unicode-general-category = "1.1"
+unicode-normalization = "0.1"
