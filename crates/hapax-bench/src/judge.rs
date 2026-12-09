@@ -552,12 +552,9 @@ fn same_condition(log: &QueryLog, expected: &QueryLog) -> std::result::Result<()
     Ok(())
 }
 
-pub(crate) fn claude_version(claude: &Path) -> String {
-    version_of(Command::new(claude))
-}
-
-/// `command` 에 `--version` 을 붙여 부른 출력. 실패하면 `?`.
-fn version_of(mut command: Command) -> String {
+/// `command` 에 `--version` 을 붙여 부른 출력. 실패하면 `?`. 부르는 쪽이 판정·실험 호출과 같은 비운 환경
+/// ([`crate::ab::set_child_env`])을 먼저 입힌다.
+pub(crate) fn version_of(mut command: Command) -> String {
     command
         .arg("--version")
         .output()
