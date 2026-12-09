@@ -489,7 +489,11 @@ fn touch_without_content_change_does_not_reindex() {
     assert!(f.pair_matches("ws"));
     // 다음 질의는 그냥 최신이다.
     let out = f.ok(&["search", "rust", "--corpus", "t", "--json"]);
-    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 내용 제외로 빠졌던 파일의 touch 는 판단이 바뀔 수 있으므로 재색인한다.
     let excluded = f.root.join("excluded.md");
@@ -1017,6 +1021,52 @@ fn concurrent_reindex_keeps_the_pair() {
         .filter(|n| n.contains(".tmp-"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// 말뭉치 캐시 폴더는 0700, manifest·잠금·색인은 0600 이다. 이미 있던 넓은 폴더·잠금 파일은 좁힌다.
+#[cfg(unix)]
+#[test]
+fn cache_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    basic(&f);
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    fs::create_dir_all(f.cache()).unwrap();
+    fs::set_permissions(f.cache(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(f.cache().join(".lock"), "").unwrap();
+    fs::set_permissions(f.cache().join(".lock"), fs::Permissions::from_mode(0o644)).unwrap();
+    f.search("rust", &[]);
+    assert_eq!(mode(&f.cache()), 0o700);
+    for name in [".lock", "manifest-ws.json", "index-ws.idx"] {
+        assert_eq!(mode(&f.cache().join(name)), 0o600, "{name}");
+    }
+    // 처음 만드는 캐시는 처음부터 0700 이다.
+    let g = Fixture::new();
+    basic(&g);
+    g.search("rust", &["--refresh", "auto"]);
+    assert_eq!(mode(&g.cache()), 0o700);
+}
+
+/// 재색인을 시작할 때 쓰다가 죽은 프로세스가 남긴 임시 파일을 지운다. 다른 파일은 건드리지 않는다.
+#[test]
+fn reindex_removes_leftover_temporary_files() {
+    let f = Fixture::new();
+    basic(&f);
+    f.index("ws");
+    let leftovers = [".index-ws.idx.tmp-999999", ".manifest-ws.json.tmp-999998"];
+    for name in leftovers {
+        fs::write(f.cache().join(name), "반쯤 쓴 것").unwrap();
+    }
+    fs::write(f.cache().join("keep.txt"), "남는다").unwrap();
+    // 최신이면 재색인하지 않으므로 그대로다.
+    f.search("rust", &[]);
+    assert!(f.cache().join(leftovers[0]).exists());
+    f.write("new.md", "rust 새 노트\n");
+    assert_eq!(f.search("rust", &[])["refreshed"], true);
+    for name in leftovers {
+        assert!(!f.cache().join(name).exists(), "{name}");
+    }
+    assert!(f.cache().join("keep.txt").exists());
 }
 
 #[test]

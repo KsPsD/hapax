@@ -21,7 +21,7 @@
 //! 한다. 읽는 쪽은 공유 잠금을 먼저 잡고 폴더를 걸은 뒤 manifest·색인 헤더·색인을 읽는다 — 그래서 쓰는 쪽의 두
 //! rename(색인 → manifest) 사이를 읽지 않고, 걷기와 manifest 사이에 재색인이 끼지 않는다. 잠금은 같은 캐시를 쓰는 프로세스 사이의 약속이다(파일 시스템이 강제하지 않는다).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::path::Path;
 use std::time::Instant;
 
@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::manifest::{
     Counts, FileDiff, FileEntry, Loaded, MANIFEST_FORMAT, Manifest, Scan, changed, diff,
-    now_rfc3339, scan,
+    now_rfc3339, private_dir, private_file, scan,
 };
 use crate::paths::Corpus;
 use crate::secret;
@@ -161,17 +161,34 @@ pub struct Prepared {
     pub touched: Option<usize>,
 }
 
+/// 말뭉치 캐시 폴더(0700)와 잠금 파일(0600)을 연다. 이미 있으면 권한을 좁힌다.
 fn open_lock(corpus: &Corpus) -> Result<File> {
-    fs::create_dir_all(&corpus.dir)
+    private_dir(&corpus.dir)
         .with_context(|| format!("캐시 폴더 {} 를 만들지 못했다", corpus.dir.display()))?;
     let path = corpus.lock_path();
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
+    private_file(&path, false)
         .with_context(|| format!("잠금 파일 {} 를 열지 못했다", path.display()))
+}
+
+/// 말뭉치 캐시 폴더에 남은 임시 파일(`.<이름>.tmp-<pid>`)을 지운다. 쓰다가 죽은 프로세스가 남긴 것이다. 임시 파일은
+/// 배타 잠금 아래서만 만들므로, 배타 잠금을 쥔 쪽이 부르면 쓰는 중인 파일을 지우지 않는다. 지운 수를 돌려준다.
+fn remove_leftover_tmp(corpus: &Corpus) -> usize {
+    let Ok(entries) = fs::read_dir(&corpus.dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.')
+            && name.contains(".tmp-")
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// manifest·색인 헤더를 읽어 지금 폴더와 견준다. 색인 본문은 열지 않는다.
@@ -485,8 +502,8 @@ pub fn collect(corpus: &Corpus, scan: &Scan) -> Result<Collected> {
     Ok(out)
 }
 
-/// 다시 만든다. 부르는 쪽이 배타 잠금을 쥐고 있어야 한다. 색인을 먼저 쓰고 manifest 를 나중에 쓴다
-/// (둘 사이에 끊기면 짝이 깨진 것으로 보여 다음 질의가 다시 만든다).
+/// 다시 만든다. 부르는 쪽이 배타 잠금을 쥐고 있어야 한다. 먼저 남은 임시 파일을 지운다. 색인을 먼저 쓰고
+/// manifest 를 나중에 쓴다(둘 사이에 끊기면 짝이 깨진 것으로 보여 다음 질의가 다시 만든다).
 fn rebuild(
     corpus: &Corpus,
     analyzer: &Analyzer,
@@ -496,6 +513,7 @@ fn rebuild(
 ) -> Result<(BuildReport, Loaded)> {
     let arm = analyzer.arm();
     let start = Instant::now();
+    remove_leftover_tmp(corpus);
     let current = match scanned {
         Some(current) => current,
         None => scan(corpus.root())?,

@@ -163,7 +163,8 @@ impl Manifest {
     }
 }
 
-/// 같은 폴더의 임시 파일에 쓰고 fsync 한 뒤 rename 하고 폴더를 fsync 한다. 실패하면 임시 파일을 지운다.
+/// 같은 폴더의 임시 파일(유닉스에서 0600)에 쓰고 fsync 한 뒤 rename 하고 폴더를 fsync 한다. 실패하면 임시 파일을
+/// 지운다. 임시 파일 이름은 `.<이름>.tmp-<pid>` 다.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("경로에 폴더가 없다")?;
     fs::create_dir_all(dir)?;
@@ -174,7 +175,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .into_owned();
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
     let written = (|| -> Result<()> {
-        let mut file = File::create(&tmp)?;
+        let mut file = private_file(&tmp, true)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
@@ -188,6 +189,46 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .and_then(|d| d.sync_all())
         .with_context(|| format!("{} 의 fsync 가 실패했다", dir.display()))?;
     Ok(())
+}
+
+/// 만든 사람만 읽고 쓰는 파일(유닉스 0600)을 연다. 이미 있으면 권한을 좁힌다. `truncate` 면 비운다.
+pub fn private_file(path: &Path, truncate: bool) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(truncate);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
+}
+
+/// 만든 사람만 들어가는 폴더(유닉스 0700)를 만든다. 없는 부모도 0700 으로 만들고, 이미 있으면 그 폴더의 권한을
+/// 좁힌다. 말뭉치 캐시에는 노트의 모든 낱말(색인)과 경로·sha256(manifest)이 있다.
+pub fn private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        if fs::metadata(dir)?.permissions().mode() & 0o777 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(dir)
 }
 
 /// 지금 폴더의 `.md` 후보 하나(stat 만, 내용은 읽지 않는다).
