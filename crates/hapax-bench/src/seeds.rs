@@ -18,7 +18,9 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::iter::Peekable;
 use std::path::{Path, PathBuf};
+use std::str::Chars;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -83,193 +85,224 @@ fn simple_commands(command: &str) -> Vec<Vec<String>> {
 struct Word {
     /// 따옴표·백슬래시를 푼 글자.
     text: String,
-    /// 풀지 않은 셸 치환이 들었다: 따옴표 밖이나 큰따옴표 안의 `$`·백틱, 큰따옴표 안의 `<<`, 또는 따옴표 밖
-    /// here-doc(`<<`)이 있는 단순 명령과 그 뒤 모든 낱말(here-doc 본문을 명령으로 읽게 되므로).
+    /// 풀지 않은 셸 치환이 들었다: 따옴표 밖이나 큰따옴표 안에서 치환을 여는 `$`([`opens_expansion`])·백틱. 또는
+    /// 따옴표 밖 here-doc(`<<`)이 있는 줄의 낱말과 그 본문 줄(종료 줄 앞까지).
     unexpanded: bool,
 }
 
-/// 셸 명령을 단순 명령(낱말 목록)으로 나눈다. 따옴표·백슬래시를 풀고, `|`·`;`·`&`·`&&`·`||`·괄호·줄바꿈에서
-/// 끊고, 리다이렉트(`>`·`2>&1`·`< f` 등)와 그 대상은 버리고, `#` 주석을 건너뛴다. 변수·명령 치환과 here-doc 은
-/// 풀지 않고 글자 그대로 두되, 그런 낱말에 [`Word::unexpanded`] 를 표시한다. 씨앗을 뽑으려는 근사라 셸 문법 전부를
-/// 따르지는 않는다.
-fn shell_words(command: &str) -> Vec<Vec<Word>> {
-    let mut commands: Vec<Vec<Word>> = Vec::new();
-    let mut words: Vec<Word> = Vec::new();
-    let mut word = String::new();
-    // 지금 낱말이 비었어도 따옴표로 시작했으면 낱말이다(`''`).
-    let mut in_word = false;
-    let mut skip_next = false;
-    // 지금 낱말에 풀지 않은 치환이 있는가, here-doc 을 지났는가(그 뒤는 모두 표시한다).
-    let mut unexpanded = false;
-    let mut heredoc = false;
-    let mut chars = command.chars().peekable();
-    let finish = |word: &mut String,
-                  in_word: &mut bool,
-                  words: &mut Vec<Word>,
-                  skip: &mut bool,
-                  unexpanded: &mut bool,
-                  heredoc: bool| {
-        if *in_word {
-            if *skip {
-                *skip = false;
+/// `$` 바로 뒤 글자가 치환을 여는가: 이름 글자(글자·숫자·`_`)·`{`·`(`·특수 매개변수(`?` `!` `#` `@` `*` `-`
+/// `$`). 따옴표 밖이면 `'`(`$'…'`, ANSI-C 따옴표)도 연다. 그 밖(`US$`·`1$`·`$"…"`)은 글자 그대로다.
+///
+/// 이름 글자에 한글 같은 비ASCII 글자도 넣는다. bash 는 `"가격 $원"` 을 글자 그대로 두지만, Claude Code 의 Bash
+/// 도구가 명령을 넘기는 zsh 는 기본 설정(`POSIX_IDENTIFIERS` 끔)에서 `$원` 을 변수로 읽어 빈 값으로 펼친다. 셸을
+/// 모르니 펼쳐졌을 수 있는 쪽으로 버린다(버린 수는 `unexpanded` 로 센다).
+fn opens_expansion(next: Option<char>, quoted: bool) -> bool {
+    next.is_some_and(|c| c.is_alphanumeric() || "_{(?!#@*-$".contains(c) || (!quoted && c == '\''))
+}
+
+/// [`shell_words`] 가 낱말을 모으는 상태.
+#[derive(Default)]
+struct Splitter {
+    commands: Vec<Vec<Word>>,
+    words: Vec<Word>,
+    word: String,
+    /// 지금 낱말이 비었어도 따옴표로 시작했으면 낱말이다(`''`).
+    in_word: bool,
+    /// 다음 낱말은 리다이렉트 대상이라 버린다.
+    skip_next: bool,
+    /// 버릴 다음 낱말이 here-doc 구분자다(값은 `<<-` 인가).
+    delimiter_next: Option<bool>,
+    /// 지금 낱말에 풀지 않은 치환이 있다.
+    unexpanded: bool,
+    /// 따옴표 밖 here-doc 을 지났고 본문이 아직 끝나지 않았다. 그동안 낱말을 모두 표시한다.
+    heredoc: bool,
+    /// 다음 줄부터 본문이 올 here-doc 들의 (구분자, 종료 줄 앞 탭 허용).
+    pending: Vec<(String, bool)>,
+}
+
+impl Splitter {
+    fn finish(&mut self) {
+        if self.in_word {
+            let text = std::mem::take(&mut self.word);
+            if self.skip_next {
+                self.skip_next = false;
+                if let Some(strip_tabs) = self.delimiter_next.take() {
+                    self.pending.push((text, strip_tabs));
+                }
             } else {
-                words.push(Word {
-                    text: std::mem::take(word),
-                    unexpanded: *unexpanded || heredoc,
+                self.words.push(Word {
+                    text,
+                    unexpanded: self.unexpanded || self.heredoc,
                 });
             }
         }
-        word.clear();
-        *in_word = false;
-        *unexpanded = false;
-    };
+        self.word.clear();
+        self.in_word = false;
+        self.unexpanded = false;
+    }
+
+    fn end_command(&mut self) {
+        self.finish();
+        self.skip_next = false;
+        self.delimiter_next = None;
+        self.commands.push(std::mem::take(&mut self.words));
+    }
+
+    /// 줄이 끝났다. 그 줄의 here-doc 본문을 차례로 읽는다. 본문은 명령이 아니어서 셸 문법으로 나누지 않고(따옴표
+    /// 하나가 뒤 명령까지 삼키지 않게) 공백으로만 나눠 표시한다. 종료 줄(구분자만 있는 줄, `<<-` 면 앞 탭 허용)을
+    /// 만나면 다음 here-doc 으로 가고, 다 끝나면 표시를 멈춘다. 종료 줄이 없으면 끝까지 본문이다.
+    fn read_bodies(&mut self, chars: &mut Peekable<Chars<'_>>) {
+        for (delimiter, strip_tabs) in std::mem::take(&mut self.pending) {
+            loop {
+                if chars.peek().is_none() {
+                    return;
+                }
+                let line: String = chars.by_ref().take_while(|&c| c != '\n').collect();
+                let bare = if strip_tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    line.as_str()
+                };
+                if bare == delimiter {
+                    break;
+                }
+                self.commands.push(
+                    line.split_whitespace()
+                        .map(|text| Word {
+                            text: text.to_owned(),
+                            unexpanded: true,
+                        })
+                        .collect(),
+                );
+            }
+        }
+        self.heredoc = false;
+    }
+}
+
+/// 셸 명령을 단순 명령(낱말 목록)으로 나눈다. 따옴표·백슬래시를 풀고, `|`·`;`·`&`·`&&`·`||`·괄호·줄바꿈에서
+/// 끊고, 리다이렉트(`>`·`2>&1`·`< f`·`<<< s` 등)와 그 대상은 버리고, `#` 주석을 건너뛴다. 변수·명령 치환과
+/// here-doc 은 풀지 않고 글자 그대로 두되, 그런 낱말에 [`Word::unexpanded`] 를 표시한다. 씨앗을 뽑으려는 근사라 셸
+/// 문법 전부를 따르지는 않는다.
+fn shell_words(command: &str) -> Vec<Vec<Word>> {
+    let mut s = Splitter::default();
+    let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\'' => {
-                in_word = true;
+                s.in_word = true;
                 for q in chars.by_ref() {
                     if q == '\'' {
                         break;
                     }
-                    word.push(q);
+                    s.word.push(q);
                 }
             }
             '"' => {
-                in_word = true;
+                s.in_word = true;
                 while let Some(q) = chars.next() {
                     match q {
                         '"' => break,
                         '\\' => match chars.peek() {
                             Some(&next @ ('"' | '\\' | '$' | '`')) => {
-                                word.push(next);
+                                s.word.push(next);
                                 chars.next();
                             }
                             Some('\n') => {
                                 chars.next();
                             }
-                            _ => word.push('\\'),
+                            _ => s.word.push('\\'),
                         },
+                        // 큰따옴표 안 `<<` 는 글자 그대로다(`"$(cat <<EOF …)"` 는 `$(` 로 잡힌다).
                         '$' | '`' => {
-                            unexpanded = true;
-                            word.push(q);
+                            if q == '`' || opens_expansion(chars.peek().copied(), true) {
+                                s.unexpanded = true;
+                            }
+                            s.word.push(q);
                         }
-                        '<' if chars.peek() == Some(&'<') => {
-                            unexpanded = true;
-                            word.push(q);
-                        }
-                        _ => word.push(q),
+                        _ => s.word.push(q),
                     }
                 }
             }
             '\\' => match chars.next() {
                 Some('\n') | None => {}
                 Some(next) => {
-                    in_word = true;
-                    word.push(next);
+                    s.in_word = true;
+                    s.word.push(next);
                 }
             },
             '$' | '`' => {
-                in_word = true;
-                unexpanded = true;
-                word.push(c);
+                s.in_word = true;
+                if c == '`' || opens_expansion(chars.peek().copied(), false) {
+                    s.unexpanded = true;
+                }
+                s.word.push(c);
             }
-            '#' if !in_word => {
+            '#' if !s.in_word => {
+                let mut newline = false;
                 for q in chars.by_ref() {
                     if q == '\n' {
+                        newline = true;
                         break;
                     }
                 }
-                finish(
-                    &mut word,
-                    &mut in_word,
-                    &mut words,
-                    &mut skip_next,
-                    &mut unexpanded,
-                    heredoc,
-                );
-                commands.push(std::mem::take(&mut words));
+                s.end_command();
+                if newline {
+                    s.read_bodies(&mut chars);
+                }
             }
             '>' | '<' => {
-                // 따옴표 밖 `<<`(here-doc·here-string): 본문은 다음 줄부터라 그 뒤를 명령으로 읽게 된다.
-                // 이 단순 명령과 그 뒤 낱말을 모두 표시한다.
-                if c == '<' && chars.peek() == Some(&'<') {
-                    heredoc = true;
-                    for earlier in &mut words {
+                // 따옴표 밖 `<<`·`<<-`(here-doc): 본문은 다음 줄부터 종료 줄까지라, 이 줄의 낱말과 본문을 표시한다.
+                // `<<<`(here-string)은 본문이 없는 보통 리다이렉트다.
+                let mut ahead = chars.clone();
+                let heredoc = c == '<' && ahead.next() == Some('<') && ahead.peek() != Some(&'<');
+                if heredoc {
+                    s.heredoc = true;
+                    for earlier in &mut s.words {
                         earlier.unexpanded = true;
                     }
                 }
                 // 바로 앞이 숫자만인 낱말이면 파일 서술자 번호다(`2>`).
-                if in_word && !word.is_empty() && word.chars().all(|d| d.is_ascii_digit()) {
-                    word.clear();
-                    in_word = false;
-                    unexpanded = false;
+                if s.in_word && !s.word.is_empty() && s.word.chars().all(|d| d.is_ascii_digit()) {
+                    s.word.clear();
+                    s.in_word = false;
+                    s.unexpanded = false;
                 } else {
-                    finish(
-                        &mut word,
-                        &mut in_word,
-                        &mut words,
-                        &mut skip_next,
-                        &mut unexpanded,
-                        heredoc,
-                    );
+                    s.finish();
                 }
-                while matches!(chars.peek(), Some('>' | '<' | '&' | '|')) {
+                if heredoc {
                     chars.next();
+                    s.delimiter_next = Some(chars.next_if_eq(&'-').is_some());
+                } else {
+                    while matches!(chars.peek(), Some('>' | '<' | '&' | '|')) {
+                        chars.next();
+                    }
                 }
-                skip_next = true;
+                s.skip_next = true;
             }
             '&' if chars.peek() == Some(&'>') => {
-                finish(
-                    &mut word,
-                    &mut in_word,
-                    &mut words,
-                    &mut skip_next,
-                    &mut unexpanded,
-                    heredoc,
-                );
+                s.finish();
                 chars.next();
                 if chars.peek() == Some(&'>') {
                     chars.next();
                 }
-                skip_next = true;
+                s.skip_next = true;
             }
-            '|' | ';' | '&' | '(' | ')' | '\n' => {
-                finish(
-                    &mut word,
-                    &mut in_word,
-                    &mut words,
-                    &mut skip_next,
-                    &mut unexpanded,
-                    heredoc,
-                );
-                skip_next = false;
-                commands.push(std::mem::take(&mut words));
+            '\n' => {
+                s.end_command();
+                s.read_bodies(&mut chars);
             }
-            c if c.is_whitespace() => finish(
-                &mut word,
-                &mut in_word,
-                &mut words,
-                &mut skip_next,
-                &mut unexpanded,
-                heredoc,
-            ),
+            '|' | ';' | '&' | '(' | ')' => s.end_command(),
+            c if c.is_whitespace() => s.finish(),
             c => {
-                in_word = true;
-                word.push(c);
+                s.in_word = true;
+                s.word.push(c);
             }
         }
     }
-    finish(
-        &mut word,
-        &mut in_word,
-        &mut words,
-        &mut skip_next,
-        &mut unexpanded,
-        heredoc,
-    );
-    commands.push(words);
-    commands.retain(|words| !words.is_empty());
-    commands
+    s.end_command();
+    s.commands.retain(|words| !words.is_empty());
+    s.commands
 }
 
 /// `hapax search` 에서 값을 받는 선택지.
@@ -852,10 +885,17 @@ mod tests {
             calls("hapax search \"$(cat <<'EOF'\n질의 글\nEOF\n)\" --corpus vault"),
             one("$(cat <<'EOF'\n질의 글\nEOF\n)", true)
         );
+        // `$(…)` 안 here-doc 은 따옴표 밖에서도 `$(` 로 잡힌다.
         assert_eq!(
-            calls(r#"hapax search "<<x" --corpus vault"#),
-            one("<<x", true)
+            calls("hapax search --corpus vault $(cat <<'EOF'\n질의 글\nEOF\n)"),
+            one("$", true)
         );
+        // `$` 뒤 이름·숫자·`{`·특수 매개변수, 따옴표 밖 `$'…'` 은 치환이다.
+        // 한글이 뒤에 오는 `$` 도 표시한다: zsh 는 `"가격 $원"` 의 `$원` 을 변수로 펼친다(bash 는 글자 그대로).
+        for query in ["${Q}", "$1", "$?", "$$", "$@", "$'a\\tb'", "\"가격 $원\""] {
+            let got = calls(&format!("hapax search {query} --corpus vault"));
+            assert!(got.len() == 1 && got[0].1, "{query}: {got:?}");
+        }
         // 작은따옴표 안이나 백슬래시로 막은 것은 글자 그대로다. 선택지 값의 치환은 질의가 아니다.
         assert_eq!(
             calls("hapax search 'price $5' --corpus vault"),
@@ -869,10 +909,55 @@ mod tests {
             calls(r#"hapax search 빵 -k "$K" --corpus vault"#),
             one("빵", false)
         );
-        // 따옴표 밖 here-doc: 그 명령과 본문(다음 줄부터)을 명령으로 읽은 것 모두 표시한다.
+        // 따옴표 밖 here-doc: 그 줄의 명령과 본문(다음 줄부터 종료 줄 앞까지)을 표시한다. 종료 줄 뒤는 정상이다.
         assert_eq!(
-            calls("hapax search 빵 --corpus vault <<EOF\nhapax search 가짜 --corpus vault\nEOF"),
-            vec![("빵".to_owned(), true), ("가짜".to_owned(), true)]
+            calls(
+                "hapax search 빵 --corpus vault <<EOF\nhapax search 가짜 --corpus vault\nEOF\nhapax search 뒤 --corpus vault"
+            ),
+            vec![
+                ("빵".to_owned(), true),
+                ("가짜".to_owned(), true),
+                ("뒤".to_owned(), false)
+            ]
+        );
+        // `<<-` 는 종료 줄 앞 탭을 허용한다. `<<` 의 탭 든 줄은 종료 줄이 아니라 본문이 이어진다.
+        assert_eq!(
+            calls(
+                "cat <<-EOF\n\thapax search 가짜 --corpus vault\n\tEOF\nhapax search 빵 --corpus vault"
+            ),
+            vec![("가짜".to_owned(), true), ("빵".to_owned(), false)]
+        );
+        assert_eq!(
+            calls("cat <<EOF\n\tEOF\nhapax search 빵 --corpus vault"),
+            one("빵", true)
+        );
+        // 본문의 따옴표 하나가 종료 줄 뒤 명령을 삼키지 않는다. 한 줄에 here-doc 이 둘이면 본문도 차례로 둘이다.
+        assert_eq!(
+            calls("cat <<'A' <<B # 주석\nit's\nA\nB 아님\nB\nhapax search 빵 --corpus vault"),
+            one("빵", false)
+        );
+        // `<<<`(here-string)은 본문이 없다.
+        assert_eq!(
+            calls("hapax search 빵 --corpus vault <<< \"x\"\nhapax search 둘 --corpus vault"),
+            vec![("빵".to_owned(), false), ("둘".to_owned(), false)]
+        );
+        // PR #10 재확인 반례: 셋 다 bash 에서 글자 그대로라 표시하지 않는다.
+        assert_eq!(
+            calls(r#"hapax search "비트 시프트 << 연산" --corpus vault"#),
+            one("비트 시프트 << 연산", false)
+        );
+        assert_eq!(
+            calls(r#"hapax search "가격 US$" 1$ "$"x --corpus vault"#),
+            one("가격 US$ 1$ $x", false)
+        );
+        assert_eq!(
+            calls("cat > f <<'EOF'\n본문\nEOF\nhapax search 빵 --corpus vault"),
+            one("빵", false)
+        );
+        // 큰따옴표 안 `$'` 는 글자 그대로다(`$'…'` 는 따옴표 밖에서만 따옴표다).
+        assert_eq!(
+            calls(r#"hapax search "a$'b'" --corpus vault"#),
+            one("a$'b'", false)
         );
         // 표시한 질의는 씨앗 질의 목록에서 빠진다.
         assert!(hapax_searches(r#"hapax search "$Q" --corpus vault"#, "vault").is_empty());
