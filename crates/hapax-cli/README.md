@@ -111,10 +111,10 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
    - manifest 의 `index_checksum` 이 색인 헤더와 다르다(짝이 깨졌다).
 3. `--refresh auto`(기본): 낡았거나 색인이 없으면 다시 만든 뒤 검색한다. stderr 에 한 줄을 남기고 JSON 에 `"refreshed": true` 를 넣는다.
    - **내용이 그대로인 stat 변경(touch)** 은 재색인하지 않는다. 추가·삭제가 없고 설정·분석·판이 같을 때, 크기·mtime 이 바뀐 후보만 읽어 원본 sha256 을 manifest 와 견준다. 모두 같으면 배타 잠금 아래서 manifest 의 (크기, mtime)만 원자적으로 고친다. 색인과 `index_checksum` 은 그대로이고, `"refreshed": false` 이며, stderr 에 한 줄을 남긴다. 제외 폴더 아래 파일의 touch 도 그렇다. 내용 제외·UTF-8 아님·읽기 실패로 빠졌던 파일의 stat 변경은 판단이 바뀔 수 있어 재색인한다.
-4. `--refresh never`: 옛 색인으로 검색하고 JSON 에 `"stale": {"added", "changed", "removed", "skipped"}` 를 넣는다. 사람용 출력은 맨 위에 경고 줄을 낸다.
+4. `--refresh never`: 옛 색인으로 검색하고 JSON 에 `"index_stale": {"added", "changed", "removed", "skipped"}` 를 넣는다. 사람용 출력은 맨 위에 경고 줄을 낸다.
    - 옛 색인을 쓸 수 없으면 오류로 끝낸다. 색인이 없거나, 짝이 깨졌거나, 분석이나 읽기 규칙 판이 바뀐 경우다. 그 색인의 문서 번호를 지금 파일과 대응할 수 없거나, 지금 규칙이라면 빠졌을 줄이 색인에 남아 있을 수 있어서다.
    - 설정이 바뀌어도 오류다. 바뀐 제외 규칙이 옛 색인에는 효력이 없기 때문이다.
-   - touch 만 있으면 같은 방법으로 내용을 확인해 최신으로 본다(`stale` 은 `null`). never 는 manifest 를 고치지 않는다.
+   - touch 만 있으면 같은 방법으로 내용을 확인해 최신으로 본다(`index_stale` 은 `null`). never 는 manifest 를 고치지 않는다.
 5. **hit 마다** 지금 설정의 제외 규칙을 다시 건다. 상대 경로가 제외 폴더 아래이거나, 지금 파일(이름 포함)에 제외 문자열이 있으면 그 hit 는 내지 않는다. 그래서 hit 가 k 개보다 적을 수 있다.
 6. **hit 마다** 원본 파일을 다시 읽어 sha256 을 manifest 와 견준다. 다르거나 파일이 없으면 그 hit 에 `"stale": true` 를 단다. 크기·mtime 이 그대로인 수정(같은 길이로 고치고 mtime 을 되돌린 경우)도 여기서 잡는다. snippet 은 지금 파일에서 내고, 파일이 없으면 빈 문자열이다.
 
@@ -124,13 +124,18 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
 
 ```json
 {"corpus":"notes","snapshot":"<manifest sha256 앞 16자>","arm":"ws","k1":0.9,"b":0.4,"query":"…",
- "refreshed":false,"stale":null,"took_ms":12.3,"truncated":false,
+ "refreshed":false,"index_stale":null,"took_ms":12.3,"truncated":false,
  "hits":[{"id":"n…","path":"/path/to/notes/a/b.md","heading_path":["H1","H2"],"byte_range":[s,e],"line_range":[s,e],
           "score":7.12,"snippet":"…","stale":false,"explain":null}]}
 ```
 
 | 칸 | 뜻 |
 |---|---|
+| `snapshot` | manifest sha256 앞 16자. 같으면 같은 색인·파일 목록이다 |
+| `refreshed` | 이번 호출에서 재색인했다(`auto`). touch 만 고친 경우는 `false` 다 |
+| `index_stale` | 말뭉치 수준의 낡은 정도 `{added, changed, removed, skipped}`. `--refresh never` 로 낡은 색인을 썼을 때만 있고 아니면 `null` |
+| `truncated` | 64 KiB 상한 때문에 뒤쪽 hit 를 버렸다 |
+| `hits[].stale` | 그 hit 의 파일이 색인 뒤 바뀌었거나 없거나 읽을 수 없다(hit 단위 sha256) |
 | `path` | 절대 경로(manifest 의 루트 + 상대 경로) |
 | `byte_range` | 원본 파일 바이트 반열린 구간 `[s, e)`. snippet 창을 가리킨다. 잘린 긴 줄이면 `…` 를 뺀 부분이다 |
 | `line_range` | 1부터 세는 닫힌 구간. snippet 창의 첫 줄과 끝 줄 |

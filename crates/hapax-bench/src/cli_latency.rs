@@ -253,7 +253,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             let response: Value = serde_json::from_slice(&out.stdout)?;
             let timing = stages(&out.stderr)?;
             let hits = response["hits"].as_array().map_or(0, Vec::len);
-            let stale = !response["stale"].is_null();
+            let stale = !response["index_stale"].is_null();
             let truncated = response["truncated"] == true;
             stale_samples += usize::from(stale);
             truncated_samples += usize::from(truncated);
@@ -316,7 +316,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                     wall_ms: wall,
                     took_ms: response["took_ms"].as_f64().unwrap_or(f64::NAN),
                     hits: response["hits"].as_array().map_or(0, Vec::len),
-                    stale: !response["stale"].is_null(),
+                    stale: !response["index_stale"].is_null(),
                     truncated: response["truncated"] == true,
                     refreshed,
                     stages: &timing,

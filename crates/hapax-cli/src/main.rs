@@ -172,7 +172,7 @@ fn run() -> Result<()> {
                 b,
                 query,
                 refreshed: prepared.refreshed.is_some(),
-                stale: prepared.stale,
+                index_stale: prepared.stale,
                 took_ms: timings.elapsed_ms(),
                 truncated: false,
                 hits,

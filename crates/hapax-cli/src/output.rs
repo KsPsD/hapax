@@ -27,8 +27,9 @@ pub struct Response {
     pub query: String,
     /// 이번 호출에서 재색인했다(`--refresh auto`).
     pub refreshed: bool,
-    /// `--refresh never` 로 낡은 색인을 썼으면 낡은 정도, 아니면 null.
-    pub stale: Option<StaleReport>,
+    /// `--refresh never` 로 낡은 색인을 썼으면 낡은 정도, 아니면 null. hit 의 `stale`(그 파일이 색인 뒤 바뀌었나)과
+    /// 다른 것이라 이름을 달리 둔다.
+    pub index_stale: Option<StaleReport>,
     pub took_ms: f64,
     /// 64 KiB 상한 때문에 뒤쪽 hit 를 버렸다.
     pub truncated: bool,
@@ -83,7 +84,7 @@ impl Response {
     /// 사람용: 낡았으면 맨 위에 경고 줄, hit 마다 `점수  경로:시작줄-끝줄  [H1 › H2]` 와 들여 쓴 snippet.
     pub fn to_human(&self) -> String {
         let mut out = String::new();
-        if let Some(stale) = &self.stale {
+        if let Some(stale) = &self.index_stale {
             let _ = writeln!(
                 out,
                 "⚠ 색인이 낡았다(추가 {} · 변경 {} · 삭제 {}{}) — 옛 색인의 결과다. --refresh auto 나 `hapax index --corpus {} --arm {}` 로 다시 만든다",
@@ -163,7 +164,7 @@ mod tests {
             b: 0.4,
             query: "q".into(),
             refreshed: false,
-            stale: None,
+            index_stale: None,
             took_ms: 1.234,
             truncated: false,
             hits,
@@ -189,13 +190,13 @@ mod tests {
         let small = response(vec![hit(0, "짧다")]).to_json_line().unwrap();
         let value: serde_json::Value = serde_json::from_str(&small).unwrap();
         assert_eq!(value["truncated"], false);
-        assert_eq!(value["stale"], serde_json::Value::Null);
+        assert_eq!(value["index_stale"], serde_json::Value::Null);
     }
 
     #[test]
     fn human_output_has_a_header_line_per_hit() {
         let mut r = response(vec![hit(0, "첫 줄\r\n둘째 줄")]);
-        r.stale = Some(StaleReport {
+        r.index_stale = Some(StaleReport {
             added: 1,
             changed: 2,
             removed: 3,

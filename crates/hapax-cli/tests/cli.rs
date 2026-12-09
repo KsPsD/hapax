@@ -164,7 +164,7 @@ fn index_then_search_finds_the_expected_hit() {
     let first = f.search("tantivy", &[]);
     // 색인이 없었으므로 만들고 검색했다.
     assert_eq!(first["refreshed"], true);
-    assert_eq!(first["stale"], Value::Null);
+    assert_eq!(first["index_stale"], Value::Null);
     assert_eq!(first["corpus"], "t");
     assert_eq!(first["arm"], "ws");
     assert_eq!(
@@ -291,7 +291,7 @@ fn stale_files_and_config_under_never_and_auto() {
     let f = Fixture::new();
     basic(&f);
     f.index("ws");
-    let stale = |r: &Value| r["stale"].clone();
+    let stale = |r: &Value| r["index_stale"].clone();
     let fresh = f.search("rust", &["--refresh", "never"]);
     assert_eq!(stale(&fresh), Value::Null);
     assert_eq!(fresh["refreshed"], false);
@@ -411,7 +411,7 @@ fn hits_are_refiltered_with_the_current_content() {
     f.index("ws");
     f.write("a/three.md", "zebraword 셋째 노트\nAcmeCorp 와의 일\n");
     let r = f.search("zebraword", &["--refresh", "never"]);
-    assert_eq!(r["stale"]["changed"], 1);
+    assert_eq!(r["index_stale"]["changed"], 1);
     assert_eq!(paths(&r).len(), 1, "{r}");
     assert!(paths(&r)[0].ends_with("/four.md"));
     assert!(!r.to_string().to_lowercase().contains("acmecorp"));
@@ -425,7 +425,7 @@ fn hits_are_refiltered_with_the_current_content() {
     for refresh in ["auto", "never"] {
         let r = f.search("zebraword", &["--refresh", refresh]);
         assert_eq!(r["refreshed"], false, "{refresh}");
-        assert_eq!(r["stale"], Value::Null, "{refresh}");
+        assert_eq!(r["index_stale"], Value::Null, "{refresh}");
         assert!(r["hits"].as_array().unwrap().is_empty(), "{refresh}: {r}");
     }
 }
@@ -458,7 +458,7 @@ fn touch_without_content_change_does_not_reindex() {
         "never",
     ]);
     let r: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(r["stale"], Value::Null, "{r}");
+    assert_eq!(r["index_stale"], Value::Null, "{r}");
     assert_eq!(r["refreshed"], false);
     assert!(String::from_utf8_lossy(&out.stderr).contains("최신으로 본다"));
     let stat = |m: &Value| {
@@ -475,7 +475,7 @@ fn touch_without_content_change_does_not_reindex() {
     let out = f.ok(&["search", "rust", "--corpus", "t", "--json"]);
     let r: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["refreshed"], false);
-    assert_eq!(r["stale"], Value::Null);
+    assert_eq!(r["index_stale"], Value::Null);
     assert_eq!(r["hits"][0]["stale"], false);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(stderr.contains("파일 2개의 크기·mtime 만"), "{stderr}");
@@ -505,7 +505,7 @@ fn touch_without_content_change_does_not_reindex() {
         "# Rust\n\nRust 로 만든 검색 엔진이다!\nBM25 를 쓴다.\n",
     );
     let r = f.search("rust", &["--refresh", "never"]);
-    assert_eq!(r["stale"]["changed"], 1);
+    assert_eq!(r["index_stale"]["changed"], 1);
     assert_eq!(f.search("rust", &[])["refreshed"], true);
 }
 
@@ -572,7 +572,7 @@ fn hit_level_stale_catches_same_size_same_mtime_edits() {
     set_mtime(&path, mtime);
     for refresh in ["never", "auto"] {
         let r = f.search("rust", &["--refresh", refresh]);
-        assert_eq!(r["stale"], Value::Null);
+        assert_eq!(r["index_stale"], Value::Null);
         assert_eq!(r["refreshed"], false);
         let hit = r["hits"]
             .as_array()
@@ -1027,11 +1027,11 @@ fn unreadable_dirs_and_non_utf8_names_are_skipped_and_counted() {
     assert_eq!(counts["skipped_unreadable_dirs"], usize::from(blocked));
     // never 도 걷기에서 멈추지 않는다.
     let r = f.search("rust", &["--refresh", "never"]);
-    assert_eq!(r["stale"], Value::Null);
+    assert_eq!(r["index_stale"], Value::Null);
     if blocked {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         let r = f.search("rust", &["--refresh", "never"]);
-        assert_eq!(r["stale"]["skipped"], true, "{r}");
+        assert_eq!(r["index_stale"]["skipped"], true, "{r}");
         let r = f.search("rust", &[]);
         assert_eq!(r["refreshed"], true);
         assert_eq!(paths(&r).len(), 2);
@@ -1163,7 +1163,7 @@ fn concurrent_reindex_keeps_the_pair() {
         });
         assert!(f.pair_matches("ws"), "round {round}");
         let r = f.search("rust", &["--refresh", "never"]);
-        assert_eq!(r["stale"], Value::Null, "round {round}");
+        assert_eq!(r["index_stale"], Value::Null, "round {round}");
         let index = Index::open(&f.cache().join("index-ws.idx")).unwrap();
         assert_eq!(index.num_docs(), 201);
     }
