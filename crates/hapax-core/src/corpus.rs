@@ -1,0 +1,498 @@
+//! 마크다운 노트 폴더를 말뭉치로 읽는다. 벤치(`hapax-bench`)의 노트 평가와 CLI(`hapax`)가 같은 규칙을 쓴다.
+//!
+//! - 무엇을 뺄지는 저장소 밖 설정 파일(JSON, [`CorpusConfig`])이 정한다 — 목록 자체가 사적 정보라서다.
+//! - 걷기([`walk`]): 숨김(`.` 으로 시작) 항목은 건너뛰고, 심볼릭 링크는 따라가지 않고 센다. `.md` 정규 파일만 후보다.
+//! - 읽기([`read`]): 후보를 경로순(`PathBuf` 순서)으로 읽는다. 폴더 접두로 빼고, UTF-8 이 아니면 건너뛰고,
+//!   본문(파일 이름 포함)에 제외 문자열이 있으면 뺀다. 색인되는 글은 파일 이름(확장자 뺀 것) 한 줄 + 본문이고
+//!   BOM 은 떼고, 비밀처럼 보이는 줄([`looks_secret`])은 뺀다.
+//! - docid([`docid`])는 노트 상대 경로의 FNV-1a 64 해시(`n` + 16진수 16자리)다.
+//!
+//! 이 규칙이 바뀌면 노트 사본·색인의 지문이 바뀐다. 테스트가 합성 폴더의 (docid, 글) 열 sha256 을 고정한다.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+
+/// 말뭉치 설정. 예: `{"name": "notes", "root": "/path/to/notes", "exclude_dirs": ["Archive/"], "exclude_if_contains": ["회사명"]}`
+#[derive(Debug, Deserialize)]
+pub struct CorpusConfig {
+    /// 말뭉치 이름(캐시 안 폴더 이름).
+    pub name: String,
+    pub root: PathBuf,
+    /// 루트 기준 상대 경로가 이 문자열로 시작하면 뺀다. 문자열 접두라서 폴더는 끝에 `/` 를 붙인다
+    /// (`Archive` 는 `Archived/` 도 뺀다).
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
+    /// 본문(파일 이름 포함)에 이 문자열이 하나라도 있으면 노트를 통째로 뺀다(ASCII 대소문자 무시).
+    #[serde(default)]
+    pub exclude_if_contains: Vec<String>,
+}
+
+impl CorpusConfig {
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
+        Self::from_json(&text).with_context(|| format!("{} JSON", path.display()))
+    }
+
+    /// JSON 글에서 읽는다. 이름은 영숫자·`-`·`_` 만 쓴다.
+    pub fn from_json(text: &str) -> Result<Self> {
+        let config: Self = serde_json::from_str(text)?;
+        ensure!(
+            valid_name(&config.name),
+            "말뭉치 이름 {:?} 은 영숫자·-·_ 만 쓴다",
+            config.name
+        );
+        Ok(config)
+    }
+}
+
+/// 말뭉치 이름 규칙: 비어 있지 않고 ASCII 영숫자·`-`·`_` 만 쓴다(캐시·설정 경로의 한 칸이 된다).
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 비밀처럼 보이는 줄. 열쇠 접두(ghp_·sk-ant- 등)나 열쇠 낱말(password·token 등)이 있고
+/// 숫자와 글자가 섞인 20자 이상의 연속 토큰이 함께 있으면 참이다. 개인 키 머리줄은 그것만으로 참이다.
+/// 넉넉하게 잡는 쪽이다 — 평범한 줄이 몇 개 빠지는 비용이 비밀이 판정 묶음·검색 출력에 섞이는 비용보다 작다.
+pub fn looks_secret(line: &str) -> bool {
+    const PREFIXES: [&str; 9] = [
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "sk-ant-",
+        "sk-proj-",
+        "akia",
+        "aiza",
+    ];
+    const KEYS: [&str; 10] = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "access_key",
+        "credential",
+        "비밀번호",
+        "토큰",
+    ];
+    let lower = line.to_lowercase();
+    if lower.contains("-----begin") && lower.contains("private key") {
+        return true;
+    }
+    let keyed = PREFIXES
+        .iter()
+        .chain(KEYS.iter())
+        .any(|k| lower.contains(k));
+    keyed && credential_run(line)
+}
+
+fn credential_run(line: &str) -> bool {
+    let (mut len, mut digit, mut alpha) = (0usize, false, false);
+    for c in line.chars() {
+        if c.is_ascii_alphanumeric() || "_-+/=.".contains(c) {
+            len += 1;
+            digit |= c.is_ascii_digit();
+            alpha |= c.is_ascii_alphabetic();
+            if len >= 20 && digit && alpha {
+                return true;
+            }
+        } else {
+            (len, digit, alpha) = (0, false, false);
+        }
+    }
+    false
+}
+
+/// 패시지 하나: docid 와 색인되는 글.
+pub struct Passage {
+    pub docid: String,
+    pub text: String,
+}
+
+/// 읽은 노트와 대응표, 뺀 개수.
+pub struct Notes {
+    pub passages: Vec<Passage>,
+    /// (docid, 상대 경로), passages 와 같은 순서.
+    pub paths: Vec<(String, String)>,
+    pub excluded_by_dir: usize,
+    pub excluded_by_content: usize,
+    /// 비밀처럼 보여 버린 줄 수.
+    pub redacted_lines: usize,
+    /// UTF-8 이 아니어서(또는 읽다가 실패해서) 읽지 못한 `.md` 파일 수.
+    pub skipped_non_utf8: usize,
+    /// 따라가지 않은 심볼릭 링크(파일·폴더) 수.
+    pub skipped_links: usize,
+}
+
+/// FNV-1a 64비트(`hapax-eval` 의 `stats::fnv1a64` 와 같은 함수).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut state: u64 = 0xCBF2_9CE4_8422_2325;
+    for &byte in bytes {
+        state ^= u64::from(byte);
+        state = state.wrapping_mul(0x0100_0000_01B3);
+    }
+    state
+}
+
+/// 노트 상대 경로의 docid: `n` + FNV-1a 64 해시 16진수 16자리.
+pub fn docid(relative: &str) -> String {
+    format!("n{:016x}", fnv1a64(relative.as_bytes()))
+}
+
+/// 숨김 항목·심볼릭 링크·`.md` 가 아닌 파일을 거르고, 남은 `.md` 정규 파일마다 `visit` 를 부른다.
+fn visit(
+    dir: &Path,
+    links: &mut usize,
+    visit_file: &mut dyn FnMut(&fs::DirEntry, PathBuf) -> Result<()>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("{} 를 읽지 못했다", dir.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            *links += 1;
+        } else if kind.is_dir() {
+            visit(&path, links, visit_file)?;
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+            visit_file(&entry, path)?;
+        }
+    }
+    Ok(())
+}
+
+/// `.md` 후보 파일을 모은다. 숨김(`.` 으로 시작) 항목은 건너뛰고, 심볼릭 링크는 따라가지 않고 센다.
+/// 순서는 정하지 않는다(부르는 쪽이 정렬한다).
+pub fn walk(dir: &Path, out: &mut Vec<PathBuf>, links: &mut usize) -> Result<()> {
+    visit(dir, links, &mut |_, path| {
+        out.push(path);
+        Ok(())
+    })
+}
+
+/// [`walk`] 와 같은 후보를 같은 규칙으로 모으고, 파일마다 메타데이터(링크를 따라가지 않는 stat)를 붙인다.
+/// 걷는 사이에 지워진 파일(stat 이 `NotFound`)은 후보에서 뺀다. 순서는 정하지 않는다.
+pub fn walk_stat(
+    dir: &Path,
+    out: &mut Vec<(PathBuf, fs::Metadata)>,
+    links: &mut usize,
+) -> Result<()> {
+    visit(dir, links, &mut |entry, path| {
+        match entry.metadata() {
+            Ok(meta) => out.push((path, meta)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("{} 의 stat 이 실패했다", path.display())));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// 루트 기준 상대 경로(UTF-8 이 아닌 이름은 손실 변환).
+pub fn relative_path(root: &Path, file: &Path) -> String {
+    file.strip_prefix(root)
+        .expect("walk 는 root 아래만 돈다")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// 설정의 제외 규칙과 비밀 줄 제거. [`read`] 와 CLI 가 파일 하나를 같은 규칙으로 다루게 한다.
+pub struct Filter {
+    exclude_dirs: Vec<String>,
+    needles: Vec<String>,
+}
+
+impl Filter {
+    pub fn new(config: &CorpusConfig) -> Self {
+        Self {
+            exclude_dirs: config.exclude_dirs.clone(),
+            needles: config
+                .exclude_if_contains
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
+        }
+    }
+
+    /// 상대 경로가 제외 폴더 접두로 시작하는가(파일을 읽기 전에 본다).
+    pub fn excluded_by_dir(&self, relative: &str) -> bool {
+        self.exclude_dirs
+            .iter()
+            .any(|d| relative.starts_with(d.as_str()))
+    }
+
+    /// 파일 내용(UTF-8)으로 색인되는 글을 만든다. 내용 제외 규칙에 걸리면 `None`, 아니면 (글, 버린 비밀 줄 수).
+    pub fn note_text(&self, file: &Path, body: &str) -> Option<(String, usize)> {
+        // BOM 은 본문이 아니다. 남기면 첫 낱말에 붙는다.
+        let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+        let title = file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let text = format!("{title}\n{body}");
+        let lowered = text.to_ascii_lowercase();
+        if self
+            .needles
+            .iter()
+            .any(|needle| lowered.contains(needle.as_str()))
+        {
+            return None;
+        }
+        let mut kept = Vec::new();
+        let mut redacted = 0usize;
+        for line in text.lines() {
+            if looks_secret(line) {
+                redacted += 1;
+            } else {
+                kept.push(line);
+            }
+        }
+        Some((kept.join("\n"), redacted))
+    }
+}
+
+/// docid 가 겹치지 않는지 본다(FNV-1a 64 해시 충돌).
+pub fn ensure_unique_docids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let mut ids: Vec<&str> = ids.into_iter().collect();
+    ids.sort_unstable();
+    let before = ids.len();
+    ids.dedup();
+    ensure!(ids.len() == before, "docid 해시 충돌이 있다");
+    Ok(())
+}
+
+pub fn read(config: &CorpusConfig) -> Result<Notes> {
+    let mut files = Vec::new();
+    let mut skipped_links = 0usize;
+    walk(&config.root, &mut files, &mut skipped_links)?;
+    files.sort();
+    let filter = Filter::new(config);
+    let mut notes = Notes {
+        passages: Vec::new(),
+        paths: Vec::new(),
+        excluded_by_dir: 0,
+        excluded_by_content: 0,
+        redacted_lines: 0,
+        skipped_non_utf8: 0,
+        skipped_links,
+    };
+    for file in files {
+        let relative = relative_path(&config.root, &file);
+        if filter.excluded_by_dir(&relative) {
+            notes.excluded_by_dir += 1;
+            continue;
+        }
+        let Ok(body) = fs::read_to_string(&file) else {
+            notes.skipped_non_utf8 += 1;
+            continue;
+        };
+        let Some((text, redacted)) = filter.note_text(&file, &body) else {
+            notes.excluded_by_content += 1;
+            continue;
+        };
+        notes.redacted_lines += redacted;
+        let id = docid(&relative);
+        notes.paths.push((id.clone(), relative));
+        notes.passages.push(Passage { docid: id, text });
+    }
+    ensure_unique_docids(notes.paths.iter().map(|(id, _)| id.as_str()))?;
+    Ok(notes)
+}
+
+/// 사본 본문에서 내보낼 파일 내용. 사본은 본문 앞에 파일 이름(확장자 뺀 것)을 한 줄 붙여 두었으므로,
+/// 첫 줄이 그 이름이면 뗀다. 비밀처럼 보여 버린 줄은 사본에 없으므로 내보낸 파일에도 없다.
+pub fn file_text<'a>(relative: &str, text: &'a str) -> &'a str {
+    let Some(stem) = Path::new(relative).file_stem().map(|s| s.to_string_lossy()) else {
+        return text;
+    };
+    match text.split_once('\n') {
+        Some((first, rest)) if first == stem.as_ref() => rest,
+        None if text == stem.as_ref() => "",
+        _ => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn file_text_drops_only_the_title_line() {
+        assert_eq!(
+            file_text("a/메모.md", "메모\n첫 줄\n둘째 줄"),
+            "첫 줄\n둘째 줄"
+        );
+        assert_eq!(file_text("a/메모.md", "메모"), "");
+        // 제목 줄이 비밀처럼 보여 빠졌으면 본문을 그대로 둔다.
+        assert_eq!(file_text("a/메모.md", "첫 줄\n둘째 줄"), "첫 줄\n둘째 줄");
+        assert_eq!(file_text("x.md", "x\n"), "");
+    }
+
+    #[test]
+    fn secret_lines() {
+        assert!(looks_secret(
+            "export GITHUB_TOKEN=ghp_a1b2c3d4e5f6g7h8i9j0k1l2"
+        ));
+        assert!(looks_secret("password: Xy7pQ2rT9vW4zK8mN3bL"));
+        assert!(looks_secret("-----BEGIN OPENSSH PRIVATE KEY-----"));
+        assert!(!looks_secret("토큰 수를 세는 방법은 BM25 문서에 있다"));
+        assert!(!looks_secret("token 은 분석기의 출력 단위다"));
+        assert!(!looks_secret(
+            "커밋 1a695b5c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a 를 보라"
+        ));
+    }
+
+    #[test]
+    fn docid_is_stable() {
+        assert_eq!(docid("a/b.md"), docid("a/b.md"));
+        assert_ne!(docid("a/b.md"), docid("a/c.md"));
+        assert!(docid("a/b.md").starts_with('n') && docid("a/b.md").len() == 17);
+        // FNV-1a 64 의 알려진 값.
+        assert_eq!(docid(""), "ncbf29ce484222325");
+        assert_eq!(docid("a"), "naf63dc4c8601ec8c");
+    }
+
+    #[test]
+    fn config_names_are_checked() {
+        let ok =
+            CorpusConfig::from_json(r#"{"name": "vault-1_a", "root": "/path/to/notes"}"#).unwrap();
+        assert_eq!(ok.name, "vault-1_a");
+        assert!(ok.exclude_dirs.is_empty() && ok.exclude_if_contains.is_empty());
+        for bad in ["", "a/b", "../x", "노트", "a b"] {
+            let json = format!(r#"{{"name": {bad:?}, "root": "/path/to/notes"}}"#);
+            assert!(CorpusConfig::from_json(&json).is_err(), "{bad}");
+        }
+    }
+
+    /// 합성 폴더를 만든다. 경우: BOM·CRLF, 비밀 줄, UTF-8 아님, 제외 폴더(접두 함정 포함), 내용·파일 이름 제외,
+    /// 숨김 폴더·파일, `.md` 아닌 파일, 심볼릭 링크(파일·폴더), 빈 파일, 중첩 한글 경로, `PathBuf` 순서와 문자열
+    /// 순서가 다른 이름(`a-b.md` 와 `a/…`).
+    #[cfg(unix)]
+    pub(crate) fn synthetic(root: &Path) -> CorpusConfig {
+        let _ = fs::remove_dir_all(root);
+        for dir in ["a", "Archive", "Archived", "b", ".hidden", "c", "m/중첩"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let files: [(&str, &[u8]); 14] = [
+            ("a/bom.md", "\u{feff}첫 줄\r\n둘째 줄\r\n".as_bytes()),
+            (
+                "a/secret.md",
+                "앞 줄\npassword: Xy7pQ2rT9vW4zK8mN3bL\n뒷 줄".as_bytes(),
+            ),
+            ("a/latin1.md", &[0xC0, 0xFF, b'\n']),
+            ("Archive/old.md", "보관한 노트".as_bytes()),
+            ("Archived/kept.md", "접두가 다르면 남는다".as_bytes()),
+            ("b/mention.md", "이 노트는 ACME 를 언급한다".as_bytes()),
+            ("b/acme-memo.md", "파일 이름으로 빠진다".as_bytes()),
+            (".hidden/h.md", "숨김 폴더".as_bytes()),
+            ("c/.h.md", "숨김 파일".as_bytes()),
+            ("c/notes.txt", "md 가 아니다".as_bytes()),
+            ("z.md", b""),
+            ("m/중첩/깊은.md", "# 제목\n\n본문 Rust BM25\n".as_bytes()),
+            ("a-b.md", "문자열 순서로는 a/ 보다 앞".as_bytes()),
+            ("a/z.md", "끝 줄에 개행 없음".as_bytes()),
+        ];
+        for (path, bytes) in files {
+            fs::write(root.join(path), bytes).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("a/bom.md"), root.join("link.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("a"), root.join("linkdir")).unwrap();
+        CorpusConfig {
+            name: "t".into(),
+            root: root.to_path_buf(),
+            exclude_dirs: vec!["Archive/".into()],
+            exclude_if_contains: vec!["Acme".into()],
+        }
+    }
+
+    /// (docid, 글) 열의 sha256: 항목마다 u64 길이 ‖ docid ‖ u64 길이 ‖ 글.
+    fn sequence_sha256(notes: &Notes) -> String {
+        let mut hasher = Sha256::new();
+        for passage in &notes.passages {
+            for part in [&passage.docid, &passage.text] {
+                hasher.update((part.len() as u64).to_le_bytes());
+                hasher.update(part.as_bytes());
+            }
+        }
+        crate::analysis::hex(&hasher.finalize())
+    }
+
+    /// 벤치에서 옮겨 오기 전 코드(`hapax-bench::notes::read`)가 같은 합성 폴더에서 낸 값으로 고정한다.
+    #[cfg(unix)]
+    #[test]
+    fn read_is_pinned_on_a_synthetic_folder() {
+        let root = std::env::temp_dir().join(format!("hapax-corpus-pin-{}", std::process::id()));
+        let config = synthetic(&root);
+        let notes = read(&config).unwrap();
+        let order: Vec<&str> = notes.paths.iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "Archived/kept.md",
+                "a/bom.md",
+                "a/secret.md",
+                "a/z.md",
+                "a-b.md",
+                "m/중첩/깊은.md",
+                "z.md"
+            ]
+        );
+        assert_eq!(notes.passages[1].text, "bom\n첫 줄\n둘째 줄");
+        assert_eq!(notes.passages[2].text, "secret\n앞 줄\n뒷 줄");
+        assert_eq!(notes.passages[6].text, "z");
+        assert_eq!(
+            (
+                notes.excluded_by_dir,
+                notes.excluded_by_content,
+                notes.redacted_lines,
+                notes.skipped_non_utf8,
+                notes.skipped_links
+            ),
+            (1, 2, 1, 1, 2)
+        );
+        assert_eq!(sequence_sha256(&notes), PINNED_SEQUENCE_SHA256);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    const PINNED_SEQUENCE_SHA256: &str =
+        "b78cc4185de5205406642241bfb885c57dcedec116ed6274ca875128a270c68e";
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_stat_finds_what_walk_finds() {
+        let root = std::env::temp_dir().join(format!("hapax-corpus-stat-{}", std::process::id()));
+        let config = synthetic(&root);
+        let (mut plain, mut plain_links) = (Vec::new(), 0);
+        walk(&config.root, &mut plain, &mut plain_links).unwrap();
+        let (mut stat, mut stat_links) = (Vec::new(), 0);
+        walk_stat(&config.root, &mut stat, &mut stat_links).unwrap();
+        plain.sort();
+        stat.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(plain_links, stat_links);
+        assert_eq!(
+            plain,
+            stat.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>()
+        );
+        for (path, meta) in &stat {
+            assert_eq!(meta.len(), fs::metadata(path).unwrap().len());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

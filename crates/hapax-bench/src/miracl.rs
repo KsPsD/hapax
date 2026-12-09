@@ -162,11 +162,8 @@ pub fn compose(title: &str, text: &str) -> String {
     format!("{title}\n{text}")
 }
 
-/// 패시지 하나. 본문은 "제목\n본문" 으로 한 필드에 넣는다.
-pub struct Passage {
-    pub docid: String,
-    pub text: String,
-}
+/// 패시지 하나. 본문은 "제목\n본문" 으로 한 필드에 넣는다(노트 말뭉치와 같은 타입).
+pub use hapax_core::corpus::Passage;
 
 #[derive(Deserialize)]
 struct RawPassage {
