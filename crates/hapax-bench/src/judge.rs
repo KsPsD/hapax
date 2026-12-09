@@ -915,27 +915,9 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 가짜 claude 를 실행 파일로 쓴다. 이 프로세스가 쓰기 fd 를 열면, 그동안 다른 시험 스레드가 fork 한 자식이 그
-    /// fd 를 exec 전까지 쥐고 있어 이 파일을 실행할 때 ETXTBSY(Text file busy)가 날 수 있다(병렬 시험에서 한 번 났다).
-    /// 그래서 쓰기는 다른 프로세스(`sh`)가 한다.
+    /// 가짜 claude 를 실행 파일로 쓴다(ETXTBSY 를 피해 다른 프로세스가 쓴다).
     #[cfg(unix)]
-    fn write_fake_claude(path: &Path, script: &str) {
-        use std::io::Write as _;
-        let mut child = Command::new("sh")
-            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-            .arg(path)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(script.as_bytes())
-            .unwrap();
-        assert!(child.wait().unwrap().success());
-    }
+    use crate::testutil::write_executable as write_fake_claude;
 
     /// 시험 프로세스 환경 가운데 판정자에게 넘길 것(가짜 claude 가 `sh`·`cat` 을 찾게 PATH 가 든다).
     static PASS: std::sync::LazyLock<Vec<(String, String)>> =

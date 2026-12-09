@@ -59,6 +59,8 @@ mod notes;
 mod pool;
 mod query;
 mod seeds;
+#[cfg(test)]
+mod testutil;
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
