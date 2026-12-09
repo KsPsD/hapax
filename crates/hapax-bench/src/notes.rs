@@ -24,7 +24,8 @@ pub struct CorpusConfig {
     /// 캐시 안 폴더 이름(`$CACHE/notes/<name>/`).
     pub name: String,
     pub root: PathBuf,
-    /// 루트 기준 상대 경로가 이 문자열로 시작하면 뺀다.
+    /// 루트 기준 상대 경로가 이 문자열로 시작하면 뺀다. 문자열 접두라서 폴더는 끝에 `/` 를 붙인다
+    /// (`Archive` 는 `Archived/` 도 뺀다).
     #[serde(default)]
     pub exclude_dirs: Vec<String>,
     /// 본문(파일 이름 포함)에 이 문자열이 하나라도 있으면 노트를 통째로 뺀다(ASCII 대소문자 무시).
@@ -115,13 +116,18 @@ pub struct Notes {
     pub excluded_by_content: usize,
     /// 비밀처럼 보여 버린 줄 수.
     pub redacted_lines: usize,
+    /// UTF-8 이 아니어서 읽지 못한 `.md` 파일 수.
+    pub skipped_non_utf8: usize,
+    /// 따라가지 않은 심볼릭 링크(파일·폴더) 수.
+    pub skipped_links: usize,
 }
 
 pub fn docid(relative: &str) -> String {
     format!("n{:016x}", fnv1a64(FNV_OFFSET, relative.as_bytes()))
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+/// 숨김(`.` 으로 시작) 항목은 건너뛰고, 심볼릭 링크는 따라가지 않고 센다.
+fn walk(dir: &Path, out: &mut Vec<PathBuf>, links: &mut usize) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("{} 를 읽지 못했다", dir.display()))?
     {
         let entry = entry?;
@@ -131,8 +137,10 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         }
         let path = entry.path();
         let kind = entry.file_type()?;
-        if kind.is_dir() {
-            walk(&path, out)?;
+        if kind.is_symlink() {
+            *links += 1;
+        } else if kind.is_dir() {
+            walk(&path, out, links)?;
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "md") {
             out.push(path);
         }
@@ -142,7 +150,8 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 
 pub fn read(config: &CorpusConfig) -> Result<Notes> {
     let mut files = Vec::new();
-    walk(&config.root, &mut files)?;
+    let mut skipped_links = 0usize;
+    walk(&config.root, &mut files, &mut skipped_links)?;
     files.sort();
     let needles: Vec<String> = config
         .exclude_if_contains
@@ -155,6 +164,8 @@ pub fn read(config: &CorpusConfig) -> Result<Notes> {
         excluded_by_dir: 0,
         excluded_by_content: 0,
         redacted_lines: 0,
+        skipped_non_utf8: 0,
+        skipped_links,
     };
     for file in files {
         let relative = file
@@ -171,8 +182,11 @@ pub fn read(config: &CorpusConfig) -> Result<Notes> {
             continue;
         }
         let Ok(body) = fs::read_to_string(&file) else {
-            continue; // UTF-8 아님
+            notes.skipped_non_utf8 += 1;
+            continue;
         };
+        // BOM 은 본문이 아니다. 남기면 첫 낱말에 붙는다.
+        let body = body.strip_prefix('\u{feff}').unwrap_or(&body);
         let title = file
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -309,6 +323,8 @@ mod tests {
             excluded_by_dir: 0,
             excluded_by_content: 0,
             redacted_lines: 0,
+            skipped_non_utf8: 0,
+            skipped_links: 0,
         };
         let first = write_snapshot(&dir, &notes("b\n첫 줄\t탭과 \"따옴표\"")).unwrap();
         let read = read_snapshot(&dir).unwrap();
@@ -319,6 +335,27 @@ mod tests {
         assert_ne!(second, first);
         assert_eq!(read_snapshot(&dir).unwrap().fingerprint, second);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_counts_what_it_skips_and_drops_the_bom() {
+        let root = std::env::temp_dir().join(format!("hapax-notes-read-{}", std::process::id()));
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/bom.md"), "\u{feff}첫 줄\n둘째 줄").unwrap();
+        fs::write(root.join("a/latin1.md"), [0xC0u8, 0xFF, b'\n']).unwrap();
+        std::os::unix::fs::symlink(root.join("a/bom.md"), root.join("link.md")).unwrap();
+        let config = CorpusConfig {
+            name: "t".into(),
+            root: root.clone(),
+            exclude_dirs: Vec::new(),
+            exclude_if_contains: Vec::new(),
+        };
+        let notes = read(&config).unwrap();
+        assert_eq!(notes.passages.len(), 1);
+        assert_eq!(notes.passages[0].text, "bom\n첫 줄\n둘째 줄");
+        assert_eq!((notes.skipped_non_utf8, notes.skipped_links), (1, 1));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

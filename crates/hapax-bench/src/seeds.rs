@@ -1,8 +1,12 @@
 //! 에이전트 세션 기록(Claude Code jsonl)에서 특정 말뭉치를 검색한 호출을 뽑는다 — 실제 정보 요구의 씨앗.
 //!
 //! 한 씨앗 = 검색 호출 하나(rg·grep 셸 명령 또는 Grep 도구) + 그 직전 사용자 지시 일부 +
-//! 검색 뒤 `lookahead` 번 안에 연(Read) 대상 말뭉치 파일들(암묵적 정답 후보).
+//! 검색 뒤 `lookahead` 번 안에 연(Read) 대상 말뭉치 노트(`.md`)들(암묵적 정답 후보).
 //! 출력은 비공개 자료다. 저장소 밖이나 `data/private/` 아래에만 써라.
+//!
+//! 잡는 범위: 명령(또는 Grep 경로)에 말뭉치 경로 조각이 든 검색만 잡는다. 작업 폴더가 말뭉치라 상대 경로로
+//! 검색한 호출과, 하위 폴더의 서브에이전트 기록은 빠진다. 그래서 씨앗 수는 실제 검색 수보다 적다.
+//! 비밀처럼 보이는 줄([`crate::notes::looks_secret`])이 질의에 있으면 씨앗을 버리고, 직전 지시에서는 그 줄을 지운다.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -11,6 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
+
+use crate::notes::looks_secret;
 
 #[derive(Debug, Serialize)]
 pub struct Seed {
@@ -51,9 +57,43 @@ fn is_search_command(command: &str) -> bool {
         })
 }
 
+/// `path` 안에서 `root` 조각 뒤의 상대 경로. 조각 바로 뒤가 `/` 이거나 경로 끝이어야 한다
+/// (`/notes` 가 `/notes-old/a.md` 를 잡지 않게).
 fn relative(path: &str, root: &str) -> Option<String> {
-    path.find(root)
-        .map(|at| path[at + root.len()..].trim_start_matches('/').to_owned())
+    let root = root.trim_end_matches('/');
+    path.match_indices(root).find_map(|(at, _)| {
+        let rest = &path[at + root.len()..];
+        (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/').to_owned())
+    })
+}
+
+/// 사용자가 쓴 지시가 아니라 하네스가 넣은 글(스킬 본문·작업 알림·압축 요약·system-reminder 등)인가.
+fn injected(record: &Value, text: &str) -> bool {
+    let flag = |key: &str| record.get(key).and_then(Value::as_bool) == Some(true);
+    let text = text.trim_start();
+    flag("isMeta")
+        || flag("isCompactSummary")
+        || flag("isVisibleInTranscriptOnly")
+        || [
+            "<task-notification>",
+            "<system-reminder>",
+            "<command-name>",
+            "<command-message>",
+            "<local-command-stdout>",
+            "Base directory for this skill",
+            "This session is being continued",
+            "Caveat: The messages below",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+}
+
+/// 비밀처럼 보이는 줄을 지운다.
+fn without_secrets(text: &str) -> String {
+    text.lines()
+        .filter(|line| !looks_secret(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn user_text(message: &Value) -> Option<String> {
@@ -90,8 +130,8 @@ fn session_events(path: &Path, root: &str) -> Result<Vec<Event>> {
             .to_owned();
         match record.get("type").and_then(Value::as_str) {
             Some("user") => {
-                if let Some(text) = user_text(message) {
-                    last_user = text.chars().take(CONTEXT_CHARS).collect();
+                if let Some(text) = user_text(message).filter(|text| !injected(&record, text)) {
+                    last_user = without_secrets(&text).chars().take(CONTEXT_CHARS).collect();
                 }
             }
             Some("assistant") => {
@@ -123,8 +163,8 @@ fn session_events(path: &Path, root: &str) -> Result<Vec<Event>> {
                             user_context: last_user.clone(),
                         },
                         Some("Read") => match relative(field("file_path"), root) {
-                            Some(file) => Event::Read(file),
-                            None => Event::Other,
+                            Some(file) if file.ends_with(".md") => Event::Read(file),
+                            _ => Event::Other,
                         },
                         _ => Event::Other,
                     };
@@ -201,14 +241,26 @@ impl Filter {
     }
 }
 
+/// 버린 씨앗 수.
+#[derive(Debug, Default, Serialize)]
+pub struct Dropped {
+    /// 질의에 비밀처럼 보이는 줄이 있었다.
+    pub secret: usize,
+    /// 질의·직전 지시가 말뭉치에서 뺀 주제를 말했다.
+    pub excluded_topic: usize,
+    /// 연 노트가 있었는데 모두 말뭉치에서 뺀 폴더였다.
+    pub excluded_files: usize,
+}
+
 /// `sessions` 아래 프로젝트 폴더들의 세션 jsonl 에서 `root` 를 검색한 호출을 뽑는다.
 pub fn extract(
     sessions: &Path,
     root: &str,
     filter: &Filter,
     lookahead: usize,
-) -> Result<Vec<Seed>> {
+) -> Result<(Vec<Seed>, Dropped)> {
     let mut seeds = Vec::new();
+    let mut dropped = Dropped::default();
     for file in session_files(sessions)? {
         let project = file
             .parent()
@@ -233,7 +285,12 @@ pub fn extract(
             else {
                 continue;
             };
+            if query.lines().any(looks_secret) {
+                dropped.secret += 1;
+                continue;
+            }
             if filter.mentions_excluded(query) || filter.mentions_excluded(user_context) {
+                dropped.excluded_topic += 1;
                 continue;
             }
             let mut opened: Vec<String> = Vec::new();
@@ -247,6 +304,7 @@ pub fn extract(
                 }
             }
             if any_opened && opened.is_empty() {
+                dropped.excluded_files += 1;
                 continue;
             }
             seeds.push(Seed {
@@ -260,7 +318,7 @@ pub fn extract(
             });
         }
     }
-    Ok(seeds)
+    Ok((seeds, dropped))
 }
 
 #[cfg(test)]
@@ -307,5 +365,24 @@ mod tests {
             Some("a/b.md".into())
         );
         assert_eq!(relative("/elsewhere/b.md", "/notes"), None);
+        // 조각 뒤가 경로 경계가 아니면 잡지 않는다. 뒤쪽에 경계가 맞는 자리가 있으면 그걸 쓴다.
+        assert_eq!(relative("/home/u/notes-old/b.md", "/notes"), None);
+        assert_eq!(
+            relative("/x/notes-old/y/notes/c.md", "/notes/"),
+            Some("c.md".into())
+        );
+    }
+
+    #[test]
+    fn injected_text_is_not_user_context() {
+        let plain = serde_json::json!({"type": "user"});
+        assert!(!injected(&plain, "노트에서 빵 레시피 찾아줘"));
+        assert!(injected(&plain, "<system-reminder>\n…"));
+        assert!(injected(&plain, "Base directory for this skill: /x"));
+        assert!(injected(&serde_json::json!({"isMeta": true}), "아무 글"));
+        assert_eq!(
+            without_secrets("찾아줘\nexport GITHUB_TOKEN=ghp_a1b2c3d4e5f6g7h8i9j0k1l2\n끝"),
+            "찾아줘\n끝"
+        );
     }
 }

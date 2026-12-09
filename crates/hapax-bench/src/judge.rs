@@ -3,25 +3,65 @@
 //! 판정 묶음(`pool` 이 만든 `<qid>.md`)마다 새 맥락의 `claude -p` 를 한 번 부르고, 답을 풀과 대조해
 //! qrels 로 쓴다.
 //!
-//! - 판정자는 도구·MCP 없이 묶음만 본다(`--tools ""`, `--strict-mcp-config`). 작업 폴더는 빈 임시 폴더다.
-//! - 판정 기준은 이 크레이트에 고정한 [`RUBRIC`] 이다. 그 지문(FNV-1a 64)을 요약에 적는다.
+//! - 판정자는 기준과 묶음만 본다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고([`CLAUDE_FLAGS`]),
+//!   도구를 주지 않는다. 작업 폴더는 빈 임시 폴더다.
+//! - 판정 기준은 이 크레이트에 고정한 [`RUBRIC`] 이다.
 //! - 답의 문서 집합이 풀과 다르거나 호출이 실패하면 다시 부른다. 정해진 횟수 안에 안 맞으면 오류로 멈춘다.
-//! - 이미 qrels 가 있는 질의는 건너뛴다. 그래서 끊긴 판정을 같은 명령으로 이어 갈 수 있다.
+//! - 질의마다 판정 조건(모델·기준 지문·판정자에게 준 글의 지문·플래그·CLI 판)을 `<qid>.meta.json` 에 남긴다.
+//!   파일은 임시 이름으로 쓴 뒤 바꾸고, `<qid>.qrels` 를 마지막에 쓴다.
+//! - 이미 qrels 가 있는 질의는 건너뛴다. 그래서 끊긴 판정을 같은 명령으로 이어 갈 수 있다. 건너뛰기 전에
+//!   남은 판정이 지금 조건과 같은지(모델·기준·묶음·플래그), qrels 가 풀과 같은 문서 집합인지 확인하고,
+//!   다르면 오류로 멈춘다. 그래서 한 출력 폴더의 `all.qrels` 는 늘 한 조건의 판정이다.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, bail, ensure};
 use hapax_eval::stats::{FNV_OFFSET, fnv1a64};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// 판정 기준. 묶음 앞에 붙여 판정자에게 준다.
 pub const RUBRIC: &str = include_str!("judge_rubric.md");
 
 pub fn rubric_fingerprint() -> String {
-    format!("{:016x}", fnv1a64(FNV_OFFSET, RUBRIC.as_bytes()))
+    fingerprint(RUBRIC)
+}
+
+fn fingerprint(text: &str) -> String {
+    format!("{:016x}", fnv1a64(FNV_OFFSET, text.as_bytes()))
+}
+
+/// 판정 호출의 고정 플래그(`--model` 은 따로 붙인다).
+///
+/// - `--safe-mode`: CLAUDE.md·스킬·플러그인·훅·MCP 같은 사용자 맞춤을 끈다.
+/// - `--setting-sources ""`: 사용자·프로젝트 설정 파일을 읽지 않는다.
+/// - `--tools ""`·`--strict-mcp-config`: 도구가 없다.
+///
+/// 이게 없으면 사용자의 전역 지시·훅 출력이 판정 맥락에 섞여 판정이 장비마다 달라진다(PR #4 리뷰).
+pub const CLAUDE_FLAGS: &[&str] = &[
+    "-p",
+    "--safe-mode",
+    "--setting-sources",
+    "",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+    "--output-format",
+    "json",
+];
+
+/// 기록용 플래그 문자열. 빈 인자는 `""` 로 보인다.
+pub fn flags_label() -> String {
+    CLAUDE_FLAGS
+        .iter()
+        .map(|flag| if flag.is_empty() { "\"\"" } else { flag })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +127,7 @@ pub fn match_pool(
 }
 
 /// `claude -p --output-format json` 출력에서 꺼낸 것.
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Call {
     pub result: String,
     pub is_error: bool,
@@ -123,27 +163,18 @@ pub fn parse_cli_json(text: &str) -> Result<Call> {
 }
 
 /// 새 맥락의 `claude -p` 를 빈 작업 폴더에서 한 번 부른다. (원래 JSON, 벽시계 초)를 돌려준다.
-fn call_claude(claude: &str, model: &str, prompt: &str, workdir: &Path) -> Result<(String, f64)> {
+fn call_claude(claude: &Path, model: &str, prompt: &str, workdir: &Path) -> Result<(String, f64)> {
     use std::io::Write as _;
     let started = Instant::now();
     let mut child = Command::new(claude)
-        .args([
-            "-p",
-            "--model",
-            model,
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--no-session-persistence",
-            "--output-format",
-            "json",
-        ])
+        .args(CLAUDE_FLAGS)
+        .args(["--model", model])
         .current_dir(workdir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("{claude} 를 실행하지 못했다"))?;
+        .with_context(|| format!("{} 를 실행하지 못했다", claude.display()))?;
     // 쓰기를 따로 돌린다. 자식이 stdin 을 다 읽기 전에 stdout·stderr 를 채우면 한 스레드로는 서로 기다린다.
     let mut stdin = child.stdin.take().context("stdin 을 열지 못했다")?;
     let input = prompt.to_owned();
@@ -167,23 +198,44 @@ fn call_claude(claude: &str, model: &str, prompt: &str, workdir: &Path) -> Resul
     ))
 }
 
-/// 질의 하나의 판정 결과(요약용).
-#[derive(Debug, Serialize)]
+/// 질의 하나의 판정 조건과 결과(`<qid>.meta.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryLog {
     pub qid: String,
+    /// `--model` 로 준 이름. 실제 모델은 `call.model` 이다.
+    pub model: String,
+    /// 판정 기준 지문.
+    pub rubric: String,
+    /// 판정자에게 준 글(기준 + 묶음)의 지문. 말뭉치·풀·본문 자르기가 바뀌면 달라진다.
+    pub prompt: String,
+    /// claude 호출 플래그([`flags_label`]).
+    pub flags: String,
+    /// `claude --version` 출력.
+    pub cli_version: String,
     pub pairs: usize,
     pub attempts: usize,
     pub wall_secs: f64,
     pub call: Call,
 }
 
+/// 출력 폴더 전체의 요약(`summary.json`). 이번 실행분이 아니라 폴더에 있는 판정 전부를 모은다.
 #[derive(Debug, Serialize)]
 pub struct Summary {
     pub model: String,
     pub rubric: String,
+    pub flags: String,
+    /// 판정에 쓰인 CLI 판(여럿이면 이어 간 사이에 바뀐 것이다).
+    pub cli_versions: BTreeSet<String>,
+    /// 묶음을 만든 노트 사본의 sha256(`pool.json` 이 있으면).
+    pub snapshot: Option<String>,
     pub judged_now: usize,
     pub skipped: usize,
+    /// 판정이 끝난 질의 수와 아직 안 한 질의 수.
+    pub judged: usize,
+    pub pending: usize,
     pub pairs: usize,
+    pub wall_secs: f64,
+    pub cost_usd: f64,
     pub queries: Vec<QueryLog>,
 }
 
@@ -191,6 +243,7 @@ pub struct Options<'a> {
     pub packets: &'a Path,
     pub out: &'a Path,
     pub model: &'a str,
+    /// claude 실행 파일. `/` 가 들어 있으면 지금 폴더 기준 경로로 풀고, 아니면 PATH 에서 찾는다.
     pub claude: &'a str,
     pub attempts: usize,
     pub qids: &'a [String],
@@ -225,6 +278,80 @@ pub fn read_pool(packets: &Path) -> Result<Vec<(String, Vec<String>)>> {
     Ok(pool)
 }
 
+/// `path` 에 임시 이름으로 쓴 뒤 이름을 바꾼다. 쓰다 끊겨도 반쯤 쓴 파일이 제 이름으로 남지 않는다.
+fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    let name = path
+        .file_name()
+        .context("파일 이름이 없다")?
+        .to_string_lossy()
+        .into_owned();
+    let partial = path.with_file_name(format!("{name}.partial"));
+    fs::write(&partial, contents)?;
+    fs::rename(&partial, path)?;
+    Ok(())
+}
+
+/// qrels 본문이 이 질의·풀과 맞는지 본다: 줄마다 `qid 0 docid 등급`, 등급 0–2, 문서 집합이 풀과 같다.
+pub fn verify_qrels(qid: &str, pool: &[String], text: &str) -> std::result::Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let cells: Vec<&str> = line.split_whitespace().collect();
+        let [q, _, docid, grade] = cells.as_slice() else {
+            return Err(format!("qrels 줄 형식이 아니다: {line}"));
+        };
+        if *q != qid || !matches!(*grade, "0" | "1" | "2") {
+            return Err(format!("qrels 줄이 이 질의의 0–2 등급이 아니다: {line}"));
+        }
+        if !seen.insert((*docid).to_owned()) {
+            return Err(format!("qrels 에 {docid} 가 두 번 있다"));
+        }
+    }
+    let expected: BTreeSet<String> = pool.iter().cloned().collect();
+    if seen != expected {
+        let missing = expected.difference(&seen).count();
+        let extra = seen.difference(&expected).count();
+        return Err(format!(
+            "qrels 가 풀과 다르다: 빠짐 {missing} · 풀 밖 {extra}"
+        ));
+    }
+    Ok(())
+}
+
+/// 남은 판정 기록이 지금 조건과 같은지 본다. 다르면 무엇이 다른지 말한다.
+fn same_condition(log: &QueryLog, expected: &QueryLog) -> std::result::Result<(), String> {
+    let fields = [
+        ("모델", &log.model, &expected.model),
+        ("기준 지문", &log.rubric, &expected.rubric),
+        ("묶음(판정자에게 준 글) 지문", &log.prompt, &expected.prompt),
+        ("플래그", &log.flags, &expected.flags),
+    ];
+    for (name, had, now) in fields {
+        if had != now {
+            return Err(format!("{name}: 남은 판정 {had} · 지금 {now}"));
+        }
+    }
+    Ok(())
+}
+
+fn claude_version(claude: &Path) -> String {
+    Command::new(claude)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// `/` 가 든 실행 파일 경로는 지금 폴더 기준으로 푼다(판정은 임시 폴더에서 돌아서 상대 경로가 깨진다).
+fn resolve_claude(claude: &str) -> Result<PathBuf> {
+    if claude.contains('/') {
+        fs::canonicalize(claude).with_context(|| format!("{claude} 가 없다"))
+    } else {
+        Ok(PathBuf::from(claude))
+    }
+}
+
 fn temp_workdir() -> Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -234,9 +361,11 @@ fn temp_workdir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// 묶음을 판정해 `out/<qid>.qrels`·`<qid>.reasons.tsv`·`<qid>.json`, 끝에 `all.qrels`·`summary.json` 을 쓴다.
+/// 묶음을 판정해 `out/<qid>.qrels`·`<qid>.reasons.tsv`·`<qid>.json`(원래 출력)·`<qid>.meta.json`(조건),
+/// 끝에 폴더 전체의 `all.qrels`·`summary.json` 을 쓴다.
 pub fn run(options: &Options<'_>) -> Result<Summary> {
     ensure!(options.attempts >= 1, "attempts 는 1 이상이어야 한다");
+    let claude = resolve_claude(options.claude)?;
     let pool = read_pool(options.packets)?;
     let chosen: Vec<&(String, Vec<String>)> = if options.qids.is_empty() {
         pool.iter().collect()
@@ -252,37 +381,72 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             .collect::<Result<_>>()?
     };
     fs::create_dir_all(options.out)?;
-    let workdir = temp_workdir()?;
-    let mut summary = Summary {
-        model: options.model.to_owned(),
-        rubric: rubric_fingerprint(),
-        judged_now: 0,
-        skipped: 0,
-        pairs: 0,
-        queries: Vec::new(),
+    let cli_version = claude_version(&claude);
+    let expected = |qid: &str| -> Result<(String, QueryLog)> {
+        let packet_path = options.packets.join(format!("{qid}.md"));
+        let packet = fs::read_to_string(&packet_path)
+            .with_context(|| format!("{} 를 읽지 못했다", packet_path.display()))?;
+        let prompt = format!("{RUBRIC}{packet}");
+        let log = QueryLog {
+            qid: qid.to_owned(),
+            model: options.model.to_owned(),
+            rubric: rubric_fingerprint(),
+            prompt: fingerprint(&prompt),
+            flags: flags_label(),
+            cli_version: cli_version.clone(),
+            pairs: 0,
+            attempts: 0,
+            wall_secs: 0.0,
+            call: Call::default(),
+        };
+        Ok((prompt, log))
     };
+    // 남은 판정을 읽고 지금 조건·풀과 대조한다. 맞으면 그 기록을 돌려준다.
+    let existing = |qid: &str, docs: &[String], expected: &QueryLog| -> Result<Option<QueryLog>> {
+        let qrels_path = options.out.join(format!("{qid}.qrels"));
+        if !qrels_path.exists() {
+            return Ok(None);
+        }
+        let meta_path = options.out.join(format!("{qid}.meta.json"));
+        let meta = fs::read_to_string(&meta_path).with_context(|| {
+            format!(
+                "{} 가 없다 — 조건 기록 없이 남은 판정이다. 그 질의의 파일을 지우고 다시 돌려라",
+                meta_path.display()
+            )
+        })?;
+        let log: QueryLog = serde_json::from_str(&meta)
+            .with_context(|| format!("{} 를 읽지 못했다", meta_path.display()))?;
+        if let Err(problem) = same_condition(&log, expected) {
+            bail!(
+                "{qid}: 남은 판정과 지금 조건이 다르다 — {problem}. 다른 --out 을 쓰거나 그 판정을 지워라"
+            );
+        }
+        let text = fs::read_to_string(&qrels_path)?;
+        if let Err(problem) = verify_qrels(qid, docs, &text) {
+            bail!("{qid}: 남은 qrels 가 맞지 않는다 — {problem}");
+        }
+        Ok(Some(log))
+    };
+    let workdir = temp_workdir()?;
+    let mut judged_now = 0usize;
+    let mut skipped = 0usize;
     let result = (|| -> Result<()> {
         for (qid, docs) in &chosen {
-            let qrels_path = options.out.join(format!("{qid}.qrels"));
-            if qrels_path.exists() {
-                summary.skipped += 1;
+            let (prompt, expected) = expected(qid)?;
+            if existing(qid, docs, &expected)?.is_some() {
+                skipped += 1;
                 continue;
             }
-            let packet_path = options.packets.join(format!("{qid}.md"));
-            let packet = fs::read_to_string(&packet_path)
-                .with_context(|| format!("{} 를 읽지 못했다", packet_path.display()))?;
-            let prompt = format!("{RUBRIC}{packet}");
             let mut last_problem = String::new();
             let mut done = None;
             for attempt in 1..=options.attempts {
-                let (raw, wall) =
-                    match call_claude(options.claude, options.model, &prompt, &workdir) {
-                        Ok(ok) => ok,
-                        Err(error) => {
-                            last_problem = format!("{error:#}");
-                            continue;
-                        }
-                    };
+                let (raw, wall) = match call_claude(&claude, options.model, &prompt, &workdir) {
+                    Ok(ok) => ok,
+                    Err(error) => {
+                        last_problem = format!("{error:#}");
+                        continue;
+                    }
+                };
                 let call = match parse_cli_json(&raw) {
                     Ok(call) if !call.is_error => call,
                     Ok(_) => {
@@ -308,20 +472,13 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                     options.attempts
                 );
             };
-            fs::write(options.out.join(format!("{qid}.json")), &raw)?;
+            write_atomic(&options.out.join(format!("{qid}.json")), &raw)?;
             let reasons: String = judgments
                 .iter()
                 .map(|j| format!("{}\t{}\t{}\n", j.docid, j.grade, j.reason))
                 .collect();
-            fs::write(options.out.join(format!("{qid}.reasons.tsv")), reasons)?;
-            let qrels: String = judgments
-                .iter()
-                .map(|j| format!("{qid} 0 {} {}\n", j.docid, j.grade))
-                .collect();
-            fs::write(&qrels_path, qrels)?;
-            summary.judged_now += 1;
-            summary.queries.push(QueryLog {
-                qid: qid.clone(),
+            write_atomic(&options.out.join(format!("{qid}.reasons.tsv")), &reasons)?;
+            let log = QueryLog {
                 pairs: judgments.len(),
                 attempts,
                 wall_secs: wall,
@@ -329,25 +486,65 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                     result: String::new(),
                     ..call
                 },
-            });
+                ..expected
+            };
+            write_atomic(
+                &options.out.join(format!("{qid}.meta.json")),
+                &serde_json::to_string_pretty(&log)?,
+            )?;
+            let qrels: String = judgments
+                .iter()
+                .map(|j| format!("{qid} 0 {} {}\n", j.docid, j.grade))
+                .collect();
+            // 마지막에 쓴다. qrels 가 있으면 그 질의의 판정이 다 쓰였다는 뜻이다.
+            write_atomic(&options.out.join(format!("{qid}.qrels")), &qrels)?;
+            judged_now += 1;
         }
         Ok(())
     })();
     let _ = fs::remove_dir_all(&workdir);
     result?;
+    // 폴더 전체를 다시 대조하며 모은다. 다른 조건의 판정이 섞여 있으면 여기서 멈춘다.
+    let snapshot = fs::read_to_string(options.packets.join("pool.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|meta| meta["snapshot"].as_str().map(str::to_owned));
+    let mut summary = Summary {
+        model: options.model.to_owned(),
+        rubric: rubric_fingerprint(),
+        flags: flags_label(),
+        cli_versions: BTreeSet::new(),
+        snapshot,
+        judged_now,
+        skipped,
+        judged: 0,
+        pending: 0,
+        pairs: 0,
+        wall_secs: 0.0,
+        cost_usd: 0.0,
+        queries: Vec::new(),
+    };
     let mut all = String::new();
-    for (qid, _) in &pool {
-        let path = options.out.join(format!("{qid}.qrels"));
-        if path.exists() {
-            let text = fs::read_to_string(&path)?;
-            summary.pairs += text.lines().count();
-            all.push_str(&text);
-        }
+    for (qid, docs) in &pool {
+        let (_, expected) = expected(qid)?;
+        let Some(log) = existing(qid, docs, &expected)? else {
+            summary.pending += 1;
+            continue;
+        };
+        all.push_str(&fs::read_to_string(
+            options.out.join(format!("{qid}.qrels")),
+        )?);
+        summary.judged += 1;
+        summary.pairs += docs.len();
+        summary.wall_secs += log.wall_secs;
+        summary.cost_usd += log.call.cost_usd;
+        summary.cli_versions.insert(log.cli_version.clone());
+        summary.queries.push(log);
     }
-    fs::write(options.out.join("all.qrels"), all)?;
-    fs::write(
-        options.out.join("summary.json"),
-        serde_json::to_string_pretty(&summary)?,
+    write_atomic(&options.out.join("all.qrels"), &all)?;
+    write_atomic(
+        &options.out.join("summary.json"),
+        &serde_json::to_string_pretty(&summary)?,
     )?;
     Ok(summary)
 }
@@ -441,6 +638,112 @@ mod tests {
         fs::write(dir.join("pool.tsv"), "q1\tb\nq2\tc\nq1\ta\n").unwrap();
         assert!(read_pool(&dir).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn qrels_must_match_the_query_and_pool() {
+        let pool = docs(&["a", "b"]);
+        assert!(verify_qrels("q", &pool, "q 0 a 2\nq 0 b 0\n").is_ok());
+        assert!(verify_qrels("q", &pool, "").unwrap_err().contains("빠짐 2"));
+        assert!(
+            verify_qrels("q", &pool, "q 0 a 2\n")
+                .unwrap_err()
+                .contains("빠짐 1")
+        );
+        assert!(verify_qrels("q", &pool, "q 0 a 2\nq 0 b 0\nq 0 c 1\n").is_err());
+        assert!(verify_qrels("q", &pool, "q 0 a 2\nq 0 a 2\nq 0 b 0\n").is_err());
+        assert!(verify_qrels("q", &pool, "q 0 a 3\nq 0 b 0\n").is_err());
+        assert!(verify_qrels("q", &pool, "p 0 a 2\np 0 b 0\n").is_err());
+    }
+
+    /// 가짜 claude 로 판정·이어 가기·조건 대조를 확인한다.
+    #[cfg(unix)]
+    #[test]
+    fn resume_refuses_judgments_made_under_another_condition() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("hapax-judge-run-{}", std::process::id()));
+        let packets = dir.join("packets");
+        fs::create_dir_all(&packets).unwrap();
+        fs::write(packets.join("pool.tsv"), "q1\ta\nq1\tb\nq2\tc\n").unwrap();
+        fs::write(packets.join("q1.md"), "# q1\n").unwrap();
+        fs::write(packets.join("q2.md"), "# q2\n").unwrap();
+        // 질의 번호를 보고 그 풀대로 답한다. --version 에는 판 이름을 낸다.
+        let script = dir.join("fake-claude");
+        fs::write(
+            &script,
+            r##"#!/bin/sh
+[ "$1" = "--version" ] && { echo "fake 1.0"; exit 0; }
+input=$(cat)
+case "$input" in
+  *"# q1"*) answer='q1\ta\t2\tx\nq1\tb\t0\ty' ;;
+  *) answer='q2\tc\t1\tz' ;;
+esac
+printf '{"type":"result","is_error":false,"result":"%s","duration_ms":5,"total_cost_usd":0.5,"usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{"fake":{}}}' "$answer"
+"##,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = dir.join("out");
+        let claude = script.to_string_lossy().into_owned();
+        fn options<'a>(
+            packets: &'a Path,
+            out: &'a Path,
+            claude: &'a str,
+            model: &'a str,
+            qids: &'a [String],
+        ) -> Options<'a> {
+            Options {
+                packets,
+                out,
+                model,
+                claude,
+                attempts: 1,
+                qids,
+            }
+        }
+        let q1 = ["q1".to_owned()];
+        let first = run(&options(&packets, &out, &claude, "m1", &q1)).unwrap();
+        assert_eq!((first.judged_now, first.judged, first.pending), (1, 1, 1));
+        let second = run(&options(&packets, &out, &claude, "m1", &[])).unwrap();
+        assert_eq!(
+            (second.judged_now, second.skipped, second.judged),
+            (1, 1, 2)
+        );
+        assert_eq!(second.queries.len(), 2, "요약은 폴더 전체를 모은다");
+        assert_eq!(second.cost_usd, 1.0);
+        assert_eq!(
+            fs::read_to_string(out.join("all.qrels")).unwrap(),
+            "q1 0 a 2\nq1 0 b 0\nq2 0 c 1\n"
+        );
+        // 다른 모델로 같은 폴더를 이어 가면 멈춘다.
+        let error = run(&options(&packets, &out, &claude, "m2", &[])).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("모델: 남은 판정 m1"),
+            "{error:#}"
+        );
+        // 묶음이 바뀌어도 멈춘다.
+        fs::write(packets.join("q2.md"), "# q2\n바뀐 본문\n").unwrap();
+        let error = run(&options(&packets, &out, &claude, "m1", &[])).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("묶음(판정자에게 준 글) 지문:"),
+            "{error:#}"
+        );
+        fs::write(packets.join("q2.md"), "# q2\n").unwrap();
+        // 반쯤 남은 qrels 도 멈춘다.
+        fs::write(out.join("q2.qrels"), "").unwrap();
+        let error = run(&options(&packets, &out, &claude, "m1", &[])).unwrap_err();
+        assert!(format!("{error:#}").contains("빠짐 1"), "{error:#}");
+        // 상대 경로 실행 파일은 지금 폴더 기준으로 푼다(없으면 그렇게 말한다).
+        assert!(resolve_claude("./없는-claude").is_err());
+        assert_eq!(resolve_claude("claude").unwrap(), PathBuf::from("claude"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flags_turn_off_user_customizations() {
+        assert!(CLAUDE_FLAGS.contains(&"--safe-mode"));
+        assert!(flags_label().contains("--setting-sources \"\""));
+        assert!(flags_label().contains("--tools \"\""));
     }
 
     #[test]
