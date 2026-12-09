@@ -66,7 +66,7 @@ hapax-bench judge --packets packets --model opus --out judgments/opus [--qid q1]
   - 본문은 `--max-chars`(기본 20,000자)까지 다 보인다. 더 긴 노트는 앞부분과, 그 뒤에서 질의 낱말이 나오는 곳 최대 3군데(앞뒤 400자)를 보인다. 낱말은 질의의 원문 조각으로 찾아 어느 분석기에도 기울지 않는다.
   - run 은 지금 사본에서 나온 것이어야 한다. `notes-search` 가 run 옆에 쓰는 `<run>.cond.json` 으로 확인하고, 사본 지문과 run 의 조건을 `pool.json` 에 적는다.
   - 질의·정보 요구 파일에 같은 qid 가 두 번 있거나, 추가 문서의 qid 가 질의에 없거나, 추가 문서가 사본에 없으면 오류다.
-- **판정**은 묶음마다 새 맥락의 `claude -p` 를 부른다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고(`--safe-mode --setting-sources ""`) 도구 없이 부른다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)다. 답의 문서 집합이 풀과 다르면 다시 부른다.
+- **판정**은 묶음마다 새 맥락의 `claude -p` 를 부른다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고(`--safe-mode --setting-sources ""`), 생각 수준을 `--effort high` 로 못 박고, 도구 없이 부른다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)다. 답의 문서 집합이 풀과 다르면 다시 부른다.
   - 질의마다 판정 조건(모델·기준 지문·판정자에게 준 글의 지문·플래그·CLI 판)을 `<qid>.meta.json` 에 남긴다. 파일은 임시 이름으로 쓴 뒤 바꾸고, `<qid>.qrels` 를 마지막에 쓴다.
   - 이미 판정한 질의는 건너뛰어 끊긴 판정을 이어 간다. 이때 남은 판정의 조건이나 문서 집합이 지금과 다르면 멈춘다. 그래서 한 출력 폴더의 `all.qrels` 는 늘 한 조건의 판정이다. `summary.json` 은 폴더 전체를 모은다.
   - 판정 일치도는 `hapax-eval agree` 로 잰다.

@@ -40,13 +40,17 @@ fn fingerprint(text: &str) -> String {
 /// - `--safe-mode`: CLAUDE.md·스킬·플러그인·훅·MCP 같은 사용자 맞춤을 끈다.
 /// - `--setting-sources ""`: 사용자·프로젝트 설정 파일을 읽지 않는다.
 /// - `--tools ""`·`--strict-mcp-config`: 도구가 없다.
+/// - `--effort high`: 생각 수준을 못 박는다. 설정 파일을 안 읽으면 CLI 기본값을 따르고, 읽으면 사용자 설정을
+///   따른다. 파일럿에서 `xhigh` 는 생각을 해서 출력이 2.7배, 시간이 2배였고 기본값·`high` 는 생각하지 않았다.
 ///
-/// 이게 없으면 사용자의 전역 지시·훅 출력이 판정 맥락에 섞여 판정이 장비마다 달라진다(PR #4 리뷰).
+/// 이게 없으면 사용자의 전역 지시·훅 출력·생각 수준이 판정에 섞여 판정이 장비마다 달라진다(PR #4 리뷰).
 pub const CLAUDE_FLAGS: &[&str] = &[
     "-p",
     "--safe-mode",
     "--setting-sources",
     "",
+    "--effort",
+    "high",
     "--tools",
     "",
     "--strict-mcp-config",
@@ -73,12 +77,16 @@ pub struct Judgment {
 
 /// 판정자 답에서 `qid\tdocid\t등급[\t근거]` 줄만 읽는다. 다른 줄(머리말, 코드 울타리)은 버린다.
 /// 등급은 0·1·2 만 받는다.
-pub fn parse_answer(qid: &str, text: &str) -> Vec<Judgment> {
+///
+/// 첫 칸(qid)은 보지 않는다. 한 번 부를 때 묶음이 하나라서, 답이 그 묶음의 것인지는 문서 집합이 풀과
+/// 같은지([`match_pool`])로 가린다. 판정자가 기준의 예시(`q1`)를 따라 `p18` 을 `q18` 로 쓰는 일이 실제로 있었다.
+pub fn parse_answer(text: &str) -> Vec<Judgment> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim().trim_matches('`');
         let mut cells = line.splitn(4, '\t');
-        let (Some(q), Some(docid), Some(grade)) = (cells.next(), cells.next(), cells.next()) else {
+        let (Some(_qid), Some(docid), Some(grade)) = (cells.next(), cells.next(), cells.next())
+        else {
             continue;
         };
         let grade = match grade.trim() {
@@ -87,7 +95,7 @@ pub fn parse_answer(qid: &str, text: &str) -> Vec<Judgment> {
             "2" => 2,
             _ => continue,
         };
-        if q.trim() != qid || docid.trim().is_empty() {
+        if docid.trim().is_empty() {
             continue;
         }
         out.push(Judgment {
@@ -216,6 +224,9 @@ pub struct QueryLog {
     pub attempts: usize,
     pub wall_secs: f64,
     pub call: Call,
+    /// 판정을 못 얻은 앞선 시도들의 비용. 그 원래 출력은 `<qid>.failed-<n>.json` 에 남는다.
+    #[serde(default)]
+    pub failed_cost_usd: f64,
 }
 
 /// 출력 폴더 전체의 요약(`summary.json`). 이번 실행분이 아니라 폴더에 있는 판정 전부를 모은다.
@@ -398,6 +409,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             attempts: 0,
             wall_secs: 0.0,
             call: Call::default(),
+            failed_cost_usd: 0.0,
         };
         Ok((prompt, log))
     };
@@ -439,6 +451,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             }
             let mut last_problem = String::new();
             let mut done = None;
+            let mut failed_cost_usd = 0.0;
             for attempt in 1..=options.attempts {
                 let (raw, wall) = match call_claude(&claude, options.model, &prompt, &workdir) {
                     Ok(ok) => ok,
@@ -447,28 +460,40 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                         continue;
                     }
                 };
+                // 판정을 못 얻은 시도는 원래 출력을 남긴다(왜 실패했는지 볼 수 있게).
+                let failed = |problem: String| -> Result<String> {
+                    write_atomic(
+                        &options.out.join(format!("{qid}.failed-{attempt}.json")),
+                        &raw,
+                    )?;
+                    Ok(problem)
+                };
                 let call = match parse_cli_json(&raw) {
                     Ok(call) if !call.is_error => call,
-                    Ok(_) => {
-                        last_problem = "claude 가 오류 결과를 냈다".to_owned();
+                    Ok(call) => {
+                        failed_cost_usd += call.cost_usd;
+                        last_problem = failed("claude 가 오류 결과를 냈다".to_owned())?;
                         continue;
                     }
                     Err(error) => {
-                        last_problem = format!("{error:#}");
+                        last_problem = failed(format!("{error:#}"))?;
                         continue;
                     }
                 };
-                match match_pool(docs, &parse_answer(qid, &call.result)) {
+                match match_pool(docs, &parse_answer(&call.result)) {
                     Ok(judgments) => {
                         done = Some((raw, wall, call, judgments, attempt));
                         break;
                     }
-                    Err(problem) => last_problem = problem,
+                    Err(problem) => {
+                        failed_cost_usd += call.cost_usd;
+                        last_problem = failed(problem)?;
+                    }
                 }
             }
             let Some((raw, wall, call, judgments, attempts)) = done else {
                 bail!(
-                    "{qid}: {}번 불러도 판정을 얻지 못했다 — {last_problem}",
+                    "{qid}: {}번 불러도 판정을 얻지 못했다 — {last_problem} (원래 출력은 {qid}.failed-<n>.json)",
                     options.attempts
                 );
             };
@@ -486,6 +511,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                     result: String::new(),
                     ..call
                 },
+                failed_cost_usd,
                 ..expected
             };
             write_atomic(
@@ -537,7 +563,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         summary.judged += 1;
         summary.pairs += docs.len();
         summary.wall_secs += log.wall_secs;
-        summary.cost_usd += log.call.cost_usd;
+        summary.cost_usd += log.call.cost_usd + log.failed_cost_usd;
         summary.cli_versions.insert(log.cli_version.clone());
         summary.queries.push(log);
     }
@@ -559,8 +585,9 @@ mod tests {
 
     #[test]
     fn answer_lines_are_read_and_noise_is_dropped() {
-        let text = "다음은 판정이다.\n```\nq1\ta\t2\t핵심\nq1\tb\t0\nq2\tc\t1\t다른 질의\nq1\td\t3\t등급 밖\n```\n";
-        let got = parse_answer("q1", text);
+        // 첫 칸이 묶음의 qid 와 달라도(q18 ↔ p18) 받는다. 등급이 0–2 가 아닌 줄은 버린다.
+        let text = "다음은 판정이다.\n```\np1\ta\t2\t핵심\np1\tb\t0\nq1\tc\t1\t예시를 따라 쓴 qid\np1\td\t3\t등급 밖\n```\n";
+        let got = parse_answer(text);
         assert_eq!(
             got,
             vec![
@@ -574,6 +601,11 @@ mod tests {
                     grade: 0,
                     reason: String::new()
                 },
+                Judgment {
+                    docid: "c".into(),
+                    grade: 1,
+                    reason: "예시를 따라 쓴 qid".into()
+                },
             ]
         );
     }
@@ -581,19 +613,19 @@ mod tests {
     #[test]
     fn answer_must_cover_the_pool_exactly() {
         let pool = docs(&["a", "b", "c"]);
-        let answer = parse_answer("q", "q\tc\t0\tx\nq\ta\t2\ty\nq\tb\t1\tz\n");
+        let answer = parse_answer("q\tc\t0\tx\nq\ta\t2\ty\nq\tb\t1\tz\n");
         let sorted = match_pool(&pool, &answer).unwrap();
         assert_eq!(
             sorted.iter().map(|j| j.docid.as_str()).collect::<Vec<_>>(),
             ["a", "b", "c"]
         );
-        let short = parse_answer("q", "q\ta\t2\nq\tb\t1\n");
+        let short = parse_answer("q\ta\t2\nq\tb\t1\n");
         assert!(match_pool(&pool, &short).unwrap_err().contains("빠짐 1"));
-        let outside = parse_answer("q", "q\ta\t2\nq\tb\t1\nq\tc\t0\nq\tz\t0\n");
+        let outside = parse_answer("q\ta\t2\nq\tb\t1\nq\tc\t0\nq\tz\t0\n");
         assert!(match_pool(&pool, &outside).unwrap_err().contains("풀 밖 1"));
-        let conflict = parse_answer("q", "q\ta\t2\nq\ta\t0\nq\tb\t1\nq\tc\t0\n");
+        let conflict = parse_answer("q\ta\t2\nq\ta\t0\nq\tb\t1\nq\tc\t0\n");
         assert!(match_pool(&pool, &conflict).is_err());
-        let repeated = parse_answer("q", "q\ta\t2\nq\ta\t2\nq\tb\t1\nq\tc\t0\n");
+        let repeated = parse_answer("q\ta\t2\nq\ta\t2\nq\tb\t1\nq\tc\t0\n");
         assert_eq!(match_pool(&pool, &repeated).unwrap().len(), 3);
     }
 
@@ -739,10 +771,61 @@ printf '{"type":"result","is_error":false,"result":"%s","duration_ms":5,"total_c
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 첫 시도가 형식을 어기면 그 출력을 남기고 다시 부르며, 실패한 시도의 비용도 센다.
+    #[cfg(unix)]
+    #[test]
+    fn failed_attempts_are_kept_and_counted() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("hapax-judge-retry-{}", std::process::id()));
+        let packets = dir.join("packets");
+        fs::create_dir_all(&packets).unwrap();
+        fs::write(packets.join("pool.tsv"), "q1\ta\n").unwrap();
+        fs::write(packets.join("q1.md"), "# q1\n").unwrap();
+        let script = dir.join("fake-claude");
+        let marker = dir.join("called-once");
+        fs::write(
+            &script,
+            format!(
+                r##"#!/bin/sh
+[ "$1" = "--version" ] && {{ echo "fake 1.0"; exit 0; }}
+cat > /dev/null
+if [ -e "{marker}" ]; then answer='q1\ta\t2\tx'; else touch "{marker}"; answer='| q1 | a | 2 |'; fi
+printf '{{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"usage":{{}},"modelUsage":{{"fake":{{}}}}}}' "$answer"
+"##,
+                marker = marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = dir.join("out");
+        let claude = script.to_string_lossy().into_owned();
+        let summary = run(&Options {
+            packets: &packets,
+            out: &out,
+            model: "m",
+            claude: &claude,
+            attempts: 2,
+            qids: &[],
+        })
+        .unwrap();
+        assert_eq!(summary.judged, 1);
+        assert_eq!(summary.cost_usd, 1.0, "실패한 시도의 비용도 센다");
+        assert!(
+            fs::read_to_string(out.join("q1.failed-1.json"))
+                .unwrap()
+                .contains("| q1 | a |")
+        );
+        let meta: QueryLog =
+            serde_json::from_str(&fs::read_to_string(out.join("q1.meta.json")).unwrap()).unwrap();
+        assert_eq!((meta.attempts, meta.failed_cost_usd), (2, 0.5));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn flags_turn_off_user_customizations() {
         assert!(CLAUDE_FLAGS.contains(&"--safe-mode"));
         assert!(flags_label().contains("--setting-sources \"\""));
+        assert!(flags_label().contains("--effort high"));
         assert!(flags_label().contains("--tools \"\""));
     }
 
