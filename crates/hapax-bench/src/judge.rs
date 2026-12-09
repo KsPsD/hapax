@@ -257,14 +257,23 @@ pub struct FailedAttempt {
     pub qid: String,
     pub problem: String,
     /// 판정 조건(`QueryLog` 와 같은 칸). 요약은 지금 조건과 같은 실패만 비용에 넣는다.
+    /// 조건 칸이 없던 옛 기록(8e07701)도 읽는다 — 빈 칸이라 다른 조건으로 센다.
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub rubric: String,
+    #[serde(default)]
     pub prompt: String,
+    #[serde(default)]
     pub flags: String,
+    #[serde(default)]
     pub cli_version: String,
     /// 출력에 적힌 실제 모델(출력을 못 읽었으면 빈 칸).
+    #[serde(default)]
     pub actual_model: String,
+    #[serde(default)]
     pub cost_usd: f64,
+    #[serde(default)]
     pub wall_secs: f64,
 }
 
@@ -481,7 +490,7 @@ fn same_condition(log: &QueryLog, expected: &QueryLog) -> std::result::Result<()
     Ok(())
 }
 
-fn claude_version(claude: &Path) -> String {
+pub(crate) fn claude_version(claude: &Path) -> String {
     Command::new(claude)
         .arg("--version")
         .output()
@@ -492,7 +501,7 @@ fn claude_version(claude: &Path) -> String {
 }
 
 /// `/` 가 든 실행 파일 경로는 지금 폴더 기준으로 푼다(판정은 임시 폴더에서 돌아서 상대 경로가 깨진다).
-fn resolve_claude(claude: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_claude(claude: &str) -> Result<PathBuf> {
     if claude.contains('/') {
         fs::canonicalize(claude).with_context(|| format!("{claude} 가 없다"))
     } else {
@@ -1104,6 +1113,21 @@ printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"us
                 again.cost_usd
             ),
             (3, 1, 2.0)
+        );
+        // 조건 칸(기준·묶음·플래그)이 없던 옛 형식의 실패 기록도 읽고, 다른 조건으로 센다.
+        fs::write(
+            out.join("q1.failed-10.meta.json"),
+            r#"{"qid":"q1","problem":"옛 형식","model":"fake","cli_version":"fake 1.0","actual_model":"fake","cost_usd":0.5,"wall_secs":1.0}"#,
+        )
+        .unwrap();
+        let old = run(&options).unwrap();
+        assert_eq!(
+            (
+                old.failed_attempts,
+                old.failed_other_conditions,
+                old.cost_usd
+            ),
+            (3, 2, 2.0)
         );
         fs::remove_dir_all(&dir).unwrap();
     }

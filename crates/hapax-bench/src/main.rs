@@ -17,18 +17,30 @@
 //! hapax-bench pool --corpus corpus.json --topics topics.tsv --run ws.run --run m.run --out-dir packets
 //! hapax-bench judge --packets packets --model opus --out judgments/opus   # 묶음마다 새 맥락의 claude -p
 //! ```
+//!
+//! 에이전트 과제 A/B(작업 폴더는 git 저장소 밖에 둔다):
+//!
+//! ```sh
+//! hapax-bench notes-export --corpus corpus.json --out ~/.cache/hapax/ab/export   # 사본을 파일 트리로
+//! hapax-bench notes-query --corpus corpus.json --arm ws 검색어                    # 사람이 읽는 hit
+//! hapax-bench ab-run --export ~/.cache/hapax/ab/export --corpus corpus.json --tasks needs.tsv --out ab/runs
+//! hapax-bench ab-score --runs ab/runs --export ~/.cache/hapax/ab/export --qrels all.qrels --out ab/score
+//! hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv
+//! ```
 
+mod ab;
 mod baseline;
 mod judge;
 mod miracl;
 mod notes;
 mod pool;
+mod query;
 mod seeds;
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -154,6 +166,28 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// 얼린 노트 사본을 파일 트리로 푼다 → <out>/tree/ 와 <out>/export.json(사본·트리 지문).
+    /// 에이전트 과제의 작업 폴더다. 본문 앞 제목 줄을 떼고, 비밀처럼 보여 버린 줄은 사본처럼 없다
+    NotesExport {
+        #[arg(long)]
+        corpus: PathBuf,
+        /// 출력 폴더(비공개). 에이전트 작업 폴더로 쓰려면 git 저장소 밖에 둔다
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 노트 색인을 한 번 검색해 읽는 글로 낸다(순위·경로·점수와 질의 단어가 든 줄 2개).
+    /// 에이전트 A/B 의 `vault-search` 가 같은 출력을 낸다
+    NotesQuery {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long, value_enum, default_value = "ws")]
+        arm: Arm,
+        #[arg(short, long, default_value_t = 10)]
+        k: usize,
+        /// 검색어
+        #[arg(required = true)]
+        query: Vec<String>,
+    },
     /// 판정 풀(run 들의 상위 depth 합집합 + 추가 문서, 질의마다 섞음)과 질의별 판정 묶음을 만든다
     Pool {
         #[arg(long)]
@@ -201,6 +235,102 @@ enum Command {
         #[arg(long, default_value = "claude")]
         claude: String,
     },
+    /// 에이전트 과제 A/B 를 돌린다(A: Read·Grep·Glob, B: + `vault-search`). (과제, 반복, 조건)을 고정 시드로 섞고,
+    /// 실행마다 원래 stream-json·stderr·조건을 남긴다. 끊기면 같은 명령으로 이어 간다
+    AbRun {
+        /// `notes-export` 출력 폴더(tree/ 와 export.json). git 저장소 밖이어야 한다
+        #[arg(long)]
+        export: PathBuf,
+        /// 말뭉치 설정. B 의 검색 색인을 찾고, 내보낸 트리와 같은 사본인지 확인한다
+        #[arg(long)]
+        corpus: PathBuf,
+        /// 과제 TSV(과제 id 탭 정보 요구)
+        #[arg(long)]
+        tasks: PathBuf,
+        /// 이 과제만 돌린다(여러 번 줄 수 있다)
+        #[arg(long = "qid")]
+        qids: Vec<String>,
+        #[arg(long, default_value_t = 3)]
+        reps: usize,
+        /// 돌릴 조건(여러 번, 생략하면 a·b)
+        #[arg(long = "arm", value_enum)]
+        arms: Vec<ab::Tools>,
+        #[arg(long, default_value_t = 20_261_209)]
+        seed: u64,
+        #[arg(long, default_value = "sonnet")]
+        model: String,
+        /// 실행 하나의 제한 시간(초). 넘기면 그 실행은 실패로 센다
+        #[arg(long, default_value_t = 600)]
+        timeout_secs: u64,
+        /// 동시에 돌릴 실행 수
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
+        /// 결과 없는 실행(API 오류 등)을 몇 번까지 돌릴지
+        #[arg(long, default_value_t = 2)]
+        attempts: usize,
+        #[arg(long, default_value = "claude")]
+        claude: String,
+        /// 출력 폴더(비공개)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// A/B 실행 기록에 점수를 매긴다 → runs.tsv, <지표>.<a|b>.tsv(과제별 반복 평균), summary.json.
+    /// ANSWER 경로가 판정 풀 밖이면 unjudged.tsv 에 적고 지표 파일은 쓰지 않는다
+    AbScore {
+        /// `ab-run` 출력 폴더
+        #[arg(long)]
+        runs: PathBuf,
+        /// `notes-export` 출력 폴더
+        #[arg(long)]
+        export: PathBuf,
+        /// 판정 qrels(여러 번 줄 수 있다 — 풀 밖 쌍을 따로 판정한 것을 더한다)
+        #[arg(long = "qrels", required = true)]
+        qrels: Vec<PathBuf>,
+        /// 출력 폴더(비공개)
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+/// 노트 색인을 한 번 검색해 [`query::render`] 의 글을 낸다.
+fn notes_query(
+    cache: &Path,
+    config: &notes::CorpusConfig,
+    arm: Arm,
+    k: usize,
+    query: &str,
+) -> Result<String> {
+    ensure!(
+        (1..=query::MAX_K).contains(&k),
+        "k 는 1 이상 {} 이하다",
+        query::MAX_K
+    );
+    let base = notes_dir(cache, config);
+    let snapshot = notes::read_snapshot(&base)?;
+    let morph = morph_for(arm, false)?;
+    let condition = notes_condition(arm, morph.as_ref(), &snapshot.fingerprint)?;
+    let topics = vec![("q".to_owned(), query.to_owned())];
+    let (mut results, _) = baseline::search(
+        &base.join(format!("index-{}", arm.name())),
+        arm,
+        morph.as_ref(),
+        &topics,
+        k,
+        &condition,
+    )?;
+    let hits = results.pop().map(|(_, hits)| hits).unwrap_or_default();
+    let terms = baseline::query_terms(arm, morph.as_ref(), query)?;
+    query::render(&snapshot, &hits, &terms, arm, morph.as_ref())
+}
+
+/// `vault-search` 로 불렸을 때: 환경 변수가 가리키는 말뭉치를 검색해 표준 출력에 쓴다.
+fn vault_search() -> Result<()> {
+    let (query, k) = query::vault_search_args()?;
+    let env = query::vault_search_env()?;
+    let cache = miracl::cache_root()?;
+    let config = notes::CorpusConfig::from_path(&env.corpus)?;
+    print!("{}", notes_query(&cache, &config, env.arm, k, &query)?);
+    Ok(())
 }
 
 /// 경로를 절대 경로로 풀고, 이미 있는 가장 가까운 조상을 `canonicalize` 한다(심볼릭 링크·`..` 해소).
@@ -300,6 +430,9 @@ fn notes_condition(arm: Arm, morph: Option<&Morph>, snapshot: &str) -> Result<ba
 }
 
 fn main() -> Result<()> {
+    if query::invoked_as_vault_search() {
+        return vault_search();
+    }
     let cli = Cli::parse();
     let cache = match cli.cache {
         Some(dir) => dir,
@@ -503,6 +636,123 @@ fn main() -> Result<()> {
                 )?,
             )?;
             println!("{}", serde_json::to_string(&stats)?);
+        }
+        Command::NotesExport { corpus, out } => {
+            ensure_private(&out)?;
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let snapshot = notes::read_snapshot(&notes_dir(&cache, &config))?;
+            let meta = notes::export(&out, &config.name, &snapshot)?;
+            println!("{}", serde_json::to_string(&meta)?);
+        }
+        Command::NotesQuery {
+            corpus,
+            arm,
+            k,
+            query,
+        } => {
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            print!(
+                "{}",
+                notes_query(&cache, &config, arm, k, &query.join(" "))?
+            );
+        }
+        Command::AbRun {
+            export,
+            corpus,
+            tasks,
+            qids,
+            reps,
+            arms,
+            seed,
+            model,
+            timeout_secs,
+            jobs,
+            attempts,
+            claude,
+            out,
+        } => {
+            ensure_private(&out)?;
+            let export = fs::canonicalize(&export)
+                .with_context(|| format!("{} 가 없다", export.display()))?;
+            let meta = notes::read_export_meta(&export)?;
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            ensure!(
+                meta.corpus == config.name,
+                "내보낸 트리의 말뭉치 {} 가 설정의 {} 와 다르다",
+                meta.corpus,
+                config.name
+            );
+            let snapshot =
+                notes::fingerprint(&notes_dir(&cache, &config).join(notes::SNAPSHOT_FILE))?;
+            ensure!(
+                meta.snapshot == snapshot,
+                "내보낸 트리의 사본과 지금 사본이 다르다 — 검색 색인과 트리가 어긋난다. 다시 내보내라"
+            );
+            let mut tasks = pool::read_unique_pairs(&tasks)?;
+            if !qids.is_empty() {
+                let known: BTreeSet<&str> = tasks.iter().map(|(q, _)| q.as_str()).collect();
+                for qid in &qids {
+                    ensure!(known.contains(qid.as_str()), "과제 {qid} 가 없다");
+                }
+                tasks.retain(|(qid, _)| qids.contains(qid));
+            }
+            let mut arms = if arms.is_empty() {
+                vec![ab::Tools::A, ab::Tools::B]
+            } else {
+                arms
+            };
+            arms.sort();
+            arms.dedup();
+            let env_remove = ab::inherited_env_to_remove();
+            let search = if arms.contains(&ab::Tools::B) {
+                let condition = notes_condition(Arm::Ws, None, &snapshot)?;
+                let index = format!(
+                    "{}/{}/{}",
+                    condition.variant, condition.analyzer, condition.corpus
+                );
+                let setup = ab::prepare_search(&out, &corpus, &cache, &index)?;
+                let probe = ab::preflight_search(&setup, &env_remove, "노트")?;
+                eprintln!("vault-search 시험 호출 통과({}줄)", probe.lines().count());
+                Some(setup)
+            } else {
+                None
+            };
+            let summary = ab::run(&ab::RunOptions {
+                tree: &export.join(notes::EXPORT_TREE),
+                tree_fingerprint: &meta.tree,
+                tasks: &tasks,
+                reps,
+                arms: &arms,
+                seed,
+                model: &model,
+                claude: &claude,
+                timeout: Duration::from_secs(timeout_secs),
+                jobs,
+                attempts,
+                out: &out,
+                search: search.as_ref(),
+                env_remove: &env_remove,
+            })?;
+            println!("{}", serde_json::to_string(&summary)?);
+        }
+        Command::AbScore {
+            runs,
+            export,
+            qrels,
+            out,
+        } => {
+            ensure_private(&out)?;
+            let export = fs::canonicalize(&export)
+                .with_context(|| format!("{} 가 없다", export.display()))?;
+            let meta = notes::read_export_meta(&export)?;
+            let summary = ab::score(&ab::ScoreOptions {
+                runs: &runs,
+                qrels: &qrels,
+                tree: &export.join(notes::EXPORT_TREE),
+                tree_fingerprint: &meta.tree,
+                out: &out,
+            })?;
+            println!("{}", serde_json::to_string(&summary)?);
         }
         Command::Judge {
             packets,
