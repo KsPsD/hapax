@@ -18,10 +18,11 @@
 //! 비공개 노트 말뭉치 평가(출력은 모두 비공개 — `data/private/` 아래나 저장소 밖에만 쓴다):
 //!
 //! ```sh
-//! hapax-bench seeds --sessions <세션 기록 폴더> --root <말뭉치 경로 조각> --out seeds.jsonl
+//! hapax-bench seeds --sessions <세션 기록 폴더> --root <말뭉치 경로 조각> [--hapax-corpus <이름>] --out seeds.jsonl
 //! hapax-bench notes-snapshot --corpus corpus.json   # 노트 폴더를 사본 하나로 얼린다
 //! hapax-bench notes-index --corpus corpus.json --arm m
 //! hapax-bench notes-search --corpus corpus.json --arm m --topics topics.tsv --out m.run
+//! hapax-bench notes-analyze --arm m --topics topics.tsv --out m.tokens.tsv  # 질의 토큰 열(캐시 불필요)
 //! hapax-bench pool --corpus corpus.json --topics topics.tsv --run ws.run --run m.run --out-dir packets
 //! hapax-bench judge --packets packets --model opus --out judgments/opus   # 묶음마다 새 맥락의 claude -p
 //! ```
@@ -58,6 +59,8 @@ mod notes;
 mod pool;
 mod query;
 mod seeds;
+#[cfg(test)]
+mod testutil;
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -196,6 +199,10 @@ enum Command {
         /// 말뭉치를 가리키는 경로 조각(검색 명령·Read 경로에서 찾는다)
         #[arg(long)]
         root: String,
+        /// `hapax search … --corpus <이름>` 도 씨앗으로 뽑는다(`--corpus` 값이 이 이름과 같을 때만). 뒤에 연 노트는
+        /// `--root` 조각으로 가린다
+        #[arg(long)]
+        hapax_corpus: Option<String>,
         /// 프로젝트 폴더 이름에 이 조각이 있는 것만 쓴다(여러 번, 생략하면 전부, `=이름` 은 정확히 일치)
         #[arg(long = "project")]
         projects: Vec<String>,
@@ -250,6 +257,17 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// 질의 TSV(qid 탭 질의)를 한 arm 의 분석기(hapax-core — 색인·검색과 같은 것)로 나눈 토큰 열을
+    /// `qid<TAB>토큰 공백 구분` 으로 쓴다. 캐시·사본은 필요 없다. 두 arm 을 견주려면 두 번 돌린다
+    NotesAnalyze {
+        #[arg(long, value_enum)]
+        arm: Arm,
+        #[arg(long)]
+        topics: PathBuf,
+        /// 출력 TSV(비공개)
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// 노트 색인을 한 번 검색해 읽는 글로 낸다(순위·경로·점수와 질의 단어가 든 줄 2개).
     /// 에이전트 A/B 의 `vault-search` 가 같은 출력을 낸다
     NotesQuery {
@@ -273,7 +291,8 @@ enum Command {
         runs: Vec<PathBuf>,
         #[arg(long, default_value_t = 10)]
         depth: usize,
-        /// 더 넣을 문서 TSV(qid 탭 말뭉치 루트 기준 경로)
+        /// 더 넣을 문서 TSV(qid 탭 말뭉치 루트 기준 경로 또는 docid). `hapax-eval disagree` 의 출력(qid 탭 docid)도
+        /// 받는다. `--depth 0` 과 함께 주면 이 문서만 든 묶음을 만든다
         #[arg(long)]
         extra: Option<PathBuf>,
         /// 판정자에게 보일 정보 요구 TSV(qid 탭 설명)
@@ -282,13 +301,21 @@ enum Command {
         /// 이 길이(문자)까지는 본문을 다 보인다. 더 길면 앞부분과 뒤쪽 발췌(질의 낱말 주변)를 보인다
         #[arg(long, default_value_t = 20_000)]
         max_chars: usize,
+        /// 긴 본문의 발췌 규칙. v2 는 낱말마다 첫 자리를 먼저 보인다. v1 은 파일럿 공식 묶음을 다시 만들 때만 쓴다
+        #[arg(long, value_enum, default_value_t = pool::Excerpt::V2)]
+        excerpt: pool::Excerpt,
         #[arg(long, default_value_t = 20_261_208)]
         seed: u64,
+        /// 같은 조건이어야 하는 앞 묶음 폴더(셋째 판정 묶음이면 처음 묶음). 그 pool.json 과 사본·--seed·
+        /// --max-chars·--excerpt·질의 파일·정보 요구 파일(sha256) 가운데 하나라도 다르면 멈춘다. 그 묶음의
+        /// pool.json·pool.tsv sha256 을 이 묶음 pool.json 의 `like` 에 남긴다
+        #[arg(long)]
+        like: Option<PathBuf>,
         /// 출력 폴더(비공개): pool.tsv 와 질의별 <qid>.md
         #[arg(long)]
         out_dir: PathBuf,
     },
-    /// 판정 묶음마다 새 맥락의 `claude -p`(도구·MCP 없음)로 0/1/2 판정을 받아 qrels 로 쓴다.
+    /// 판정 묶음마다 새 맥락의 `claude -p`(도구·MCP 없음, 환경은 허용 목록만)로 0/1/2 판정을 받아 qrels 로 쓴다.
     /// 이미 판정한 질의는 건너뛰어 끊긴 판정을 이어 간다
     Judge {
         /// `pool` 의 출력 폴더(pool.tsv 와 <qid>.md)
@@ -731,6 +758,7 @@ fn main() -> Result<()> {
         Command::Seeds {
             sessions,
             root,
+            hapax_corpus,
             projects,
             exclude_projects,
             corpus,
@@ -748,7 +776,13 @@ fn main() -> Result<()> {
                 filter.drop_if_contains = config.exclude_if_contains;
                 filter.exclude_dirs = config.exclude_dirs;
             }
-            let (seeds, dropped) = seeds::extract(&sessions, &root, &filter, lookahead)?;
+            let (seeds, dropped) = seeds::extract(
+                &sessions,
+                &root,
+                hapax_corpus.as_deref(),
+                &filter,
+                lookahead,
+            )?;
             if let Some(parent) = out.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -852,6 +886,22 @@ fn main() -> Result<()> {
             let snapshot = notes::read_snapshot(&notes_dir(&cache, &config))?;
             let meta = notes::export(&out, &config.name, &snapshot)?;
             println!("{}", serde_json::to_string(&meta)?);
+        }
+        Command::NotesAnalyze { arm, topics, out } => {
+            ensure_private(&out)?;
+            let topics = pool::read_unique_pairs(&topics)?;
+            let analyzer = hapax_core::analysis::Analyzer::new(arm)?;
+            let (text, tokens, empty) = analyze_topics(&analyzer, &topics)?;
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, text)?;
+            eprintln!(
+                "{}: 질의 {} · 토큰 {tokens} · 토큰 없는 질의 {empty} → {}",
+                arm.name(),
+                topics.len(),
+                out.display()
+            );
         }
         Command::NotesQuery {
             corpus,
@@ -992,6 +1042,7 @@ fn main() -> Result<()> {
             claude,
         } => {
             ensure_private(&out)?;
+            let env_pass = ab::inherited_env_to_pass();
             let summary = judge::run(&judge::Options {
                 packets: &packets,
                 out: &out,
@@ -999,12 +1050,15 @@ fn main() -> Result<()> {
                 claude: &claude,
                 attempts,
                 qids: &qids,
+                env_pass: &env_pass,
             })?;
             println!(
                 "{}",
                 serde_json::json!({
                     "model": summary.model,
                     "rubric": summary.rubric,
+                    "env": summary.env,
+                    "excerpt": summary.excerpt,
                     "cli_versions": summary.cli_versions,
                     "models": summary.models,
                     "judged_now": summary.judged_now,
@@ -1028,12 +1082,61 @@ fn main() -> Result<()> {
             extra,
             needs,
             max_chars,
+            excerpt,
             seed,
+            like,
             out_dir,
         } => {
             ensure_private(&out_dir)?;
             let config = notes::CorpusConfig::from_path(&corpus)?;
             let notes = notes::read_snapshot(&notes_dir(&cache, &config))?;
+            // 판정자가 본 질의·정보 요구가 어느 파일에서 왔는지(`--like` 가 견준다).
+            let topics_sha256 = pool::sha256_hex(
+                &fs::read(&topics)
+                    .with_context(|| format!("{} 를 읽지 못했다", topics.display()))?,
+            );
+            let needs_sha256 = match &needs {
+                Some(path) => {
+                    Some(pool::sha256_hex(&fs::read(path).with_context(|| {
+                        format!("{} 를 읽지 못했다", path.display())
+                    })?))
+                }
+                None => None,
+            };
+            let condition = serde_json::json!({
+                "snapshot": notes.fingerprint,
+                "seed": seed,
+                "max_chars": max_chars,
+                "excerpt": excerpt.label(),
+                "topics_sha256": topics_sha256,
+                "needs_sha256": needs_sha256,
+            });
+            // 묶음을 쓰기 전에 앞 묶음과 견준다.
+            let like_record = match &like {
+                Some(dir) => {
+                    let read = |name: &str| {
+                        let path = dir.join(name);
+                        fs::read(&path)
+                            .with_context(|| format!("{} 를 읽지 못했다", path.display()))
+                    };
+                    let first_json = read("pool.json")?;
+                    let first_tsv = read("pool.tsv")?;
+                    let first: serde_json::Value = serde_json::from_slice(&first_json)
+                        .with_context(|| format!("{}/pool.json 을 읽지 못했다", dir.display()))?;
+                    let mismatches = pool::like_mismatches(&first, &condition)?;
+                    ensure!(
+                        mismatches.is_empty(),
+                        "{} 의 묶음과 조건이 다르다 — {}",
+                        dir.display(),
+                        mismatches.join(" / ")
+                    );
+                    Some(serde_json::json!({
+                        "pool_json_sha256": pool::sha256_hex(&first_json),
+                        "pool_tsv_sha256": pool::sha256_hex(&first_tsv),
+                    }))
+                }
+                None => None,
+            };
             let docs: HashMap<String, pool::Doc<'_>> = notes
                 .paths
                 .iter()
@@ -1084,17 +1187,26 @@ fn main() -> Result<()> {
             if let Some(path) = extra {
                 let mut unknown_qids = BTreeSet::new();
                 let mut missing = 0usize;
-                for (qid, relative) in pool::read_pairs(&path)? {
+                for (qid, value) in pool::read_pairs(&path)? {
                     if !qids.contains(&qid) {
                         unknown_qids.insert(qid);
                         continue;
                     }
-                    let docid = notes::docid(&relative);
-                    if docs.contains_key(&docid) {
-                        extra_docs.push((qid, docid));
-                    } else {
-                        missing += 1;
-                    }
+                    // 둘째 칸은 노트 경로(`ab-score` 의 unjudged.tsv 등)나 docid(`hapax-eval disagree`)다.
+                    // 노트 경로는 `.md` 로 끝나고 docid 는 `n` + 16진수라 겹치지 않지만, 둘 다 맞으면 멈춘다.
+                    let by_path = notes::docid(&value);
+                    let docid = match (docs.contains_key(&value), docs.contains_key(&by_path)) {
+                        (true, true) => {
+                            bail!("추가 문서 {value} 가 docid 로도, 경로로도 사본에 있다")
+                        }
+                        (true, false) => value,
+                        (false, true) => by_path,
+                        (false, false) => {
+                            missing += 1;
+                            continue;
+                        }
+                    };
+                    extra_docs.push((qid, docid));
                 }
                 ensure!(
                     unknown_qids.is_empty(),
@@ -1102,7 +1214,7 @@ fn main() -> Result<()> {
                 );
                 ensure!(
                     missing == 0,
-                    "추가 문서 {missing}개가 지금 사본에 없다(경로가 틀렸거나 말뭉치에서 빠진 노트)"
+                    "추가 문서 {missing}개가 지금 사본에 없다(경로·docid 가 틀렸거나 말뭉치에서 빠진 노트)"
                 );
             }
             let needs: HashMap<String, String> = match needs {
@@ -1110,14 +1222,20 @@ fn main() -> Result<()> {
                 None => HashMap::new(),
             };
             let (built, stats) = pool::build(&runs, &qids, depth, &extra_docs, seed);
-            pool::write(&out_dir, &built, &topics, &needs, &docs, max_chars)?;
+            pool::write(&out_dir, &built, &topics, &needs, &docs, max_chars, excerpt)?;
+            // `excerpt` 칸이 없는 pool.json 은 v2 전의 묶음이다(판정은 v1 로 읽는다). `topics_sha256`·`needs_sha256`
+            // (정보 요구를 주지 않았으면 null)·`like`(`--like` 를 주지 않았으면 null)는 PR #10 리뷰 뒤에 더했다.
             let meta = serde_json::json!({
                 "snapshot": notes.fingerprint,
                 "depth": depth,
                 "seed": seed,
                 "max_chars": max_chars,
+                "excerpt": excerpt.label(),
                 "excerpt_radius": pool::EXCERPT_RADIUS,
                 "max_excerpts": pool::MAX_EXCERPTS,
+                "topics_sha256": condition["topics_sha256"],
+                "needs_sha256": condition["needs_sha256"],
+                "like": like_record,
                 "runs": run_files,
                 "pool": stats,
             });
@@ -1127,7 +1245,7 @@ fn main() -> Result<()> {
             )?;
             println!(
                 "{}",
-                serde_json::json!({ "pool": stats, "snapshot": notes.fingerprint })
+                serde_json::json!({ "pool": stats, "snapshot": notes.fingerprint, "excerpt": excerpt.label() })
             );
         }
         Command::CliLatency {
@@ -1198,6 +1316,29 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// 질의마다 분석기가 낸 토큰 열을 `qid<TAB>토큰 공백 구분` 줄로 만든다(질의 순서). 토큰이 없으면 둘째 칸이 빈다.
+/// 토큰 수 합과 토큰 없는 질의 수도 돌려준다. 토큰에 공백이 들면 줄 꼴이 깨지므로 멈춘다.
+fn analyze_topics(
+    analyzer: &hapax_core::analysis::Analyzer,
+    topics: &[(String, String)],
+) -> Result<(String, usize, usize)> {
+    let mut text = String::new();
+    let (mut tokens, mut empty) = (0usize, 0usize);
+    for (qid, query) in topics {
+        let terms = analyzer.terms(query)?;
+        ensure!(
+            terms
+                .iter()
+                .all(|term| !term.chars().any(char::is_whitespace)),
+            "{qid}: 공백이 든 토큰이 있다 — 공백 구분 출력으로 쓸 수 없다"
+        );
+        tokens += terms.len();
+        empty += usize::from(terms.is_empty());
+        text.push_str(&format!("{qid}\t{}\n", terms.join(" ")));
+    }
+    Ok((text, tokens, empty))
+}
+
 fn write_run(path: &Path, tag: &str, results: &[(String, baseline::Hits)]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1218,6 +1359,26 @@ fn write_run(path: &Path, tag: &str, results: &[(String, baseline::Hits)]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 합성 질의: M 은 "형태소" 를 두 토큰으로 쪼개고(M 분할) ws 는 어절을 그대로 둔다. 같은 분석기라 색인과 맞는다.
+    #[test]
+    fn notes_analyze_writes_token_lines_per_arm() {
+        let topics = vec![
+            (
+                "q1".to_owned(),
+                "형태소 분석기는 검색을 어떻게 돕나요?".to_owned(),
+            ),
+            ("q2".to_owned(), "?!".to_owned()),
+        ];
+        let ws = hapax_core::analysis::Analyzer::new(Arm::Ws).unwrap();
+        let (text, tokens, empty) = analyze_topics(&ws, &topics).unwrap();
+        assert_eq!(text, "q1\t형태소 분석기는 검색을 어떻게 돕나요\nq2\t\n");
+        assert_eq!((tokens, empty), (5, 1));
+        let m = hapax_core::analysis::Analyzer::new(Arm::M).unwrap();
+        let (text, tokens, empty) = analyze_topics(&m, &topics).unwrap();
+        assert_eq!(text, "q1\t형태 소 분석 기 검색 돕\nq2\t\n");
+        assert_eq!((tokens, empty), (6, 1));
+    }
 
     /// 가짜 저장소(`.git` 폴더 + data/private)에서 공개 경로로 새는 길을 막는지 본다.
     #[cfg(unix)]

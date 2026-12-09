@@ -4,17 +4,20 @@
 //! qrels 로 쓴다.
 //!
 //! - 판정자는 기준과 묶음만 본다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고([`CLAUDE_FLAGS`]),
-//!   도구를 주지 않는다. 작업 폴더는 빈 임시 폴더다.
+//!   도구를 주지 않는다. 작업 폴더는 빈 임시 폴더다. 환경은 비우고 `ab-run` 과 같은 허용 목록만 넘긴다([`ENV_ALLOWLIST`]).
 //! - 판정 기준은 이 크레이트에 고정한 [`RUBRIC`] 이다.
 //! - 답의 문서 집합이 풀과 다르거나 호출이 실패하면 다시 부른다. 정해진 횟수 안에 안 맞으면 오류로 멈춘다.
 //!   판정을 못 얻은 시도는 하나도 빠짐없이 `<qid>.failed-<n>.meta.json`(사유·비용·시간)으로, 원래 출력이
 //!   있으면 `<qid>.failed-<n>.json` 으로도 남는다. 번호는 실행을 넘어 이어 매기므로 앞 기록을 덮지 않는다.
-//! - 질의마다 판정 조건(모델·기준 지문·판정자에게 준 글의 지문·플래그·CLI 판)을 `<qid>.meta.json` 에 남긴다.
+//! - 질의마다 판정 조건(모델·기준 지문·판정자에게 준 글의 지문·플래그·CLI 판·환경)을 `<qid>.meta.json` 에 남긴다.
 //!   파일은 임시 이름으로 쓴 뒤 바꾸고, `<qid>.qrels` 를 마지막에 쓴다.
 //! - 이미 qrels 가 있는 질의는 건너뛴다. 그래서 끊긴 판정을 같은 명령으로 이어 갈 수 있다. 부르기 전에 남은
 //!   판정을 모두 지금 조건(모델 이름·기준·묶음·플래그·CLI 판)과 대조하고, qrels 가 풀과 같은 문서 집합인지
-//!   확인한다. `--model` 별칭이 가리키는 실제 모델도 폴더 안에서 하나여야 한다. 다르면 오류로 멈춘다. 그래서
-//!   한 출력 폴더의 `all.qrels` 는 늘 한 조건의 판정이다.
+//!   확인한다. `--model` 별칭이 가리키는 실제 모델과 환경 조건도 폴더 안에서 하나여야 한다. 다르면 오류로 멈춘다.
+//!   그래서 한 출력 폴더의 `all.qrels` 는 늘 한 조건의 판정이다. 환경 조건이 없는 옛 판정(`inherit`)만 든 폴더는
+//!   요약만 할 수 있고, 새로 부를 질의가 있으면 멈춘다.
+//! - `summary.json`([`Summary`])은 `hapax-eval disagree`·`median --judged` 가 읽어 판정 폴더끼리 조건을 견준다
+//!   (`hapax_eval::judged`). 칸 이름을 바꾸면 그쪽도 바꾼다 — 시험 `summary_is_what_hapax_eval_reads` 가 지킨다.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,6 +66,39 @@ pub const CLAUDE_FLAGS: &[&str] = &[
     "--output-format",
     "json",
 ];
+
+/// 판정자 환경 조건: 환경을 비우고 허용 목록만 넘겼다([`crate::ab::ENV_PASS`]·`LC_*`, 자동 업데이트 끔).
+///
+/// `ab-run` 과 같은 함수([`crate::ab::set_child_env`])로 띄운다. 부모 세션의 `CLAUDE_*`(플러그인 폴더·맥락 한도·
+/// 세션 연결), 셸의 비밀 토큰, 다른 에이전트로 가는 소켓이 판정자 프로세스에 가지 않는다.
+///
+/// `ab-run` 과 달리 셸 시작 파일을 막는 `ZDOTDIR` 은 주지 않는다. 판정자는 도구가 없어(`--tools ""`) 셸 명령을
+/// 돌리지 않는다. 시작 파일이 변수를 다시 싣는 곳은 셸 명령의 환경뿐이라, 판정자에게는 그 길이 없다.
+pub const ENV_ALLOWLIST: &str = "allowlist";
+/// 환경 조건 칸이 없는 옛 판정: 부모 환경을 그대로 물려받았다.
+pub const ENV_INHERIT: &str = "inherit";
+
+fn env_inherit() -> String {
+    ENV_INHERIT.to_owned()
+}
+
+/// 묶음 폴더의 발췌 규칙(`pool.json` 의 `excerpt`). 이 칸이나 `pool.json` 이 없으면 v2 전의 묶음이라 `v1` 이다.
+const EXCERPT_BEFORE_V2: &str = "v1";
+
+/// 판정자에게 준 글(기준 + 묶음)의 지문. 묶음의 발췌 규칙이 `v1` 이 아니면 규칙 이름도 함께 해시한다.
+///
+/// 긴 노트가 없는 묶음은 규칙과 무관하게 바이트가 같다. 규칙 이름을 넣어 두면 v1 묶음과 v2 묶음의 판정이 한
+/// 폴더에 섞이지 않는다. `v1` 은 이름을 넣지 않아 v2 전의 판정(파일럿 공식 판정)과 지문이 그대로다. 앞에 붙이는
+/// 0xFF 는 UTF-8 글에 나오지 않는 바이트라, 규칙 이름을 붙여 해시하는 바이트열은 어떤 글의 바이트열과도 같지 않다.
+fn packet_fingerprint(prompt: &str, excerpt: &str) -> String {
+    if excerpt == EXCERPT_BEFORE_V2 {
+        return fingerprint(prompt);
+    }
+    let rule = fnv1a64(FNV_OFFSET, &[0xFF]);
+    let rule = fnv1a64(rule, format!("excerpt {excerpt}").as_bytes());
+    let rule = fnv1a64(rule, &[0xFF]);
+    format!("{:016x}", fnv1a64(rule, prompt.as_bytes()))
+}
 
 /// 기록용 플래그 문자열. 빈 인자는 `""` 로 보인다.
 pub fn flags_label() -> String {
@@ -180,16 +216,19 @@ pub fn parse_cli_json(text: &str) -> Result<Call> {
     })
 }
 
-/// 새 맥락의 `claude -p` 를 빈 작업 폴더에서 한 번 부른다. 원래 출력과, 실행이 실패로 끝났으면 그 사유를
-/// 돌려준다. 실패해도 출력을 버리지 않는다(비용이 남아 있을 수 있다).
+/// 새 맥락의 `claude -p` 를 빈 작업 폴더에서 한 번 부른다. 환경은 비우고 `env_pass` 만 넘긴다([`ENV_ALLOWLIST`]).
+/// 원래 출력과, 실행이 실패로 끝났으면 그 사유를 돌려준다. 실패해도 출력을 버리지 않는다(비용이 남아 있을 수 있다).
 fn call_claude(
     claude: &Path,
     model: &str,
     prompt: &str,
     workdir: &Path,
+    env_pass: &[(String, String)],
 ) -> Result<(String, Option<String>)> {
     use std::io::Write as _;
-    let mut child = Command::new(claude)
+    let mut command = Command::new(claude);
+    crate::ab::set_child_env(&mut command, env_pass, None, None)?;
+    let mut child = command
         .args(CLAUDE_FLAGS)
         .args(["--model", model])
         .current_dir(workdir)
@@ -268,6 +307,9 @@ pub struct FailedAttempt {
     pub flags: String,
     #[serde(default)]
     pub cli_version: String,
+    /// 환경 조건([`ENV_ALLOWLIST`]). 이 칸이 없던 옛 기록은 [`ENV_INHERIT`] 다.
+    #[serde(default = "env_inherit")]
+    pub env: String,
     /// 출력에 적힌 실제 모델(출력을 못 읽었으면 빈 칸).
     #[serde(default)]
     pub actual_model: String,
@@ -285,12 +327,14 @@ impl FailedAttempt {
             &self.prompt,
             &self.flags,
             &self.cli_version,
+            &self.env,
         ) == (
             &expected.model,
             &expected.rubric,
             &expected.prompt,
             &expected.flags,
             &expected.cli_version,
+            &expected.env,
         )
     }
 }
@@ -348,12 +392,16 @@ pub struct QueryLog {
     pub model: String,
     /// 판정 기준 지문.
     pub rubric: String,
-    /// 판정자에게 준 글(기준 + 묶음)의 지문. 말뭉치·풀·본문 자르기가 바뀌면 달라진다.
+    /// 판정자에게 준 글(기준 + 묶음)의 지문. 말뭉치·풀·본문 자르기가 바뀌면 달라진다. 묶음의 발췌 규칙이 v1 이
+    /// 아니면 규칙 이름도 들어간다([`packet_fingerprint`]).
     pub prompt: String,
     /// claude 호출 플래그([`flags_label`]).
     pub flags: String,
     /// `claude --version` 출력.
     pub cli_version: String,
+    /// 환경 조건: [`ENV_ALLOWLIST`](새 판정) 또는 [`ENV_INHERIT`](이 칸이 없던 옛 판정 — 부모 환경을 물려받았다).
+    #[serde(default = "env_inherit")]
+    pub env: String,
     pub pairs: usize,
     /// 판정을 얻은 실행에서 부른 횟수(앞 시도들은 `<qid>.failed-<n>.meta.json` 에 있다).
     pub attempts: usize,
@@ -368,12 +416,23 @@ pub struct Summary {
     pub model: String,
     pub rubric: String,
     pub flags: String,
+    /// 폴더 판정의 환경 조건(판정이 하나도 없으면 지금 조건). 섞임 검사가 하나로 묶는다.
+    pub env: String,
+    /// 묶음의 발췌 규칙(`pool.json` 의 `excerpt`, 없으면 `v1`).
+    pub excerpt: String,
     /// 판정에 쓰인 CLI 판. 이어 가기가 판이 다른 판정을 막으므로 하나다.
     pub cli_versions: BTreeSet<String>,
     /// 판정에 쓰인 실제 모델(`--model` 별칭이 가리킨 것). 하나여야 한다.
     pub models: BTreeSet<String>,
     /// 묶음을 만든 노트 사본의 sha256(`pool.json` 이 있으면).
     pub snapshot: Option<String>,
+    /// 묶음 폴더 `pool.json` 의 sha256(없으면 비어 있다). `hapax-eval disagree`·`median --judged` 가 판정 폴더끼리
+    /// 같은 묶음인지, 셋째 묶음의 `like` 가 이 묶음을 가리키는지 견준다.
+    pub pool_json_sha256: Option<String>,
+    /// 묶음 폴더 `pool.tsv` 의 sha256.
+    pub pool_tsv_sha256: String,
+    /// 묶음 `pool.json` 의 `like`(`pool --like` 로 만든 셋째 묶음이면 처음 묶음의 `pool.json`·`pool.tsv` sha256).
+    pub like: Option<serde_json::Value>,
     pub judged_now: usize,
     pub skipped: usize,
     /// 판정이 끝난 질의 수와 아직 안 한 질의 수.
@@ -403,6 +462,8 @@ pub struct Options<'a> {
     pub claude: &'a str,
     pub attempts: usize,
     pub qids: &'a [String],
+    /// 판정자에게 넘길 부모 환경(보통 [`crate::ab::inherited_env_to_pass`]). 이 밖은 지운다.
+    pub env_pass: &'a [(String, String)],
 }
 
 /// `packets/pool.tsv`(qid\tdocid, 묶음에 보인 순서)를 읽는다.
@@ -473,7 +534,8 @@ pub fn verify_qrels(qid: &str, pool: &[String], text: &str) -> std::result::Resu
     Ok(())
 }
 
-/// 남은 판정 기록이 지금 조건과 같은지 본다. 다르면 무엇이 다른지 말한다.
+/// 남은 판정 기록이 지금 조건과 같은지 본다. 다르면 무엇이 다른지 말한다. 환경 조건(`env`)은 여기서 보지 않고
+/// 폴더 단위로 본다([`run`]: 섞이면 멈추고, 옛 조건 폴더에 새로 부를 질의가 있으면 멈춘다).
 fn same_condition(log: &QueryLog, expected: &QueryLog) -> std::result::Result<(), String> {
     let fields = [
         ("모델", &log.model, &expected.model),
@@ -491,7 +553,12 @@ fn same_condition(log: &QueryLog, expected: &QueryLog) -> std::result::Result<()
 }
 
 pub(crate) fn claude_version(claude: &Path) -> String {
-    Command::new(claude)
+    version_of(Command::new(claude))
+}
+
+/// `command` 에 `--version` 을 붙여 부른 출력. 실패하면 `?`.
+fn version_of(mut command: Command) -> String {
+    command
         .arg("--version")
         .output()
         .ok()
@@ -538,13 +605,33 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             .collect::<Result<_>>()?
     };
     fs::create_dir_all(options.out)?;
-    let cli_version = claude_version(&claude);
+    // 판 확인도 판정 호출과 같은 비운 환경으로 부른다(부모 환경이 판정자 실행 파일에 가지 않게).
+    let mut version = Command::new(&claude);
+    crate::ab::set_child_env(&mut version, options.env_pass, None, None)?;
+    let cli_version = version_of(version);
     // 판을 못 읽으면 실행 파일부터 잘못됐다. 판정 실패로 세지 않고 바로 멈춘다.
     ensure!(
         cli_version != "?",
         "`{} --version` 이 실패했다 — claude 실행 파일을 확인하라",
         claude.display()
     );
+    // 묶음 폴더의 기록. 없으면(파일럿 공식 묶음) 사본도 규칙도 모른다 — 규칙은 v2 전의 것(v1)이다.
+    let pool_json: Option<Vec<u8>> = match fs::read(options.packets.join("pool.json")) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("pool.json 을 읽지 못했다"),
+    };
+    let pool_meta: Option<serde_json::Value> = pool_json
+        .as_deref()
+        .map(|bytes| serde_json::from_slice(bytes).context("pool.json 을 읽지 못했다"))
+        .transpose()?;
+    let pool_json_sha256 = pool_json.as_deref().map(crate::pool::sha256_hex);
+    let pool_tsv_sha256 = crate::pool::sha256_hex(&fs::read(options.packets.join("pool.tsv"))?);
+    let excerpt = match pool_meta.as_ref().map(|meta| &meta["excerpt"]) {
+        None | Some(serde_json::Value::Null) => EXCERPT_BEFORE_V2.to_owned(),
+        Some(serde_json::Value::String(rule)) => rule.clone(),
+        Some(other) => bail!("pool.json 의 excerpt 가 글이 아니다: {other}"),
+    };
     let expected = |qid: &str| -> Result<(String, QueryLog)> {
         let packet_path = options.packets.join(format!("{qid}.md"));
         let packet = fs::read_to_string(&packet_path)
@@ -554,9 +641,10 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             qid: qid.to_owned(),
             model: options.model.to_owned(),
             rubric: rubric_fingerprint(),
-            prompt: fingerprint(&prompt),
+            prompt: packet_fingerprint(&prompt, &excerpt),
             flags: flags_label(),
             cli_version: cli_version.clone(),
+            env: ENV_ALLOWLIST.to_owned(),
             pairs: 0,
             attempts: 0,
             wall_secs: 0.0,
@@ -564,7 +652,8 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         };
         Ok((prompt, log))
     };
-    // 남은 판정을 읽고 지금 조건·풀과 대조한다. 맞으면 그 기록을 돌려준다.
+    // 남은 판정을 읽고 지금 조건·풀과 대조한다. 맞으면 그 기록을 돌려준다. 환경 조건은 폴더 단위로 따로 본다
+    // (옛 판정만 든 폴더도 요약은 하게).
     let existing = |qid: &str, docs: &[String], expected: &QueryLog| -> Result<Option<QueryLog>> {
         let qrels_path = options.out.join(format!("{qid}.qrels"));
         if !qrels_path.exists() {
@@ -592,16 +681,33 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
     };
     // 부르기 전에 남은 판정을 모두 대조한다. 조건이 다른 판정이 있으면 돈을 쓰기 전에 멈춘다.
     let mut models = BTreeSet::new();
+    let mut envs = BTreeSet::new();
     for (qid, docs) in &pool {
         let (_, expected) = expected(qid)?;
         if let Some(log) = existing(qid, docs, &expected)? {
             models.insert(log.call.model);
+            envs.insert(log.env);
         }
     }
     ensure!(
         models.len() <= 1,
         "이 폴더의 판정에 실제 모델이 섞여 있다: {models:?}"
     );
+    ensure!(
+        envs.len() <= 1,
+        "이 폴더의 판정에 환경 조건이 섞여 있다: {envs:?}"
+    );
+    // 새로 부를 질의가 있으면 폴더의 환경 조건이 지금 것(allowlist)이어야 한다. 옛 판정(inherit)만 든 폴더는
+    // 부를 것이 없을 때(요약)만 된다.
+    if let Some(env) = envs.first().filter(|env| *env != ENV_ALLOWLIST)
+        && let Some((qid, _)) = chosen
+            .iter()
+            .find(|(qid, _)| !options.out.join(format!("{qid}.qrels")).exists())
+    {
+        bail!(
+            "{qid}: 남은 판정과 지금 조건이 다르다 — 환경: 남은 판정 {env} · 지금 {ENV_ALLOWLIST}. 다른 --out 을 쓰거나 그 판정을 지워라"
+        );
+    }
     let failure =
         |expected: &QueryLog, call: Option<&Call>, problem: String, wall_secs: f64| FailedAttempt {
             qid: expected.qid.clone(),
@@ -611,6 +717,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             prompt: expected.prompt.clone(),
             flags: expected.flags.clone(),
             cli_version: expected.cli_version.clone(),
+            env: expected.env.clone(),
             actual_model: call.map(|call| call.model.clone()).unwrap_or_default(),
             cost_usd: call.map_or(0.0, |call| call.cost_usd),
             wall_secs,
@@ -630,8 +737,9 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             for attempt in 1..=options.attempts {
                 let started = Instant::now();
                 // 띄우지도 못했으면(실행 파일·입출력 문제) 판정 실패가 아니라 환경 문제라 바로 멈춘다.
-                let (raw, run_problem) = call_claude(&claude, options.model, &prompt, &workdir)
-                    .with_context(|| format!("{qid}: claude 를 띄우지 못했다"))?;
+                let (raw, run_problem) =
+                    call_claude(&claude, options.model, &prompt, &workdir, options.env_pass)
+                        .with_context(|| format!("{qid}: claude 를 띄우지 못했다"))?;
                 let wall = started.elapsed().as_secs_f64();
                 let (call, problem) = match read_attempt(&raw, run_problem, docs) {
                     Outcome::Judged(call, judgments) => match models.first() {
@@ -701,17 +809,25 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
     let _ = fs::remove_dir_all(&workdir);
     result?;
     // 폴더 전체를 다시 대조하며 모은다. 다른 조건의 판정이 섞여 있으면 여기서 멈춘다.
-    let snapshot = fs::read_to_string(options.packets.join("pool.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    let snapshot = pool_meta
+        .as_ref()
         .and_then(|meta| meta["snapshot"].as_str().map(str::to_owned));
+    let like = pool_meta
+        .as_ref()
+        .map(|meta| meta["like"].clone())
+        .filter(|like| !like.is_null());
     let mut summary = Summary {
         model: options.model.to_owned(),
         rubric: rubric_fingerprint(),
         flags: flags_label(),
+        env: ENV_ALLOWLIST.to_owned(),
+        excerpt: excerpt.clone(),
         cli_versions: BTreeSet::new(),
         models: BTreeSet::new(),
         snapshot,
+        pool_json_sha256,
+        pool_tsv_sha256,
+        like,
         judged_now,
         skipped,
         judged: 0,
@@ -728,6 +844,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
     };
     let mut all = String::new();
     let mut conditions = std::collections::HashMap::new();
+    let mut envs = BTreeSet::new();
     for (qid, docs) in &pool {
         let (_, expected) = expected(qid)?;
         let found = existing(qid, docs, &expected)?;
@@ -756,6 +873,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             .map(|(sum, tokens)| sum + tokens);
         summary.cli_versions.insert(log.cli_version.clone());
         summary.models.insert(log.call.model.clone());
+        envs.insert(log.env.clone());
         summary.queries.push(log);
     }
     ensure!(
@@ -763,6 +881,17 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         "이 폴더의 판정에 실제 모델이 섞여 있다: {:?}",
         summary.models
     );
+    ensure!(
+        envs.len() <= 1,
+        "이 폴더의 판정에 환경 조건이 섞여 있다: {envs:?}"
+    );
+    if let Some(env) = envs.pop_first() {
+        summary.env = env;
+    }
+    // 실패 기록은 폴더의 환경 조건과 견준다(옛 폴더를 요약할 때 옛 실패도 같은 조건으로 센다).
+    for expected in conditions.values_mut() {
+        expected.env.clone_from(&summary.env);
+    }
     // 지금 조건과 같은 실패만 센다. 판정을 지우고 다른 조건으로 폴더를 다시 쓴 경우의 앞 실패는 따로 센다.
     for failed in read_failures(options.out)? {
         match conditions.get(&failed.qid) {
@@ -786,6 +915,13 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 가짜 claude 를 실행 파일로 쓴다(ETXTBSY 를 피해 다른 프로세스가 쓴다).
+    #[cfg(unix)]
+    use crate::testutil::write_executable as write_fake_claude;
+
+    /// 시험 프로세스 환경 가운데 판정자에게 넘길 것(가짜 claude 가 `sh`·`cat` 을 찾게 PATH 가 든다).
+    static PASS: std::sync::LazyLock<Vec<(String, String)>> =
+        std::sync::LazyLock::new(crate::ab::inherited_env_to_pass);
 
     fn docs(ids: &[&str]) -> Vec<String> {
         ids.iter().map(|s| (*s).to_owned()).collect()
@@ -902,7 +1038,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resume_refuses_judgments_made_under_another_condition() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("hapax-judge-run-{}", std::process::id()));
         let packets = dir.join("packets");
         fs::create_dir_all(&packets).unwrap();
@@ -911,7 +1046,7 @@ mod tests {
         fs::write(packets.join("q2.md"), "# q2\n").unwrap();
         // 질의 번호를 보고 그 풀대로 답한다. CLI 판과 실제 모델은 옆 파일에서 읽는다.
         let script = dir.join("fake-claude");
-        fs::write(
+        write_fake_claude(
             &script,
             r##"#!/bin/sh
 d=$(dirname "$0")
@@ -923,11 +1058,9 @@ case "$input" in
 esac
 printf '{"type":"result","is_error":false,"result":"%s","duration_ms":5,"total_cost_usd":0.5,"usage":{"input_tokens":1,"output_tokens":3,"output_tokens_details":{"thinking_tokens":2}},"modelUsage":{"%s":{}}}' "$answer" "$(cat "$d/model")"
 "##,
-        )
-        .unwrap();
+        );
         fs::write(dir.join("version"), "fake 1.0\n").unwrap();
         fs::write(dir.join("model"), "fake-a").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let out = dir.join("out");
         let claude = script.to_string_lossy().into_owned();
         fn options<'a>(
@@ -944,6 +1077,7 @@ printf '{"type":"result","is_error":false,"result":"%s","duration_ms":5,"total_c
                 claude,
                 attempts: 1,
                 qids,
+                env_pass: &PASS,
             }
         }
         let q1 = ["q1".to_owned()];
@@ -1034,7 +1168,6 @@ printf '{"type":"result","is_error":false,"result":"%s","duration_ms":5,"total_c
     #[cfg(unix)]
     #[test]
     fn failed_attempts_are_kept_and_counted() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("hapax-judge-retry-{}", std::process::id()));
         let packets = dir.join("packets");
         fs::create_dir_all(&packets).unwrap();
@@ -1042,7 +1175,7 @@ printf '{"type":"result","is_error":false,"result":"%s","duration_ms":5,"total_c
         fs::write(packets.join("q1.md"), "# q1\n").unwrap();
         // 처음 세 번은 표 형식으로 답해 실패하고, 네 번째부터 맞게 답한다.
         let script = dir.join("fake-claude");
-        fs::write(
+        write_fake_claude(
             &script,
             r##"#!/bin/sh
 d=$(dirname "$0")
@@ -1052,9 +1185,7 @@ n=$(( $(cat "$d/calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$d/calls"
 if [ "$n" -le 3 ]; then answer="| q1 | a | call $n |"; else answer='q1\ta\t2\tx'; fi
 printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"usage":{},"modelUsage":{"fake":{}}}' "$answer"
 "##,
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let out = dir.join("out");
         let claude = script.to_string_lossy().into_owned();
         let options = Options {
@@ -1064,6 +1195,7 @@ printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"us
             claude: &claude,
             attempts: 2,
             qids: &[],
+            env_pass: &PASS,
         };
         // 첫 실행: 두 번 다 실패해 멈춘다.
         let error = run(&options).unwrap_err();
@@ -1129,6 +1261,229 @@ printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"us
             ),
             (3, 2, 2.0)
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 판정자는 비운 환경에 허용 목록만 받고, 환경 조건 칸이 없는 옛 폴더는 요약만 된다. 묶음의 발췌 규칙은
+    /// 묶음 지문에 들어간다.
+    #[cfg(unix)]
+    #[test]
+    fn judge_env_is_an_allowlist_and_old_folders_only_summarize() {
+        let dir = std::env::temp_dir().join(format!("hapax-judge-env-{}", std::process::id()));
+        let packets = dir.join("packets");
+        fs::create_dir_all(&packets).unwrap();
+        fs::write(packets.join("pool.tsv"), "q1\ta\nq2\tb\n").unwrap();
+        fs::write(packets.join("q1.md"), "# q1\n").unwrap();
+        fs::write(packets.join("q2.md"), "# q2\n").unwrap();
+        // 받은 환경 변수 이름과 자동 업데이트 설정을 적고, 부른 횟수를 센다.
+        let script = dir.join("fake-claude");
+        write_fake_claude(
+            &script,
+            r##"#!/bin/sh
+d=$(dirname "$0")
+[ "$1" = "--version" ] && { env | sed 's/=.*//' | sort > "$d/version.env"; echo "fake 1.0"; exit 0; }
+input=$(cat)
+env | sed 's/=.*//' | sort > "$d/env.names"
+echo "${DISABLE_AUTOUPDATER:-unset}" > "$d/autoupdate"
+n=$(( $(cat "$d/calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$d/calls"
+case "$input" in
+  *"# q1"*) answer='q1\ta\t2\tx' ;;
+  *) answer='q2\tb\t0\ty' ;;
+esac
+printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"usage":{},"modelUsage":{"fake":{}}}' "$answer"
+"##,
+        );
+        let out = dir.join("out");
+        let claude = script.to_string_lossy().into_owned();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let pass = vec![
+            ("LANG".to_owned(), "C.UTF-8".to_owned()),
+            ("PATH".to_owned(), path),
+        ];
+        let options = |qids: &'static [String]| Options {
+            packets: &packets,
+            out: &out,
+            model: "m",
+            claude: &claude,
+            attempts: 1,
+            qids,
+            env_pass: &pass,
+        };
+        let calls = || fs::read_to_string(dir.join("calls")).unwrap();
+        let first = run(&options(&[])).unwrap();
+        assert_eq!(
+            (first.judged_now, first.env.as_str(), first.excerpt.as_str()),
+            (2, ENV_ALLOWLIST, "v1")
+        );
+        // 넘긴 것(과 sh 가 스스로 두는 PWD)과 자동 업데이트 끄기 말고는 아무것도 받지 않는다. 시험 프로세스에는 HOME 이 있다.
+        let names = fs::read_to_string(dir.join("env.names")).unwrap();
+        assert_eq!(
+            names.lines().collect::<Vec<_>>(),
+            ["DISABLE_AUTOUPDATER", "LANG", "PATH", "PWD"]
+        );
+        // 판 확인(`--version`)도 같은 환경으로 부른다.
+        assert_eq!(fs::read_to_string(dir.join("version.env")).unwrap(), names);
+        assert_eq!(fs::read_to_string(dir.join("autoupdate")).unwrap(), "1\n");
+        let meta = |qid: &str| out.join(format!("{qid}.meta.json"));
+        let q2_meta = fs::read_to_string(meta("q2")).unwrap();
+        let q2_qrels = fs::read_to_string(out.join("q2.qrels")).unwrap();
+        assert!(q2_meta.contains("\"env\": \"allowlist\""), "{q2_meta}");
+        // pool.json 이 규칙을 말하지 않으면 v1 이다. v2 묶음이면 묶음 지문이 달라 v1 판정을 이어 가지 않는다.
+        fs::write(packets.join("pool.json"), r#"{"snapshot":"s"}"#).unwrap();
+        let summary = run(&options(&[])).unwrap();
+        assert_eq!(
+            (summary.excerpt.as_str(), summary.snapshot.as_deref()),
+            ("v1", Some("s"))
+        );
+        fs::write(
+            packets.join("pool.json"),
+            r#"{"snapshot":"s","excerpt":"v2"}"#,
+        )
+        .unwrap();
+        let error = run(&options(&[])).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("묶음(판정자에게 준 글) 지문:"),
+            "{error:#}"
+        );
+        fs::write(packets.join("pool.json"), "{").unwrap();
+        assert!(
+            run(&options(&[])).is_err(),
+            "읽지 못하는 pool.json 은 멈춘다"
+        );
+        fs::remove_file(packets.join("pool.json")).unwrap();
+        assert_eq!(
+            packet_fingerprint("글", "v1"),
+            fingerprint("글"),
+            "v1 은 v2 전 지문 그대로"
+        );
+        assert_ne!(packet_fingerprint("글", "v2"), fingerprint("글"));
+        // 환경 칸이 없는 옛 판정만 든 폴더: 부를 것이 없으면 요약한다.
+        for qid in ["q1", "q2"] {
+            let mut log: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(meta(qid)).unwrap()).unwrap();
+            log.as_object_mut().unwrap().remove("env");
+            fs::write(meta(qid), log.to_string()).unwrap();
+        }
+        let old = run(&options(&[])).unwrap();
+        assert_eq!(
+            (old.judged_now, old.judged, old.env.as_str()),
+            (0, 2, ENV_INHERIT)
+        );
+        // 새로 부를 질의가 있으면 부르기 전에 멈춘다. 고른 질의가 다 판정돼 있으면 요약은 된다.
+        fs::remove_file(out.join("q2.qrels")).unwrap();
+        let error = run(&options(&[])).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("환경: 남은 판정 inherit · 지금 allowlist"),
+            "{error:#}"
+        );
+        assert_eq!(calls(), "2\n", "부르지 않았다");
+        static Q1: std::sync::LazyLock<[String; 1]> =
+            std::sync::LazyLock::new(|| ["q1".to_owned()]);
+        let partial = run(&options(&*Q1)).unwrap();
+        assert_eq!((partial.judged, partial.pending), (1, 1));
+        // 옛 판정과 새 판정이 한 폴더에 있으면 멈춘다.
+        fs::write(out.join("q2.qrels"), &q2_qrels).unwrap();
+        fs::write(meta("q2"), &q2_meta).unwrap();
+        let error = run(&options(&[])).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("환경 조건이 섞여 있다"),
+            "{error:#}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `summary.json` 의 칸을 `hapax-eval disagree`·`median --judged` 가 그대로 읽는다(칸 이름의 계약). 판정자 A·B 가
+    /// 같은 묶음을, C 가 `like` 로 그 묶음을 가리키는 셋째 묶음을 판정하면 조건 확인을 지나 합쳐진다.
+    #[cfg(unix)]
+    #[test]
+    fn summary_is_what_hapax_eval_reads() {
+        use hapax_eval::{judged, merge};
+        let dir = std::env::temp_dir().join(format!("hapax-judge-eval-{}", std::process::id()));
+        let packets = dir.join("packets");
+        let split = dir.join("packets-split");
+        fs::create_dir_all(&packets).unwrap();
+        fs::create_dir_all(&split).unwrap();
+        fs::write(packets.join("pool.tsv"), "q1\ta\nq1\tb\n").unwrap();
+        fs::write(packets.join("q1.md"), "# q1\n").unwrap();
+        fs::write(
+            packets.join("pool.json"),
+            r#"{"snapshot":"s","excerpt":"v2"}"#,
+        )
+        .unwrap();
+        // 모델 이름을 실제 모델로 적고, 모델 b 는 문서 b 를 1, 다른 모델은 0 으로 판정한다. 셋째 묶음에는 b 만 있다.
+        let script = dir.join("fake-claude");
+        write_fake_claude(
+            &script,
+            r##"#!/bin/sh
+[ "$1" = "--version" ] && { echo "fake 1.0"; exit 0; }
+prev=""; for a in "$@"; do [ "$prev" = "--model" ] && m=$a; prev=$a; done
+input=$(cat)
+g=0; [ "$m" = "b" ] && g=1; [ "$m" = "c" ] && g=2
+case "$input" in
+  *"# q1 split"*) answer="q1\tb\t$g\tz" ;;
+  *) answer="q1\ta\t2\tx\nq1\tb\t$g\ty" ;;
+esac
+printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"usage":{},"modelUsage":{"fake-%s":{}}}' "$answer" "$m"
+"##,
+        );
+        let claude = script.to_string_lossy().into_owned();
+        let judge = |packets: &Path, model: &str| {
+            let out = dir.join(format!("out-{model}"));
+            run(&Options {
+                packets,
+                out: &out,
+                model,
+                claude: &claude,
+                attempts: 1,
+                qids: &[],
+                env_pass: &PASS,
+            })
+            .unwrap();
+            judged::read_folder(&out).unwrap()
+        };
+        let a = judge(&packets, "a");
+        let b = judge(&packets, "b");
+        let (ca, cb) = (a.condition.as_ref().unwrap(), b.condition.as_ref().unwrap());
+        assert_eq!(
+            (ca.models.as_slice(), ca.env.as_str(), ca.excerpt.as_str()),
+            (["fake-a".to_owned()].as_slice(), ENV_ALLOWLIST, "v2")
+        );
+        judged::check_same_packets(ca, cb).unwrap();
+        let found = merge::disagreements(&a.qrels, &b.qrels).unwrap();
+        assert_eq!(found.split, [("q1".to_owned(), "b".to_owned())]);
+        // 셋째 묶음: 처음 묶음을 가리키는 like 가 있어야 한다.
+        fs::write(split.join("pool.tsv"), "q1\tb\n").unwrap();
+        fs::write(split.join("q1.md"), "# q1 split\n").unwrap();
+        let like = |json: &str, tsv: &str| {
+            serde_json::json!({
+                "snapshot": "s", "excerpt": "v2",
+                "like": {"pool_json_sha256": json, "pool_tsv_sha256": tsv},
+            })
+            .to_string()
+        };
+        let sha = |name: &str| crate::pool::sha256_hex(&fs::read(packets.join(name)).unwrap());
+        fs::write(
+            split.join("pool.json"),
+            like(&sha("pool.json"), &sha("pool.tsv")),
+        )
+        .unwrap();
+        let c = judge(&split, "c");
+        let cc = c.condition.as_ref().unwrap();
+        judged::check_third(ca, cc).unwrap();
+        assert!(
+            judged::check_same_packets(ca, cc).is_err(),
+            "셋째 묶음은 다른 묶음이다"
+        );
+        let merged = merge::median(&a.qrels, &b.qrels, Some(&c.qrels)).unwrap();
+        assert_eq!((merged.agreed, merged.resolved), (1, 1));
+        assert_eq!(merged.grades[&("q1".to_owned(), "b".to_owned())], 1);
+        // 다른 묶음을 가리키는 셋째 판정은 멈춘다(요약만 다시 쓴다 — 묶음 지문은 그대로라 이어 가기는 된다).
+        fs::write(split.join("pool.json"), like(&sha("pool.json"), "다른")).unwrap();
+        let c = judge(&split, "c");
+        let error = judged::check_third(ca, c.condition.as_ref().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("가리키지 않는다"), "{error}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

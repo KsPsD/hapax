@@ -359,7 +359,7 @@ const ZSH_STARTUP_FILES: [&str; 5] = [".zshenv", ".zprofile", ".zshrc", ".zlogin
 
 /// 자식 환경을 비우고 넘길 변수만 넣는다. 자동 업데이트는 끈다. `zdotdir` 가 있으면 `ZDOTDIR` 로 준다.
 /// B 는 PATH 맨 앞에 검색 도구 폴더를 두고 검색 환경을 더한다.
-fn set_child_env(
+pub(crate) fn set_child_env(
     command: &mut Command,
     pass: &[(String, String)],
     search: Option<&SearchSetup>,
@@ -2333,16 +2333,16 @@ echo "$result"
     #[cfg(unix)]
     #[test]
     fn run_resumes_retries_and_guards_conditions() {
-        use std::os::unix::fs::PermissionsExt as _;
+        use crate::testutil::write_executable;
         let dir = std::env::temp_dir().join(format!("hapax-ab-run-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("tree")).unwrap();
         fs::write(dir.join("tree/a.md"), "가\n").unwrap();
         let tree = fs::canonicalize(dir.join("tree")).unwrap();
         let (fingerprint, _, _) = notes::tree_fingerprint(&tree).unwrap();
+        // 실행 파일 둘은 다른 프로세스가 쓴다(이 프로세스가 쓰기 fd 를 열면 병렬 시험에서 ETXTBSY 가 날 수 있다).
         let script = dir.join("fake-claude");
-        fs::write(&script, FAKE_CLAUDE).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&script, FAKE_CLAUDE);
         fs::write(dir.join("version"), "9.9.9 (Claude Code)\n").unwrap();
         fs::write(dir.join("model"), "claude-fake").unwrap();
         let mode = |m: &str| fs::write(dir.join("mode"), m).unwrap();
@@ -2354,12 +2354,7 @@ echo "$result"
         };
         mode("ok");
         fs::create_dir_all(dir.join("bin")).unwrap();
-        fs::write(dir.join("bin/vault-search"), "#!/bin/sh\n").unwrap();
-        fs::set_permissions(
-            dir.join("bin/vault-search"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        write_executable(&dir.join("bin/vault-search"), "#!/bin/sh\n");
         let search = SearchSetup {
             bin_dir: dir.join("bin"),
             condition: "s1".into(),

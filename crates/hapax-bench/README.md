@@ -66,12 +66,14 @@ hapax-bench core-oracle-check --arm m --split train --split dev --queries 0 \
 자기 노트 폴더로 같은 베이스라인을 돌리고, 판정 풀과 LLM 판정까지 만든다. 출력은 모두 비공개다. 비공개 출력(`--out`·`--out-dir`, 캐시의 노트 snapshot·색인)이 git 작업 트리 안이면 그 저장소의 `data/private/` 아래만 허용한다. 어느 폴더에서 실행하든, `..`·심볼릭 링크를 거쳐도 같은 판정이고, 끊긴 심볼릭 링크는 거부한다. 실수를 막는 장치일 뿐이라 다 쓴 파일의 `git add` 까지 막지는 않는다.
 
 ```sh
-hapax-bench seeds --sessions <세션 기록 폴더> --root <노트 경로 조각> --out seeds.jsonl   # 실제 검색 요구의 씨앗
+hapax-bench seeds --sessions <세션 기록 폴더> --root <노트 경로 조각> [--hapax-corpus <이름>] \
+                  --out seeds.jsonl                                   # 실제 검색 요구의 씨앗
 hapax-bench notes-snapshot --corpus corpus.json                     # 노트를 snapshot 하나로 얼린다
 hapax-bench notes-index    --corpus corpus.json --arm m
 hapax-bench notes-search   --corpus corpus.json --arm m --topics topics.tsv --out m.run
+hapax-bench notes-analyze  --arm m --topics topics.tsv --out m.tokens.tsv       # 질의 토큰 열(qid 탭 토큰 공백 구분)
 hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.run \
-                  [--extra extra.tsv] [--needs needs.tsv] --out-dir packets   # 판정 풀·묶음
+                  [--extra extra.tsv] [--needs needs.tsv] [--excerpt v2] --out-dir packets   # 판정 풀·묶음
 hapax-bench judge --packets packets --model opus --out judgments/opus [--qid q1]   # LLM 판정 → qrels
 
 # 에이전트 과제 A/B — 작업 폴더(내보낸 트리)는 git 저장소 밖에 둔다
@@ -85,23 +87,56 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
 ```
 
 - **말뭉치 설정**(JSON, 저장소 밖에 둔다): `{"name": "notes", "root": "/path/to/notes", "exclude_dirs": ["Archive/"], "exclude_if_contains": ["회사명"]}`. 무엇을 빼는지 자체가 사적 정보라서 설정 파일로 둔다. `exclude_dirs` 는 상대 경로의 문자열 접두라서 폴더는 끝에 `/` 를 붙인다. `exclude_if_contains` 는 파일 이름과 본문을 ASCII 대소문자 무시로 본다.
-- **씨앗**: 명령(또는 Grep 경로)에 노트 경로 조각이 경로 성분으로 든 검색만 잡는다. 조각 앞뒤에 이름을 잇는 글자(영숫자·`-`·`_`·`.`)가 붙어 있으면 다른 폴더다(세션 기록 폴더 `-Users-u-Documents-Notes-x` 같은 것). 슬래시 명령 기록은 인자까지 버린다(인자가 지시일 수도 있지만 `/model opus` 같은 설정 명령과 가를 수 없다). 작업 폴더가 노트 폴더라 상대 경로로 검색한 호출과 서브에이전트 기록은 빠진다. 검색 뒤에 연 `.md` 파일을 답 후보로 붙인다. 비밀처럼 보이는 줄이 질의에 있으면 씨앗을 버리고, 직전 지시에서는 그 줄을 지운다.
+- **씨앗**: rg·grep 명령과 Grep 도구는 명령(또는 Grep 경로)에 노트 경로 조각이 경로 성분으로 든 검색만 잡는다. 조각 앞뒤에 이름을 잇는 글자(영숫자·`-`·`_`·`.`)가 붙어 있으면 다른 폴더다(세션 기록 폴더 `-Users-u-Documents-Notes-x` 같은 것). 슬래시 명령 기록은 인자까지 버린다(인자가 지시일 수도 있지만 `/model opus` 같은 설정 명령과 가를 수 없다). 작업 폴더가 노트 폴더라 상대 경로로 검색한 호출과 서브에이전트 기록은 빠진다. 검색 뒤에 연 `.md` 파일을 답 후보로 붙인다. 비밀처럼 보이는 줄이 질의에 있으면 씨앗을 버리고, 직전 지시에서는 그 줄을 지운다.
+  - `--hapax-corpus <이름>` 을 주면 Bash 의 `hapax search <질의> … --corpus <이름>` 도 씨앗이다(`--corpus` 값이 같을 때만, `tool` 칸은 `hapax`). 질의는 셸 따옴표를 풀어 위치 인자를 공백으로 이은 것이다. 한 명령에 여럿이면 하나씩 씨앗이고, 같은 명령에 rg·grep 검색도 있으면 그것도 따로 씨앗이다. 명령에는 노트 경로가 없지만 hit 경로가 절대 경로라, 뒤에 연 노트는 같은 `--root` 조각으로 가린다. 비밀 검사는 명령 전체를 본다.
+  - 셸 명령은 근사로 나눈다: 따옴표·백슬래시를 풀고 `|`·`;`·`&&`·`||`·괄호·줄바꿈에서 끊고, 리다이렉트와 그 대상·`#` 주석을 버린다. 변수·명령 치환과 here-doc 은 풀지 않는다. 그래서 질의 낱말에 `$`·백틱이 따옴표 밖이나 큰따옴표 안에 있거나, 큰따옴표 안에 `<<` 가 있거나, 따옴표 밖 here-doc(`<<`)이 있는 명령(과 그 뒤 줄)이면 그 `hapax search` 질의는 버리고 `unexpanded` 로 센다(`"$Q"`·`"$(cat <<'EOF' …)"`). 명령 앞의 변수 대입과 `env`·`command`·`exec`·`time`·`nohup` 은 건너뛴다. `sh -c '…'`·`bash -lc`·`timeout 10 hapax …`·`for … do hapax …; done` 처럼 감싼 호출은 놓친다(씨앗을 덜 셀 뿐 잘못 넣지는 않는다).
 - **snapshot.** 노트 폴더는 계속 바뀐다. 색인·검색·풀은 `notes-snapshot` 이 뜬 snapshot(`$CACHE/notes/<이름>/snapshot.jsonl`)만 읽는다. 색인 조건의 말뭉치 fingerprint 는 이 snapshot 의 sha256 이다. 숨김 폴더·심볼릭 링크는 따라가지 않고, UTF-8 이 아닌 파일은 건너뛰며 그 수를 출력한다. 본문 앞 BOM 은 지운다.
 - **docid** 는 노트 상대 경로의 FNV-1a 64 해시(`n` + 16진수)다.
 - **풀**은 질의마다 run 들의 상위 `--depth`(기본 10)와 `--extra` 문서의 합집합이다. (시드, qid)로 섞어서 판정자는 어느 run 이 무엇을 냈는지 모른다.
-  - 본문은 `--max-chars`(기본 20,000자)까지 다 보인다. 더 긴 노트는 앞부분과, 그 뒤에서 질의 낱말이 나오는 곳 최대 3군데(앞뒤 400자)를 보인다. 낱말은 질의 어절 원문(두 글자 이상)의 부분 문자열로 찾는다.
-    - 한계: 이 방식은 `ws` 가 맞추는 표면형 자리를 찾는다. 어절에 조사가 붙어 있으면 본문의 어간만 있는 자리를 못 찾고, `m` 만 맞추는 다른 활용형 자리도 못 찾는다. 발췌는 문서 순서로 앞 3군데라 흔한 낱말이 자리를 다 차지할 수 있다. 낱말이 안 나오면 "그 뒤에는 질의 낱말이 없다"고 적는데, 원문 조각이 없다는 뜻일 뿐이다. 파일럿에서 이 규칙을 받은 쌍은 294쌍 중 10쌍이었다. 평가셋을 키우기 전에 낱말마다 첫 자리를 먼저 고르고 문구를 약하게 고친다(그때 풀을 새로 만든다).
+  - 본문은 `--max-chars`(기본 20,000자)까지 다 보인다. 더 긴 노트는 앞부분과, 그 뒤에서 질의 낱말이 나오는 곳 최대 3군데(앞뒤 400자)를 보인다. 낱말은 질의 어절 원문(두 글자 이상)의 부분 문자열로 찾는다. 발췌끼리는 겹치지 않고, 문서 순서로 보인다.
+    - `--excerpt`(기본 `v2`)가 자리를 고르는 규칙이다.
+      - `v2`: 앞부분에 다 보이지 않는 낱말마다 한 자리를 먼저 고른다. 뒤쪽 출현이 적은 낱말부터, 같으면 질의 순서다. 낱말마다 출현을 앞에서부터 보며, 이미 고른 발췌 안에 다 들어 있으면 그 낱말은 보인다. 그 출현의 창이 다른 발췌와 겹치지 않으면 고르고, 겹치면 겹치는 발췌의 끝(또는 시작)까지 줄여 낱말이 다 남을 때 줄인 창을 고른다. 안 되면 다음 출현을 본다. 앞부분 끝에 걸친 출현도 뒤쪽 출현으로 치고, 그 창은 낱말 첫 글자부터 보인다. 남은 자리는 문서 순서로 채운다.
+      - `v2` 는 뒤에 나오지만 발췌에 담지 못한 낱말을 머리말에 적는다("뒤에 나오지만 발췌에 담지 못한 질의 어절: …"). 낱말이 넷 이상이면 생길 수 있다. 못 찾으면 "그 뒤에서 질의 어절이 그대로 나오는 곳은 찾지 못했다"고 적는다.
+      - `v1`: 문서 순서로 바로 앞 발췌와 겹치지 않는 앞 3군데를 고르고, 못 찾으면 "그 뒤에는 질의 낱말이 없다"고 적는다. 파일럿 공식 묶음을 바이트 그대로 다시 만들 때만 쓴다.
+    - 규칙은 `pool.json` 의 `excerpt` 에 남는다(이 칸이 없는 `pool.json` 이나 `pool.json` 이 없는 묶음은 `v1`). 판정은 `v1` 이 아닌 묶음이면 규칙 이름을 묶음 지문에 함께 해시한다. 긴 노트가 없는 묶음은 두 규칙의 바이트가 같아도, v1 묶음과 v2 묶음의 판정이 한 폴더에 섞이지 않는다. `v1` 묶음의 지문은 v2 전과 같다.
+    - 한계: 이 방식은 `ws` 가 맞추는 표면형 자리를 찾는다. 어절에 조사가 붙어 있으면 본문의 어간만 있는 자리를 못 찾고, `m` 만 맞추는 다른 활용형 자리도 못 찾는다. 줄인 창은 앞뒤 400자보다 맥락이 짧다. 파일럿에서 긴 노트 규칙을 받은 쌍은 294쌍 중 10쌍이었다.
   - run 은 지금 snapshot 에서 나온 것이어야 한다. `notes-search` 가 run 옆에 쓰는 `<run>.cond.json`(snapshot fingerprint·검색 조건)으로 확인한다. 이 파일은 run 의 내용과는 묶여 있지 않아서, run 만 바꿔치기하면 잡지 못한다. 그래서 `pool.json` 에 run 마다 sha256 을 적어 둔다.
+  - `pool.json` 에는 묶음 조건(snapshot·`depth`·`seed`·`max_chars`·`excerpt`)과 질의 파일·정보 요구 파일의 sha256(`topics_sha256`·`needs_sha256`, 정보 요구를 주지 않았으면 null)이 남는다.
+  - `--like <앞 묶음 폴더>` 는 그 폴더 `pool.json` 의 snapshot·`seed`·`max_chars`·`excerpt`·`topics_sha256`·`needs_sha256` 가운데 하나라도 지금 값과 다르면 묶음을 쓰기 전에 멈춘다. 그 칸이 없는 옛 `pool.json` 도 멈춘다. 같으면 앞 묶음의 `pool.json`·`pool.tsv` sha256 을 이 묶음 `pool.json` 의 `like` 에 남긴다. 셋째 판정 묶음은 이것으로 처음 묶음과 같은 조건임을 보이고, `hapax-eval median --judged` 가 그 기록을 본다.
+  - 추가 문서(`--extra`)의 둘째 칸은 노트 상대 경로(`ab-score` 의 `unjudged.tsv`)나 docid(`hapax-eval disagree` 의 출력)다. `--depth 0` 이면 run 상위는 넣지 않고 추가 문서만 담는다. 추가 문서가 없는 질의는 `<qid>.md` 를 쓰지 않는다(`pool.json` 의 `pool.queries` 는 그런 질의까지 센 질의 수다). 출력 폴더가 이미 있으면 같은 이름의 파일만 덮어쓰고 다른 파일은 지우지 않는다. 판정은 `pool.tsv` 의 질의만 읽어 남은 옛 `<qid>.md` 를 판정하지는 않지만, 묶음마다 새 폴더를 쓴다.
   - 질의·정보 요구 파일에 같은 qid 가 두 번 있거나, 추가 문서의 qid 가 질의에 없거나, 추가 문서가 snapshot 에 없으면 오류다.
-- **판정**은 묶음마다 새 context 의 `claude -p` 를 부른다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고(`--safe-mode --setting-sources ""`), effort 를 `--effort high` 로 못 박고, 도구 없이 부른다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)다. 답의 문서 집합이 풀과 다르면 다시 부른다.
+- **판정**은 묶음마다 새 context 의 `claude -p` 를 부른다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고(`--safe-mode --setting-sources ""`), effort 를 `--effort high` 로 못 박고, 도구 없이 부른다. 환경은 비우고 `ab-run` 과 같은 허용 목록(아래)만 넘기며 자동 업데이트를 끈다. 판 확인(`claude --version`)도 같은 환경으로 부른다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)다. 답의 문서 집합이 풀과 다르면 다시 부른다.
   - effort 를 못 박아도 생각하는 양은 묶음과 모델마다 다르다. 파일럿에서 같은 4묶음을 `high` 로 판정할 때 Fable 의 생각 토큰은 Opus 의 2.2배였다. 그래서 "같은 플래그"는 "같은 판정 과정"이 아니다. 질의마다 생각 토큰을 남긴다(그 칸이 없는 옛 판정은 요약이 원래 출력에서 읽는다).
-  - 질의마다 판정 조건(모델·기준 fingerprint·판정자에게 준 글의 fingerprint·플래그·CLI 판)과 실제 모델·토큰·비용을 `<qid>.meta.json` 에 남긴다. 파일은 임시 이름으로 쓴 뒤 바꾸고, `<qid>.qrels` 를 마지막에 쓴다.
+  - 질의마다 판정 조건(모델·기준 fingerprint·판정자에게 준 글의 fingerprint·플래그·CLI 판·환경)과 실제 모델·토큰·비용을 `<qid>.meta.json` 에 남긴다. 파일은 임시 이름으로 쓴 뒤 바꾸고, `<qid>.qrels` 를 마지막에 쓴다.
   - 판정을 못 얻은 시도는 모두 `<qid>.failed-<n>.meta.json`(조건·사유·비용·시간)과, 출력이 있으면 `<qid>.failed-<n>.json` 으로 남는다. 번호는 실행을 넘어 이어 매긴다. 다 실패해 멈춘 실행의 비용도 다음 요약에 들어간다. 요약은 지금 조건과 같은 실패만 비용에 넣고, 다른 조건의 실패는 수만 센다. `claude` 실행 파일을 못 찾거나 띄우지 못하면 판정 실패로 세지 않고 바로 멈춘다.
   - 이미 판정한 질의는 건너뛰어 끊긴 판정을 이어 간다. 부르기 전에 남은 판정을 모두 지금 조건(모델 이름·기준·묶음·플래그·CLI 판)과 문서 집합으로 대조하고, 다르면 멈춘다. `--model` 별칭이 가리키는 실제 모델이 바뀌어도 새 판정을 쓰기 전에 멈춘다. 그래서 한 출력 폴더의 `all.qrels` 는 늘 한 조건의 판정이다. `summary.json` 은 폴더 전체를 모은다.
+  - `summary.json` 에는 판정 조건(기준 지문·플래그·CLI 판·실제 모델·`env`·`excerpt`·snapshot)과 질의마다 묶음 지문, 그리고 묶음 폴더 `pool.json`·`pool.tsv` 의 sha256 과 `pool.json` 의 `like` 가 남는다. `hapax-eval disagree`·`median --judged` 가 이것으로 판정 폴더끼리 조건을 견준다.
+  - 환경 조건(`env`)은 `allowlist` 다. 이 칸이 없는 옛 판정(파일럿 공식 판정 등)은 부모 환경을 물려받은 `inherit` 로 읽는다. 한 폴더에 두 값이 섞이면 멈춘다. 옛 폴더를 새 코드로 이어 가면(새로 부를 질의가 있으면) 부르기 전에 멈추고, 부를 것이 없으면 요약(`summary.json` 의 `env` 는 `inherit`)은 그대로 된다.
   - CLI 판이 다르면 이어 가지 못하므로, 한 평가셋을 판정하는 동안에는 Claude Code 판이 바뀌지 않게 한다(자동 업데이트를 끄거나 한 번에 끝낸다). 판이 바뀌었으면 새 폴더에서 전부 다시 판정한다.
   - 판정 일치도는 `hapax-eval agree` 로 잰다.
-  - 한계: 판정자 `claude` 는 부모 환경을 그대로 받는다. Claude Code 세션 안에서 돌리면 부모 세션의 `CLAUDE_CODE_*` 변수(플러그인 폴더·context 한도 등)가 따라 들어간다. `ab-run` 은 환경을 비우고 띄운다. 판정자도 평가셋 풀을 새로 판정할 때 같은 방식으로 바꾼다(지금 바꾸면 공식 판정과 조건이 갈린다). 판정자에게는 도구가 없어 그 환경을 읽을 길은 없다.
+  - 환경 허용 목록은 `ab-run` 과 같은 함수로 넘긴다(`HOME`·`PATH`·`USER`·`LOGNAME`·`SHELL`·`LANG`·`LANGUAGE`·`LC_*`·`TERM`·`TMPDIR`·`TZ`). Claude Code 세션 안에서 돌려도 부모 세션의 `CLAUDE_*` 변수(플러그인 폴더·context 한도 등), 셸의 비밀 토큰이 판정자 프로세스에 가지 않는다. 인증은 `HOME` 아래 구독 로그인을 쓴다(`ANTHROPIC_API_KEY` 등은 넘기지 않는다). `ab-run` 과 달리 `ZDOTDIR` 은 주지 않는다. 판정자는 도구가 없어 셸 명령을 돌리지 않으므로, 셸 시작 파일이 변수를 다시 실을 곳이 없다.
   - `--claude` 를 주지 않으면 PATH 의 `claude` 를 부를 때마다 찾는다. 판정 중에 다른 세션의 자동 업데이트가 링크를 바꾸면 판이 섞여 멈추므로, 판 파일 경로(예: `~/.local/share/claude/versions/<판>`)를 주는 것이 안전하다.
+- **잠금셋 판정 순서**(결정 017: 판정자 둘이 한 번씩, 갈린 쌍만 셋째 판정자, 쌍마다 중앙값). 판정자 둘은 같은 묶음을 판정하고, 셋째 판정자는 갈린 쌍만 담은 새 묶음을 판정한다. 모델 이름은 예시다. 둘째 판정자로 Haiku 를 쓴 것은, 파일럿 같은 묶음을 다시 판정했을 때 Opus 대비 κ 가 0.815 였기 때문이다.
+
+  ```sh
+  hapax-bench pool  --corpus corpus.json --topics lock.tsv --needs lock-needs.tsv \
+                    --run ws.run --run m.run --out-dir lock/packets                 # 풀·묶음(v2)
+  hapax-bench judge --packets lock/packets --model opus  --out lock/judgments/opus
+  hapax-bench judge --packets lock/packets --model haiku --out lock/judgments/haiku
+  hapax-eval disagree --judged lock/judgments/opus --judged lock/judgments/haiku \
+                      --out lock/split.tsv                                          # 갈린 쌍(qid 탭 docid)
+  hapax-bench pool  --corpus corpus.json --topics lock.tsv --needs lock-needs.tsv \
+                    --run ws.run --run m.run --depth 0 --extra lock/split.tsv \
+                    --like lock/packets --out-dir lock/packets-split                 # 갈린 쌍만 든 묶음
+  hapax-bench judge --packets lock/packets-split --model fable --out lock/judgments/fable-split
+  hapax-eval median --judged lock/judgments/opus --judged lock/judgments/haiku \
+                    --judged lock/judgments/fable-split --out lock/merged.qrels      # + merged.qrels.meta.json
+  ```
+
+  - `disagree --judged` 는 두 판정이 같은 묶음을 같은 조건(사본·기준·플래그·CLI 판·환경·발췌 규칙·질의별 묶음 지문)으로 판정했는지 견준다. 그래서 둘째 판정 전에 Claude Code 판이 바뀌면 여기서 멈춘다.
+  - 셋째 묶음은 `--like lock/packets` 로 만든다. 처음 묶음과 사본·`--seed`·`--max-chars`·`--excerpt`·질의 파일·정보 요구 파일이 하나라도 다르면 묶음을 쓰기 전에 멈춘다. `--run` 은 사본 확인과 `pool.json` 기록에만 쓰인다(`--depth 0`).
+  - `median --judged` 는 셋째 판정이 처음 두 판정과 같은 조건이고, 그 묶음의 `like` 가 처음 묶음을 가리키는지 본다. 합친 판정 옆 `merged.qrels.meta.json` 에 입력 sha256·판정 조건(모델 포함)·쌍 수(같음·중앙값)를 남긴다.
+  - 한계: 셋째 판정자는 갈린 쌍만 든 묶음을 본다. 그래서 묶음 안 다른 문서(맥락)가 처음 두 판정자와 다르다. 묶음 안 다른 문서의 표시량이 쌍의 판정을 흔드는지는 파일럿에서 재판정 흔들림과 가르지 못했다(결정 011 의 "묶음 맥락 효과", 근거 약함). 셋째 등급은 맥락이 다른 판정이라는 것을 결과에 적는다.
 - **에이전트 과제 A/B**(결정 009)는 Claude Code 에이전트에게 정보 요구를 주고 맞는 노트를 최대 3개 고르게 한다. A 는 Read·Grep·Glob, B 는 A 에 Bash 로 `vault-search` 를 더한다(`--allowedTools "Bash(vault-search:*)"`).
   - 한계: B 의 Bash 는 `vault-search` 하나로 묶이지 않는다. Claude Code 2.1.340 은 `dontAsk` 에서도 작업 폴더 안의 읽기 전용 명령(`ls`·`cat`·`grep`·`find`·`wc`, `vault-search … | head` 같은 파이프)을 허용 규칙과 따로 통과시켰다. 잰 꼴 가운데 환경 읽기(`printenv`·`echo $VAR`)·파일로 보내는 리다이렉트(`> f`)·쓰기(`touch`)·작업 폴더 밖 경로는 거절했다(2026-12-09 실측). `env`·`set`·`2>&1` 같은 꼴은 재지 않았다. `ab-score` 가 이런 명령 조각을 `other_bash` 로 센다.
   - `notes-export` 는 snapshot 을 파일 트리(`<out>/tree/`)로 풀고, snapshot·트리 fingerprint 를 트리 밖 `export.json` 에 남긴다. 파일 내용은 snapshot 본문에서 첫 제목 줄을 뗀 것이다(비밀처럼 보여 버린 줄은 snapshot 처럼 없다).
