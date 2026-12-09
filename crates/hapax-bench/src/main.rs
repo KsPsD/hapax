@@ -1180,6 +1180,7 @@ fn main() -> Result<()> {
                     "rubric": summary.rubric,
                     "env": summary.env,
                     "excerpt": summary.excerpt,
+                    "max_packet_chars": summary.max_packet_chars,
                     "cli_versions": summary.cli_versions,
                     "models": summary.models,
                     "judged_now": summary.judged_now,

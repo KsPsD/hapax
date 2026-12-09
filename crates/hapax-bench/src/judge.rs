@@ -16,6 +16,10 @@
 //!   확인한다. `--model` 별칭이 가리키는 실제 모델과 환경 조건도 폴더 안에서 하나여야 한다. 다르면 오류로 멈춘다.
 //!   그래서 한 출력 폴더의 `all.qrels` 는 늘 한 조건의 판정이다. 환경 조건이 없는 옛 판정(`inherit`)만 든 폴더는
 //!   요약만 할 수 있고, 새로 부를 질의가 있으면 멈춘다.
+//! - 나뉜 질의(`pool --max-packet-chars`, `pool.json` 의 `parts`)는 조각마다 새 맥락으로 한 번씩 부르고 조각 판정을
+//!   이어 질의 하나로 쓴다. 끝난 조각은 `<qid>.part-01.json`·`<qid>.part-01.meta.json` 으로 남아 끊겨도 다시 부르지
+//!   않고, 조각이 다 끝나야 질의 출력을 쓴다(판정한 질의·`pending` 은 질의 단위 그대로). 질의 지문은 조각 지문들을
+//!   이은 것의 sha256 이다. 나누기 한도는 판정 조건이라, 다른 한도로 남은 판정이 있는 폴더에는 이어 쓰지 않는다.
 //! - `summary.json`([`Summary`])은 `hapax-eval disagree`·`median --judged` 가 읽어 판정 폴더끼리 조건을 견준다
 //!   (`hapax_eval::judged`). 칸 이름을 바꾸면 그쪽도 바꾼다 — 시험 `summary_is_what_hapax_eval_reads` 가 지킨다.
 
@@ -310,6 +314,12 @@ pub struct FailedAttempt {
     /// 환경 조건([`ENV_ALLOWLIST`]). 이 칸이 없던 옛 기록은 [`ENV_INHERIT`] 다.
     #[serde(default = "env_inherit")]
     pub env: String,
+    /// 묶음 나누기 한도(`pool.json` 의 `max_packet_chars`, 나누지 않았으면 0 이고 쓰지 않는다).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub max_packet_chars: usize,
+    /// 나뉜 질의의 조각 하나를 부른 시도면 그 조각 묶음 파일 이름. 그때 `prompt` 는 조각의 지문이다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     /// 출력에 적힌 실제 모델(출력을 못 읽었으면 빈 칸).
     #[serde(default)]
     pub actual_model: String,
@@ -320,7 +330,16 @@ pub struct FailedAttempt {
 }
 
 impl FailedAttempt {
-    fn same_condition(&self, expected: &QueryLog) -> bool {
+    /// 지금 조건(`expected`, 질의의 것)과 같은 시도인지. 조각 시도면 그 조각의 지문(`parts`: 나뉜 질의의 조각
+    /// 파일 이름과 지문)과 견준다.
+    fn same_condition(&self, expected: &QueryLog, parts: &[(String, String)]) -> bool {
+        let prompt = match &self.part {
+            None => &expected.prompt,
+            Some(file) => match parts.iter().find(|(name, _)| name == file) {
+                Some((_, fingerprint)) => fingerprint,
+                None => return false,
+            },
+        };
         (
             &self.model,
             &self.rubric,
@@ -328,15 +347,21 @@ impl FailedAttempt {
             &self.flags,
             &self.cli_version,
             &self.env,
+            self.max_packet_chars,
         ) == (
             &expected.model,
             &expected.rubric,
-            &expected.prompt,
+            prompt,
             &expected.flags,
             &expected.cli_version,
             &expected.env,
+            expected.max_packet_chars,
         )
     }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// 실패한 시도를 다음 빈 번호로 남기고 사유를 돌려준다. 앞선 실행의 기록을 덮지 않는다.
@@ -384,16 +409,21 @@ fn read_failures(out: &Path) -> Result<Vec<FailedAttempt>> {
     Ok(failures)
 }
 
-/// 질의 하나의 판정 조건과 결과(`<qid>.meta.json`).
+/// 질의 하나의 판정 조건과 결과(`<qid>.meta.json`). 나뉜 질의의 조각 하나의 판정 기록(`<qid>.part-01.meta.json`)도
+/// 이 꼴이다(`part` 가 있고 `prompt` 는 조각의 지문).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryLog {
     pub qid: String,
+    /// 조각 판정 기록이면 그 조각 묶음 파일 이름.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     /// `--model` 로 준 이름. 실제 모델은 `call.model` 이다.
     pub model: String,
     /// 판정 기준 지문.
     pub rubric: String,
     /// 판정자에게 준 글(기준 + 묶음)의 지문. 말뭉치·풀·본문 자르기가 바뀌면 달라진다. 묶음의 발췌 규칙이 v1 이
-    /// 아니면 규칙 이름도 들어간다([`packet_fingerprint`]).
+    /// 아니면 규칙 이름도 들어간다([`packet_fingerprint`]). 나뉜 질의는 조각 지문들을 이은 것의 sha256 이다
+    /// ([`split_fingerprint`]).
     pub prompt: String,
     /// claude 호출 플래그([`flags_label`]).
     pub flags: String,
@@ -402,12 +432,51 @@ pub struct QueryLog {
     /// 환경 조건: [`ENV_ALLOWLIST`](새 판정) 또는 [`ENV_INHERIT`](이 칸이 없던 옛 판정 — 부모 환경을 물려받았다).
     #[serde(default = "env_inherit")]
     pub env: String,
+    /// 묶음 나누기 한도(`pool.json` 의 `max_packet_chars`). 나누지 않았으면 0 이고 쓰지 않는다(그 칸이 생기기 전의
+    /// 판정과 같은 꼴).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub max_packet_chars: usize,
     pub pairs: usize,
-    /// 판정을 얻은 실행에서 부른 횟수(앞 시도들은 `<qid>.failed-<n>.meta.json` 에 있다).
+    /// 판정을 얻은 실행에서 부른 횟수(앞 시도들은 `<qid>.failed-<n>.meta.json` 에 있다). 나뉜 질의는 조각들의 합이다.
     pub attempts: usize,
-    /// 판정을 얻은 시도의 벽시계 시간.
+    /// 판정을 얻은 시도의 벽시계 시간. 나뉜 질의는 조각들의 합이다.
+    pub wall_secs: f64,
+    /// 판정을 얻은 호출. 나뉜 질의는 조각 호출들의 토큰·비용·시간 합이다([`sum_calls`]).
+    pub call: Call,
+    /// 나뉜 질의면 조각마다의 기록(조각 순서). 나뉘지 않은 질의는 비어 있고 쓰지 않는다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PartLog>,
+}
+
+/// 나뉜 질의의 조각 하나의 판정(`<qid>.meta.json` 의 `parts`). 조건은 질의 기록과 같고 지문만 조각의 것이다.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartLog {
+    /// 조각 묶음 파일 이름(`<qid>.part-01.md`).
+    pub file: String,
+    /// 판정자에게 준 글(기준 + 조각)의 지문.
+    pub prompt: String,
+    pub pairs: usize,
+    pub attempts: usize,
     pub wall_secs: f64,
     pub call: Call,
+}
+
+/// 조각 호출들의 합: 토큰·비용·시간을 더한다. 생각 토큰은 모르는 조각이 하나라도 있으면 모른다. 실제 모델은 폴더
+/// 안에서 하나라 보통 하나다(다르면 `+` 로 잇는다).
+fn sum_calls(calls: &[&Call]) -> Call {
+    let models: BTreeSet<&str> = calls.iter().map(|call| call.model.as_str()).collect();
+    Call {
+        result: String::new(),
+        is_error: false,
+        model: models.into_iter().collect::<Vec<_>>().join("+"),
+        input_tokens: calls.iter().map(|call| call.input_tokens).sum(),
+        cache_read_tokens: calls.iter().map(|call| call.cache_read_tokens).sum(),
+        cache_creation_tokens: calls.iter().map(|call| call.cache_creation_tokens).sum(),
+        output_tokens: calls.iter().map(|call| call.output_tokens).sum(),
+        thinking_tokens: calls.iter().map(|call| call.thinking_tokens).sum(),
+        cost_usd: calls.iter().map(|call| call.cost_usd).sum(),
+        duration_ms: calls.iter().map(|call| call.duration_ms).sum(),
+    }
 }
 
 /// 출력 폴더 전체의 요약(`summary.json`). 이번 실행분이 아니라 폴더에 있는 판정 전부를 모은다.
@@ -420,6 +489,9 @@ pub struct Summary {
     pub env: String,
     /// 묶음의 발췌 규칙(`pool.json` 의 `excerpt`, 없으면 `v1`).
     pub excerpt: String,
+    /// 묶음 나누기 한도(`pool.json` 의 `max_packet_chars`, 없으면 0 = 나누지 않음). `hapax-eval` 이 판정 폴더끼리
+    /// 견준다(나뉜 판정과 안 나뉜 판정을 합치지 않는다).
+    pub max_packet_chars: usize,
     /// 판정에 쓰인 CLI 판. 이어 가기가 판이 다른 판정을 막으므로 하나다.
     pub cli_versions: BTreeSet<String>,
     /// 판정에 쓰인 실제 모델(`--model` 별칭이 가리킨 것). 하나여야 한다.
@@ -543,6 +615,11 @@ fn same_condition(log: &QueryLog, expected: &QueryLog) -> std::result::Result<()
         ("묶음(판정자에게 준 글) 지문", &log.prompt, &expected.prompt),
         ("플래그", &log.flags, &expected.flags),
         ("CLI 판", &log.cli_version, &expected.cli_version),
+        (
+            "묶음 나누기 한도(max_packet_chars)",
+            &log.max_packet_chars.to_string(),
+            &expected.max_packet_chars.to_string(),
+        ),
     ];
     for (name, had, now) in fields {
         if had != now {
@@ -582,8 +659,235 @@ fn temp_workdir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// 판정자를 한 번 부르는 단위: 묶음 파일 하나(나뉘지 않은 질의는 `<qid>.md`, 나뉜 질의는 조각 하나).
+struct Unit {
+    /// 묶음 파일 이름.
+    file: String,
+    docs: Vec<String>,
+    /// 판정자에게 줄 글(기준 + 묶음)과 그 지문.
+    prompt: String,
+    fingerprint: String,
+}
+
+impl Unit {
+    /// 조각 판정 기록의 이름 줄기(`<qid>.part-01`). 출력 폴더에 `<줄기>.json`(원래 출력)과 `<줄기>.meta.json`
+    /// (조건·호출, 마지막에 쓴다)을 남긴다.
+    fn stem(&self) -> &str {
+        self.file.strip_suffix(".md").unwrap_or(&self.file)
+    }
+}
+
+/// 나뉜 질의의 지문: 조각 지문들을 조각 순서대로 줄바꿈으로 이은 글의 sha256(64자). 나뉘지 않은 질의의 지문(16자)과
+/// 겹치지 않고, 조각 하나라도 바뀌거나 나누는 자리가 바뀌면 달라진다. 질의 하나의 값이라 `hapax-eval` 의 질의별 지문
+/// 대조가 그대로 돈다.
+fn split_fingerprint(units: &[Unit]) -> String {
+    let joined: Vec<&str> = units.iter().map(|unit| unit.fingerprint.as_str()).collect();
+    crate::pool::sha256_hex(joined.join("\n").as_bytes())
+}
+
+/// 나뉜 질의 → 조각별 docid.
+type Parts = std::collections::BTreeMap<String, Vec<Vec<String>>>;
+
+/// 묶음 폴더 `pool.json` 의 나누기 기록: 한도(`max_packet_chars`, 없으면 0)와 나뉜 질의마다 조각별 docid(`parts`).
+/// 조각은 `pool.tsv` 의 그 질의 문서를 순서대로 둘 이상으로 나눈 것이어야 한다.
+fn read_split(
+    meta: Option<&serde_json::Value>,
+    pool: &[(String, Vec<String>)],
+) -> Result<(usize, Parts)> {
+    let Some(meta) = meta else {
+        return Ok((0, Parts::new()));
+    };
+    let limit =
+        match &meta["max_packet_chars"] {
+            serde_json::Value::Null => 0,
+            value => usize::try_from(value.as_u64().with_context(|| {
+                format!("pool.json 의 max_packet_chars 가 수가 아니다: {value}")
+            })?)?,
+        };
+    let parts: Parts = match &meta["parts"] {
+        serde_json::Value::Null => Parts::new(),
+        value => {
+            serde_json::from_value(value.clone()).context("pool.json 의 parts 를 읽지 못했다")?
+        }
+    };
+    ensure!(
+        limit > 0 || parts.is_empty(),
+        "pool.json 에 parts 가 있는데 max_packet_chars 가 없다"
+    );
+    let qids: BTreeSet<&str> = pool.iter().map(|(qid, _)| qid.as_str()).collect();
+    for (qid, chunks) in &parts {
+        let docs = pool
+            .iter()
+            .find(|(q, _)| q == qid)
+            .map(|(_, docs)| docs)
+            .with_context(|| format!("pool.json 의 parts 에 든 {qid} 가 pool.tsv 에 없다"))?;
+        ensure!(
+            chunks.len() >= 2
+                && chunks.iter().all(|chunk| !chunk.is_empty())
+                && chunks.iter().flatten().eq(docs.iter()),
+            "pool.json 의 {qid} 조각이 pool.tsv 의 문서를 순서대로 둘 이상으로 나눈 것이 아니다"
+        );
+        for index in 0..chunks.len() {
+            let file = crate::pool::part_file(qid, index, chunks.len());
+            let stem = file.strip_suffix(".md").unwrap_or(&file);
+            ensure!(
+                !qids.contains(stem),
+                "{qid} 의 조각 {file} 이 질의 {stem} 의 묶음 이름과 같다"
+            );
+        }
+    }
+    Ok((limit, parts))
+}
+
+/// 출력 폴더에 남은 판정 기록(질의·조각의 `.meta.json`, 실패 기록은 빼고) 가운데 묶음 나누기 한도가 지금과 다른
+/// 것이 있으면 멈춘다. 나뉜 판정과 안 나뉜 판정(또는 다른 한도의 판정)을 한 폴더에 섞지 않는다. 끝나지 않은 질의의
+/// 조각 기록까지 보므로, 끝난 질의가 하나도 없어도 다른 한도로 이어 가지 않는다.
+fn check_split_limit(out: &Path, limit: usize) -> Result<()> {
+    for entry in fs::read_dir(out)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".meta.json") || name.contains(".failed-") {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)
+            .with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
+        let had = value["max_packet_chars"].as_u64().unwrap_or(0);
+        ensure!(
+            had == limit as u64,
+            "{name}: 남은 판정과 지금 조건이 다르다 — 묶음 나누기 한도(max_packet_chars): 남은 판정 {had} · 지금 {limit}. \
+             나뉜 판정과 안 나뉜 판정(또는 다른 한도의 판정)은 한 폴더에 섞지 않는다 — 다른 --out 을 써라"
+        );
+    }
+    Ok(())
+}
+
+/// 판정을 못 얻은 시도의 기록. `expected` 는 부른 단위의 조건이다(조각이면 조각의 지문과 `part`).
+fn failure_of(
+    expected: &QueryLog,
+    call: Option<&Call>,
+    problem: String,
+    wall_secs: f64,
+) -> FailedAttempt {
+    FailedAttempt {
+        qid: expected.qid.clone(),
+        problem,
+        model: expected.model.clone(),
+        rubric: expected.rubric.clone(),
+        prompt: expected.prompt.clone(),
+        flags: expected.flags.clone(),
+        cli_version: expected.cli_version.clone(),
+        env: expected.env.clone(),
+        max_packet_chars: expected.max_packet_chars,
+        part: expected.part.clone(),
+        actual_model: call.map(|call| call.model.clone()).unwrap_or_default(),
+        cost_usd: call.map_or(0.0, |call| call.cost_usd),
+        wall_secs,
+    }
+}
+
+/// 판정을 얻은 부름 하나.
+struct Answered {
+    raw: String,
+    wall: f64,
+    call: Call,
+    judgments: Vec<Judgment>,
+    attempts: usize,
+}
+
+/// 묶음 파일 하나(`unit`)를 판정자에게 준다. 실패하면 `attempts` 번까지 다시 부르고, 시도마다 실패 기록을 남긴다.
+/// `models` 는 이 폴더 판정의 실제 모델이다 — 다른 모델이 답하면 바로 멈춘다. `label` 은 오류 문구의 앞머리다.
+fn answer(
+    claude: &Path,
+    options: &Options<'_>,
+    workdir: &Path,
+    unit: &Unit,
+    expected: &QueryLog,
+    models: &BTreeSet<String>,
+    label: &str,
+) -> Result<Answered> {
+    let mut last_problem = String::new();
+    for attempt in 1..=options.attempts {
+        let started = Instant::now();
+        // 띄우지도 못했으면(실행 파일·입출력 문제) 판정 실패가 아니라 환경 문제라 바로 멈춘다.
+        let (raw, run_problem) = call_claude(
+            claude,
+            options.model,
+            &unit.prompt,
+            workdir,
+            options.env_pass,
+        )
+        .with_context(|| format!("{label}: claude 를 띄우지 못했다"))?;
+        let wall = started.elapsed().as_secs_f64();
+        let (call, problem) = match read_attempt(&raw, run_problem, &unit.docs) {
+            Outcome::Judged(call, judgments) => match models.first() {
+                // 별칭이 다른 모델을 가리키게 됐다. 다시 불러도 같으니 바로 멈춘다.
+                Some(model) if *model != call.model => {
+                    let problem = format!(
+                        "실제 모델 {} 가 이 폴더의 판정({model})과 다르다 — 다른 --out 을 써라",
+                        call.model
+                    );
+                    record_failure(
+                        options.out,
+                        &raw,
+                        failure_of(expected, Some(&call), problem.clone(), wall),
+                    )?;
+                    bail!("{label}: {problem}");
+                }
+                _ => {
+                    return Ok(Answered {
+                        raw,
+                        wall,
+                        call,
+                        judgments,
+                        attempts: attempt,
+                    });
+                }
+            },
+            Outcome::Failed(call, problem) => (call, problem),
+        };
+        last_problem = record_failure(
+            options.out,
+            &raw,
+            failure_of(expected, call.as_ref(), problem, wall),
+        )?;
+    }
+    bail!(
+        "{label}: {}번 불러도 판정을 얻지 못했다 — {last_problem} (시도마다 {}.failed-<n>.meta.json 에 남았다)",
+        options.attempts,
+        expected.qid
+    )
+}
+
+/// 판정이 끝난 질의의 출력을 쓴다: `<qid>.json`(원래 출력)·`<qid>.reasons.tsv`·`<qid>.meta.json`, 마지막에
+/// `<qid>.qrels`(있으면 그 질의의 판정이 다 쓰였다는 뜻이다).
+fn write_query(out: &Path, raw: &str, judgments: &[&Judgment], log: &QueryLog) -> Result<()> {
+    let qid = &log.qid;
+    write_atomic(&out.join(format!("{qid}.json")), raw)?;
+    let reasons: String = judgments
+        .iter()
+        .map(|j| format!("{}\t{}\t{}\n", j.docid, j.grade, j.reason))
+        .collect();
+    write_atomic(&out.join(format!("{qid}.reasons.tsv")), &reasons)?;
+    write_atomic(
+        &out.join(format!("{qid}.meta.json")),
+        &serde_json::to_string_pretty(log)?,
+    )?;
+    let qrels: String = judgments
+        .iter()
+        .map(|j| format!("{qid} 0 {} {}\n", j.docid, j.grade))
+        .collect();
+    write_atomic(&out.join(format!("{qid}.qrels")), &qrels)
+}
+
 /// 묶음을 판정해 `out/<qid>.qrels`·`<qid>.reasons.tsv`·`<qid>.json`(원래 출력)·`<qid>.meta.json`(조건),
 /// 끝에 폴더 전체의 `all.qrels`·`summary.json` 을 쓴다.
+///
+/// 나뉜 질의(`pool.json` 의 `parts`)는 조각마다 새 맥락으로 한 번씩 부르고, 답은 조각의 문서와 대조한다. 끝난 조각은
+/// `<qid>.part-01.json`(원래 출력)·`<qid>.part-01.meta.json`(조건·호출)으로 남아, 끊겨도 다시 부르지 않는다. 조각이
+/// 다 끝나야 질의 출력을 쓴다: `<qid>.json` 은 조각 원래 출력의 배열, `<qid>.reasons.tsv`·`<qid>.qrels` 는 조각
+/// 판정을 묶음 순서로 이은 것, `<qid>.meta.json` 은 조각 호출의 합과 조각마다의 기록(`parts`)이다.
 pub fn run(options: &Options<'_>) -> Result<Summary> {
     ensure!(options.attempts >= 1, "attempts 는 1 이상이어야 한다");
     let claude = resolve_claude(options.claude)?;
@@ -629,25 +933,66 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         Some(serde_json::Value::String(rule)) => rule.clone(),
         Some(other) => bail!("pool.json 의 excerpt 가 글이 아니다: {other}"),
     };
-    let expected = |qid: &str| -> Result<(String, QueryLog)> {
-        let packet_path = options.packets.join(format!("{qid}.md"));
-        let packet = fs::read_to_string(&packet_path)
-            .with_context(|| format!("{} 를 읽지 못했다", packet_path.display()))?;
-        let prompt = format!("{RUBRIC}{packet}");
+    let (max_packet_chars, parts) = read_split(pool_meta.as_ref(), &pool)?;
+    // 부르기 전에, 다른 나누기 한도로 남은 판정이 있으면 멈춘다.
+    check_split_limit(options.out, max_packet_chars)?;
+    // 질의의 부름 단위(나뉘지 않았으면 하나)와 질의의 지금 조건.
+    let expected = |qid: &str, docs: &[String]| -> Result<(Vec<Unit>, QueryLog)> {
+        let files: Vec<(String, Vec<String>)> = match parts.get(qid) {
+            None => vec![(format!("{qid}.md"), docs.to_vec())],
+            Some(chunks) => chunks
+                .iter()
+                .enumerate()
+                .map(|(index, chunk)| {
+                    (
+                        crate::pool::part_file(qid, index, chunks.len()),
+                        chunk.clone(),
+                    )
+                })
+                .collect(),
+        };
+        let mut units = Vec::with_capacity(files.len());
+        for (file, docs) in files {
+            let packet_path = options.packets.join(&file);
+            let packet = fs::read_to_string(&packet_path)
+                .with_context(|| format!("{} 를 읽지 못했다", packet_path.display()))?;
+            let prompt = format!("{RUBRIC}{packet}");
+            let fingerprint = packet_fingerprint(&prompt, &excerpt);
+            units.push(Unit {
+                file,
+                docs,
+                prompt,
+                fingerprint,
+            });
+        }
+        let prompt = if parts.contains_key(qid) {
+            split_fingerprint(&units)
+        } else {
+            units[0].fingerprint.clone()
+        };
         let log = QueryLog {
             qid: qid.to_owned(),
+            part: None,
             model: options.model.to_owned(),
             rubric: rubric_fingerprint(),
-            prompt: packet_fingerprint(&prompt, &excerpt),
+            prompt,
             flags: flags_label(),
             cli_version: cli_version.clone(),
             env: ENV_ALLOWLIST.to_owned(),
+            max_packet_chars,
             pairs: 0,
             attempts: 0,
             wall_secs: 0.0,
             call: Call::default(),
+            parts: Vec::new(),
         };
-        Ok((prompt, log))
+        Ok((units, log))
+    };
+    // 조각 하나의 지금 조건: 질의 조건에 조각 지문과 이름을 넣은 것.
+    let part_expected = |expected: &QueryLog, unit: &Unit| QueryLog {
+        part: Some(unit.file.clone()),
+        prompt: unit.fingerprint.clone(),
+        ..expected.clone()
     };
     // 남은 판정을 읽고 지금 조건·풀과 대조한다. 맞으면 그 기록을 돌려준다. 환경 조건은 폴더 단위로 따로 본다
     // (옛 판정만 든 폴더도 요약은 하게).
@@ -676,14 +1021,55 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         }
         Ok(Some(log))
     };
-    // 부르기 전에 남은 판정을 모두 대조한다. 조건이 다른 판정이 있으면 돈을 쓰기 전에 멈춘다.
+    // 나뉜 질의의 끝난 조각(`<줄기>.meta.json` 이 있는 조각)을 읽어 지금 조건·조각 문서와 대조한다.
+    let done_part = |unit: &Unit,
+                     expected: &QueryLog|
+     -> Result<Option<(QueryLog, String, Vec<Judgment>)>> {
+        let qid = &expected.qid;
+        let meta_path = options.out.join(format!("{}.meta.json", unit.stem()));
+        if !meta_path.exists() {
+            return Ok(None);
+        }
+        let log: QueryLog = serde_json::from_str(&fs::read_to_string(&meta_path)?)
+            .with_context(|| format!("{} 를 읽지 못했다", meta_path.display()))?;
+        let problem = if log.qid != *qid || log.part.as_deref() != Some(unit.file.as_str()) {
+            Some(format!("기록의 질의·조각 {}·{:?}", log.qid, log.part))
+        } else {
+            same_condition(&log, expected).err()
+        };
+        if let Some(problem) = problem {
+            bail!(
+                "{qid} 조각 {}: 남은 조각 판정과 지금 조건이 다르다 — {problem}. 다른 --out 을 쓰거나 그 조각 판정을 지워라",
+                unit.file
+            );
+        }
+        let raw_path = options.out.join(format!("{}.json", unit.stem()));
+        let raw = fs::read_to_string(&raw_path)
+            .with_context(|| format!("{} 를 읽지 못했다", raw_path.display()))?;
+        match read_attempt(&raw, None, &unit.docs) {
+            Outcome::Judged(_, judgments) => Ok(Some((log, raw, judgments))),
+            Outcome::Failed(_, problem) => bail!(
+                "{qid} 조각 {}: 남은 조각 판정이 맞지 않는다 — {problem}",
+                unit.file
+            ),
+        }
+    };
+    // 부르기 전에 남은 판정(끝나지 않은 질의의 끝난 조각 포함)을 모두 대조한다. 조건이 다른 판정이 있으면 돈을
+    // 쓰기 전에 멈춘다.
     let mut models = BTreeSet::new();
     let mut envs = BTreeSet::new();
     for (qid, docs) in &pool {
-        let (_, expected) = expected(qid)?;
+        let (units, expected) = expected(qid, docs)?;
         if let Some(log) = existing(qid, docs, &expected)? {
             models.insert(log.call.model);
             envs.insert(log.env);
+        } else if units.len() > 1 {
+            for unit in &units {
+                if let Some((log, _, _)) = done_part(unit, &part_expected(&expected, unit))? {
+                    models.insert(log.call.model);
+                    envs.insert(log.env);
+                }
+            }
         }
     }
     ensure!(
@@ -705,100 +1091,97 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             "{qid}: 남은 판정과 지금 조건이 다르다 — 환경: 남은 판정 {env} · 지금 {ENV_ALLOWLIST}. 다른 --out 을 쓰거나 그 판정을 지워라"
         );
     }
-    let failure =
-        |expected: &QueryLog, call: Option<&Call>, problem: String, wall_secs: f64| FailedAttempt {
-            qid: expected.qid.clone(),
-            problem,
-            model: expected.model.clone(),
-            rubric: expected.rubric.clone(),
-            prompt: expected.prompt.clone(),
-            flags: expected.flags.clone(),
-            cli_version: expected.cli_version.clone(),
-            env: expected.env.clone(),
-            actual_model: call.map(|call| call.model.clone()).unwrap_or_default(),
-            cost_usd: call.map_or(0.0, |call| call.cost_usd),
-            wall_secs,
-        };
     let workdir = temp_workdir()?;
     let mut judged_now = 0usize;
     let mut skipped = 0usize;
     let result = (|| -> Result<()> {
         for (qid, docs) in &chosen {
-            let (prompt, expected) = expected(qid)?;
+            let (units, expected) = expected(qid, docs)?;
             if existing(qid, docs, &expected)?.is_some() {
                 skipped += 1;
                 continue;
             }
-            let mut last_problem = String::new();
-            let mut done = None;
-            for attempt in 1..=options.attempts {
-                let started = Instant::now();
-                // 띄우지도 못했으면(실행 파일·입출력 문제) 판정 실패가 아니라 환경 문제라 바로 멈춘다.
-                let (raw, run_problem) =
-                    call_claude(&claude, options.model, &prompt, &workdir, options.env_pass)
-                        .with_context(|| format!("{qid}: claude 를 띄우지 못했다"))?;
-                let wall = started.elapsed().as_secs_f64();
-                let (call, problem) = match read_attempt(&raw, run_problem, docs) {
-                    Outcome::Judged(call, judgments) => match models.first() {
-                        // 별칭이 다른 모델을 가리키게 됐다. 다시 불러도 같으니 바로 멈춘다.
-                        Some(model) if *model != call.model => {
-                            let problem = format!(
-                                "실제 모델 {} 가 이 폴더의 판정({model})과 다르다 — 다른 --out 을 써라",
-                                call.model
-                            );
-                            record_failure(
-                                options.out,
-                                &raw,
-                                failure(&expected, Some(&call), problem.clone(), wall),
-                            )?;
-                            bail!("{qid}: {problem}");
-                        }
-                        _ => {
-                            done = Some((raw, wall, call, judgments, attempt));
-                            break;
-                        }
+            if let [unit] = units.as_slice() {
+                let got = answer(&claude, options, &workdir, unit, &expected, &models, qid)?;
+                models.insert(got.call.model.clone());
+                let log = QueryLog {
+                    pairs: got.judgments.len(),
+                    attempts: got.attempts,
+                    wall_secs: got.wall,
+                    call: Call {
+                        result: String::new(),
+                        ..got.call
                     },
-                    Outcome::Failed(call, problem) => (call, problem),
+                    ..expected
                 };
-                last_problem = record_failure(
+                write_query(
                     options.out,
-                    &raw,
-                    failure(&expected, call.as_ref(), problem, wall),
+                    &got.raw,
+                    &got.judgments.iter().collect::<Vec<_>>(),
+                    &log,
                 )?;
+                judged_now += 1;
+                continue;
             }
-            let Some((raw, wall, call, judgments, attempts)) = done else {
-                bail!(
-                    "{qid}: {}번 불러도 판정을 얻지 못했다 — {last_problem} (시도마다 {qid}.failed-<n>.meta.json 에 남았다)",
-                    options.attempts
-                );
-            };
-            models.insert(call.model.clone());
-            write_atomic(&options.out.join(format!("{qid}.json")), &raw)?;
-            let reasons: String = judgments
+            // 나뉜 질의: 끝난 조각은 그 기록을 쓰고, 나머지 조각을 부른다.
+            let mut done = Vec::with_capacity(units.len());
+            for unit in &units {
+                let part = part_expected(&expected, unit);
+                if let Some(found) = done_part(unit, &part)? {
+                    done.push(found);
+                    continue;
+                }
+                let label = format!("{qid} 조각 {}", unit.file);
+                let got = answer(&claude, options, &workdir, unit, &part, &models, &label)?;
+                models.insert(got.call.model.clone());
+                let log = QueryLog {
+                    pairs: got.judgments.len(),
+                    attempts: got.attempts,
+                    wall_secs: got.wall,
+                    call: Call {
+                        result: String::new(),
+                        ..got.call
+                    },
+                    ..part
+                };
+                write_atomic(&options.out.join(format!("{}.json", unit.stem())), &got.raw)?;
+                // 마지막에 쓴다. 이것이 있으면 그 조각의 판정이 다 쓰였다는 뜻이다.
+                write_atomic(
+                    &options.out.join(format!("{}.meta.json", unit.stem())),
+                    &serde_json::to_string_pretty(&log)?,
+                )?;
+                done.push((log, got.raw, got.judgments));
+            }
+            let raws = done
                 .iter()
-                .map(|j| format!("{}\t{}\t{}\n", j.docid, j.grade, j.reason))
-                .collect();
-            write_atomic(&options.out.join(format!("{qid}.reasons.tsv")), &reasons)?;
+                .map(|(_, raw, _)| serde_json::from_str(raw))
+                .collect::<std::result::Result<Vec<serde_json::Value>, _>>()?;
+            let judgments: Vec<&Judgment> = done.iter().flat_map(|(_, _, j)| j).collect();
+            let calls: Vec<&Call> = done.iter().map(|(log, _, _)| &log.call).collect();
             let log = QueryLog {
                 pairs: judgments.len(),
-                attempts,
-                wall_secs: wall,
-                call: Call {
-                    result: String::new(),
-                    ..call
-                },
+                attempts: done.iter().map(|(log, _, _)| log.attempts).sum(),
+                wall_secs: done.iter().map(|(log, _, _)| log.wall_secs).sum(),
+                call: sum_calls(&calls),
+                parts: done
+                    .iter()
+                    .map(|(log, _, _)| PartLog {
+                        file: log.part.clone().unwrap_or_default(),
+                        prompt: log.prompt.clone(),
+                        pairs: log.pairs,
+                        attempts: log.attempts,
+                        wall_secs: log.wall_secs,
+                        call: log.call.clone(),
+                    })
+                    .collect(),
                 ..expected
             };
-            write_atomic(
-                &options.out.join(format!("{qid}.meta.json")),
-                &serde_json::to_string_pretty(&log)?,
+            write_query(
+                options.out,
+                &serde_json::to_string(&raws)?,
+                &judgments,
+                &log,
             )?;
-            let qrels: String = judgments
-                .iter()
-                .map(|j| format!("{qid} 0 {} {}\n", j.docid, j.grade))
-                .collect();
-            // 마지막에 쓴다. qrels 가 있으면 그 질의의 판정이 다 쓰였다는 뜻이다.
-            write_atomic(&options.out.join(format!("{qid}.qrels")), &qrels)?;
             judged_now += 1;
         }
         Ok(())
@@ -819,6 +1202,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         flags: flags_label(),
         env: ENV_ALLOWLIST.to_owned(),
         excerpt: excerpt.clone(),
+        max_packet_chars,
         cli_versions: BTreeSet::new(),
         models: BTreeSet::new(),
         snapshot,
@@ -840,12 +1224,21 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         queries: Vec::new(),
     };
     let mut all = String::new();
+    // 질의 → (지금 조건, 나뉜 질의면 조각 이름과 지문). 실패 기록을 견준다.
     let mut conditions = std::collections::HashMap::new();
     let mut envs = BTreeSet::new();
     for (qid, docs) in &pool {
-        let (_, expected) = expected(qid)?;
+        let (units, expected) = expected(qid, docs)?;
         let found = existing(qid, docs, &expected)?;
-        conditions.insert(qid.clone(), expected);
+        let part_prints: Vec<(String, String)> = if units.len() > 1 {
+            units
+                .into_iter()
+                .map(|unit| (unit.file, unit.fingerprint))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        conditions.insert(qid.clone(), (expected, part_prints));
         let Some(log) = found else {
             summary.pending += 1;
             continue;
@@ -857,8 +1250,11 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         summary.pairs += docs.len();
         summary.wall_secs += log.wall_secs;
         summary.cost_usd += log.call.cost_usd;
-        // 이 칸이 생기기 전 판정이면 원래 출력에서 읽는다.
+        // 이 칸이 생기기 전 판정이면 원래 출력에서 읽는다(나뉜 질의는 이 칸이 생긴 뒤의 판정이다).
         let thinking = log.call.thinking_tokens.or_else(|| {
+            if !log.parts.is_empty() {
+                return None;
+            }
             fs::read_to_string(options.out.join(format!("{qid}.json")))
                 .ok()
                 .and_then(|raw| parse_cli_json(&raw).ok())
@@ -886,13 +1282,13 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         summary.env = env;
     }
     // 실패 기록은 폴더의 환경 조건과 견준다(옛 폴더를 요약할 때 옛 실패도 같은 조건으로 센다).
-    for expected in conditions.values_mut() {
+    for (expected, _) in conditions.values_mut() {
         expected.env.clone_from(&summary.env);
     }
     // 지금 조건과 같은 실패만 센다. 판정을 지우고 다른 조건으로 폴더를 다시 쓴 경우의 앞 실패는 따로 센다.
     for failed in read_failures(options.out)? {
         match conditions.get(&failed.qid) {
-            Some(expected) if failed.same_condition(expected) => {
+            Some((expected, part_prints)) if failed.same_condition(expected, part_prints) => {
                 summary.failed_attempts += 1;
                 summary.failed_cost_usd += failed.cost_usd;
                 summary.failed_wall_secs += failed.wall_secs;
@@ -1481,6 +1877,274 @@ printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"us
             .unwrap_err()
             .to_string();
         assert!(error.contains("가리키지 않는다"), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 나뉜 묶음 폴더: q1 은 조각 둘(a·b / c), q2 는 나뉘지 않았다. 조각 파일은 `## <docid>` 줄로 문서를 보인다.
+    #[cfg(unix)]
+    fn split_packets(packets: &Path, limit: usize) {
+        fs::create_dir_all(packets).unwrap();
+        fs::write(packets.join("pool.tsv"), "q1\ta\nq1\tb\nq1\tc\nq2\td\n").unwrap();
+        let meta = serde_json::json!({
+            "snapshot": "s", "excerpt": "v2", "max_packet_chars": limit,
+            "parts": {"q1": [["a", "b"], ["c"]]},
+        });
+        fs::write(packets.join("pool.json"), meta.to_string()).unwrap();
+        fs::write(packets.join("q1.part-01.md"), "# q1\n\n## a\n\n## b\n").unwrap();
+        fs::write(packets.join("q1.part-02.md"), "# q1\n\n## c\n").unwrap();
+        fs::write(packets.join("q2.md"), "# q2\n\n## d\n").unwrap();
+    }
+
+    /// 묶음에 보인 문서(`## <소문자 하나>` 줄)마다 답한다. 부를 때마다 본 문서를 `calls` 에 한 줄로 적고, `fail-on`
+    /// 파일의 문서를 보면 형식을 어긴 답을 낸다. 모델 b 는 문서 b 를 1, c 는 2, 다른 모델은 0 으로 판정한다.
+    #[cfg(unix)]
+    const SPLIT_FAKE: &str = r##"#!/bin/sh
+d=$(dirname "$0")
+[ "$1" = "--version" ] && { echo "fake 1.0"; exit 0; }
+prev=""; for arg in "$@"; do [ "$prev" = "--model" ] && m=$arg; prev=$arg; done
+input=$(cat)
+docs=$(printf '%s\n' "$input" | sed -n 's/^## \([a-z]\)$/\1/p' | tr '\n' ' ')
+echo "$docs" >> "$d/calls"
+if [ -f "$d/fail-on" ] && printf '%s' "$docs" | grep -q "$(cat "$d/fail-on")"; then
+  printf '{"type":"result","is_error":false,"result":"틀린 답","total_cost_usd":0.25,"usage":{},"modelUsage":{"fake-%s":{}}}' "$m"
+  exit 0
+fi
+answer=""
+for x in $docs; do
+  case "$x$m" in a*) g=2 ;; bb) g=1 ;; bc) g=2 ;; b*) g=0 ;; *) g=1 ;; esac
+  answer="${answer}q\\t${x}\\t${g}\\tr ${x}\\n"
+done
+printf '{"type":"result","is_error":false,"result":"%s","duration_ms":10,"total_cost_usd":0.5,"usage":{"input_tokens":2,"output_tokens":3,"output_tokens_details":{"thinking_tokens":1}},"modelUsage":{"fake-%s":{}}}' "$answer" "$m"
+"##;
+
+    /// 나뉜 질의는 조각마다 한 번 부르고 조각 판정을 묶음 순서로 이어 질의 하나로 쓴다. 조각 하나에서 멈춘 뒤
+    /// 다시 돌리면 끝난 조각은 부르지 않는다. 다른 나누기 한도로 이어 가려 하면 부르기 전에 멈춘다.
+    #[cfg(unix)]
+    #[test]
+    fn split_packets_are_judged_part_by_part_and_resumed() {
+        let dir = std::env::temp_dir().join(format!("hapax-judge-split-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let packets = dir.join("packets");
+        split_packets(&packets, 60);
+        let script = dir.join("fake-claude");
+        write_fake_claude(&script, SPLIT_FAKE);
+        let claude = script.to_string_lossy().into_owned();
+        let out = dir.join("out");
+        let options = Options {
+            packets: &packets,
+            out: &out,
+            model: "m",
+            claude: &claude,
+            attempts: 1,
+            qids: &[],
+            env_pass: &PASS,
+        };
+        let calls = || fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        // 첫 실행: q1 의 둘째 조각에서 멈춘다. 첫 조각 판정은 조각 기록으로만 남고 질의 출력은 쓰지 않는다.
+        fs::write(dir.join("fail-on"), "c").unwrap();
+        let error = run(&options).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("q1 조각 q1.part-02.md: 1번 불러도"),
+            "{error:#}"
+        );
+        assert_eq!(calls(), "a b \nc \n");
+        assert!(out.join("q1.part-01.json").exists() && out.join("q1.part-01.meta.json").exists());
+        assert!(!out.join("q1.part-02.meta.json").exists());
+        for name in ["q1.qrels", "q1.json", "q1.meta.json", "q1.reasons.tsv"] {
+            assert!(!out.join(name).exists(), "{name} 를 반쯤 쓰지 않는다");
+        }
+        let failed: FailedAttempt =
+            serde_json::from_str(&fs::read_to_string(out.join("q1.failed-1.meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            (failed.part.as_deref(), failed.max_packet_chars),
+            (Some("q1.part-02.md"), 60)
+        );
+        // 다른 한도로 나눈 묶음, 나누지 않은 묶음으로는 이어 가지 않는다(부르기 전에 멈춘다).
+        let pool_json = fs::read_to_string(packets.join("pool.json")).unwrap();
+        fs::write(packets.join("pool.json"), pool_json.replace("60", "70")).unwrap();
+        let error = format!("{:#}", run(&options).unwrap_err());
+        assert!(
+            error.contains("묶음 나누기 한도(max_packet_chars): 남은 판정 60 · 지금 70"),
+            "{error}"
+        );
+        fs::write(
+            packets.join("pool.json"),
+            r#"{"snapshot":"s","excerpt":"v2"}"#,
+        )
+        .unwrap();
+        fs::write(packets.join("q1.md"), "# q1\n\n## a\n\n## b\n\n## c\n").unwrap();
+        let error = format!("{:#}", run(&options).unwrap_err());
+        assert!(error.contains("남은 판정 60 · 지금 0"), "{error}");
+        fs::write(packets.join("pool.json"), &pool_json).unwrap();
+        // 끝난 조각의 묶음이 바뀌었으면 멈춘다.
+        fs::write(
+            packets.join("q1.part-01.md"),
+            "# q1\n\n## a\n\n## b\n바뀜\n",
+        )
+        .unwrap();
+        let error = format!("{:#}", run(&options).unwrap_err());
+        assert!(
+            error.contains("q1 조각 q1.part-01.md: 남은 조각 판정과 지금 조건이 다르다 — 묶음(판정자에게 준 글) 지문"),
+            "{error}"
+        );
+        fs::write(packets.join("q1.part-01.md"), "# q1\n\n## a\n\n## b\n").unwrap();
+        assert_eq!(calls(), "a b \nc \n", "멈춘 실행은 부르지 않았다");
+        // 이어 하기: 끝난 첫 조각은 부르지 않는다.
+        fs::remove_file(dir.join("fail-on")).unwrap();
+        let summary = run(&options).unwrap();
+        assert_eq!(calls(), "a b \nc \nc \nd \n");
+        assert_eq!(
+            (
+                summary.judged_now,
+                summary.judged,
+                summary.pending,
+                summary.pairs
+            ),
+            (2, 2, 0, 4)
+        );
+        assert_eq!(summary.max_packet_chars, 60);
+        assert_eq!(
+            fs::read_to_string(out.join("all.qrels")).unwrap(),
+            "q1 0 a 2\nq1 0 b 0\nq1 0 c 1\nq2 0 d 1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(out.join("q1.reasons.tsv")).unwrap(),
+            "a\t2\tr a\nb\t0\tr b\nc\t1\tr c\n"
+        );
+        let raws: Vec<serde_json::Value> =
+            serde_json::from_str(&fs::read_to_string(out.join("q1.json")).unwrap()).unwrap();
+        assert_eq!(raws.len(), 2, "조각 원래 출력의 배열");
+        assert_eq!(raws[1]["result"], "q\tc\t1\tr c\n");
+        // 질의 기록: 조각 호출의 합과 조각마다의 기록. 지문은 조각 지문을 이은 것의 sha256.
+        let log: QueryLog =
+            serde_json::from_str(&fs::read_to_string(out.join("q1.meta.json")).unwrap()).unwrap();
+        let print = |file: &str| {
+            let packet = fs::read_to_string(packets.join(file)).unwrap();
+            packet_fingerprint(&format!("{RUBRIC}{packet}"), "v2")
+        };
+        let (p1, p2) = (print("q1.part-01.md"), print("q1.part-02.md"));
+        assert_eq!(
+            log.prompt,
+            crate::pool::sha256_hex(format!("{p1}\n{p2}").as_bytes())
+        );
+        assert_eq!(
+            log.parts
+                .iter()
+                .map(|part| (part.file.as_str(), part.prompt.as_str(), part.pairs))
+                .collect::<Vec<_>>(),
+            [
+                ("q1.part-01.md", p1.as_str(), 2),
+                ("q1.part-02.md", p2.as_str(), 1)
+            ]
+        );
+        assert_eq!(
+            (
+                log.pairs,
+                log.attempts,
+                log.call.cost_usd,
+                log.call.thinking_tokens
+            ),
+            (3, 2, 1.0, Some(2))
+        );
+        assert_eq!((log.call.input_tokens, log.call.duration_ms), (4, 20));
+        assert_eq!(log.call.model, "fake-m");
+        // 실패한 조각 시도는 그 조각 지문과 견주어 지금 조건으로 센다.
+        assert_eq!(
+            (summary.failed_attempts, summary.failed_other_conditions),
+            (1, 0)
+        );
+        assert_eq!(summary.cost_usd, 1.75);
+        // 나뉘지 않은 질의의 기록에는 새 칸이 있어도 질의 출력 꼴은 같다(조각 기록 없음).
+        let q2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join("q2.meta.json")).unwrap()).unwrap();
+        assert!(q2.get("parts").is_none() && q2.get("part").is_none());
+        assert_eq!(q2["max_packet_chars"], 60);
+        // 다시 돌리면 부르지 않는다. 질의 출력만 지워졌으면 조각 기록으로 다시 쓴다.
+        let qrels = fs::read_to_string(out.join("q1.qrels")).unwrap();
+        fs::remove_file(out.join("q1.qrels")).unwrap();
+        let again = run(&options).unwrap();
+        assert_eq!((again.judged_now, again.skipped), (1, 1));
+        assert_eq!(calls(), "a b \nc \nc \nd \n");
+        assert_eq!(fs::read_to_string(out.join("q1.qrels")).unwrap(), qrels);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `hapax-eval disagree`·`median --judged` 는 나뉜 판정 폴더 둘(과 같은 한도의 셋째 묶음 판정)을 받고, 나뉜
+    /// 판정과 안 나뉜 판정은 합치지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn split_folders_feed_hapax_eval() {
+        use hapax_eval::{judged, merge};
+        let dir =
+            std::env::temp_dir().join(format!("hapax-judge-split-eval-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let packets = dir.join("packets");
+        split_packets(&packets, 60);
+        let script = dir.join("fake-claude");
+        write_fake_claude(&script, SPLIT_FAKE);
+        let claude = script.to_string_lossy().into_owned();
+        let judge = |packets: &Path, model: &str, name: &str| {
+            let out = dir.join(name);
+            run(&Options {
+                packets,
+                out: &out,
+                model,
+                claude: &claude,
+                attempts: 1,
+                qids: &[],
+                env_pass: &PASS,
+            })
+            .unwrap();
+            judged::read_folder(&out).unwrap()
+        };
+        let a = judge(&packets, "a", "out-a");
+        let b = judge(&packets, "b", "out-b");
+        judged::check_two_judges(&a, &b, ("A", "B")).unwrap();
+        assert_eq!(
+            judged::check_pending(&[a.clone(), b.clone()], false).unwrap(),
+            None
+        );
+        let (ca, cb) = (a.condition.as_ref().unwrap(), b.condition.as_ref().unwrap());
+        assert_eq!((ca.max_packet_chars, ca.pairs), (60, 4));
+        judged::check_same_packets(ca, cb).unwrap();
+        let found = merge::disagreements(&a.qrels, &b.qrels).unwrap();
+        assert_eq!(found.split, [("q1".to_owned(), "b".to_owned())]);
+        // 셋째 묶음(갈린 쌍만, 같은 한도라 이 크기에서는 나뉘지 않는다)은 like 로 처음 묶음을 가리킨다.
+        let third = dir.join("packets-third");
+        fs::create_dir_all(&third).unwrap();
+        fs::write(third.join("pool.tsv"), "q1\tb\n").unwrap();
+        fs::write(third.join("q1.md"), "# q1\n\n## b\n").unwrap();
+        let sha = |name: &str| crate::pool::sha256_hex(&fs::read(packets.join(name)).unwrap());
+        let like = serde_json::json!({
+            "snapshot": "s", "excerpt": "v2", "max_packet_chars": 60,
+            "like": {"pool_json_sha256": sha("pool.json"), "pool_tsv_sha256": sha("pool.tsv")},
+        });
+        fs::write(third.join("pool.json"), like.to_string()).unwrap();
+        let c = judge(&third, "c", "out-c");
+        judged::check_third(ca, c.condition.as_ref().unwrap()).unwrap();
+        let merged = merge::median(&a.qrels, &b.qrels, Some(&c.qrels)).unwrap();
+        assert_eq!((merged.agreed, merged.resolved), (3, 1));
+        assert_eq!(merged.grades[&("q1".to_owned(), "b".to_owned())], 1);
+        // 같은 풀을 나누지 않은 묶음으로 판정한 폴더와는 합치지 않는다.
+        let whole = dir.join("packets-whole");
+        fs::create_dir_all(&whole).unwrap();
+        fs::copy(packets.join("pool.tsv"), whole.join("pool.tsv")).unwrap();
+        fs::copy(packets.join("q2.md"), whole.join("q2.md")).unwrap();
+        fs::write(whole.join("q1.md"), "# q1\n\n## a\n\n## b\n\n## c\n").unwrap();
+        fs::write(
+            whole.join("pool.json"),
+            r#"{"snapshot":"s","excerpt":"v2"}"#,
+        )
+        .unwrap();
+        let w = judge(&whole, "b", "out-whole");
+        let error = judged::check_same_packets(ca, w.condition.as_ref().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("묶음 나누기 한도(max_packet_chars): A 60 · B 0"),
+            "{error}"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
