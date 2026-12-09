@@ -46,7 +46,7 @@ hapax-bench query-stats --split dev                 # 분석기만 돌려 질의
 
 ## 비공개 노트 평가
 
-자기 노트 폴더로 같은 기준선을 돌리고, 판정 풀과 LLM 판정까지 만든다. 출력은 모두 비공개다. 명령은 저장소 안 공개 경로에 쓰려 하면 거부한다(`data/private/` 아래나 저장소 밖만 허용).
+자기 노트 폴더로 같은 기준선을 돌리고, 판정 풀과 LLM 판정까지 만든다. 출력은 모두 비공개다. 비공개 출력(`--out`·`--out-dir`, 캐시의 노트 사본·색인)이 git 작업 트리 안이면 그 저장소의 `data/private/` 아래만 허용한다. 어느 폴더에서 실행하든, `..`·심볼릭 링크를 거쳐도 같은 판정이다. 실수를 막는 장치일 뿐이라 다 쓴 파일의 `git add` 까지 막지는 않는다.
 
 ```sh
 hapax-bench seeds --sessions <세션 기록 폴더> --root <노트 경로 조각> --out seeds.jsonl   # 실제 검색 요구의 씨앗
@@ -58,11 +58,18 @@ hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.
 hapax-bench judge --packets packets --model opus --out judgments/opus [--qid q1]   # LLM 판정 → qrels
 ```
 
-- **말뭉치 설정**(JSON, 저장소 밖에 둔다): `{"name": "notes", "root": "/path/to/notes", "exclude_dirs": ["Archive/"], "exclude_if_contains": ["회사명"]}`. 무엇을 빼는지 자체가 사적 정보라서 설정 파일로 둔다.
-- **사본.** 노트 폴더는 계속 바뀐다. 색인·검색·풀은 `notes-snapshot` 이 뜬 사본(`$CACHE/notes/<이름>/snapshot.jsonl`)만 읽는다. 색인 조건의 말뭉치 지문은 이 사본의 sha256 이다.
+- **말뭉치 설정**(JSON, 저장소 밖에 둔다): `{"name": "notes", "root": "/path/to/notes", "exclude_dirs": ["Archive/"], "exclude_if_contains": ["회사명"]}`. 무엇을 빼는지 자체가 사적 정보라서 설정 파일로 둔다. `exclude_dirs` 는 상대 경로의 문자열 접두라서 폴더는 끝에 `/` 를 붙인다. `exclude_if_contains` 는 파일 이름과 본문을 ASCII 대소문자 무시로 본다.
+- **씨앗**: 명령(또는 Grep 경로)에 노트 경로 조각이 든 검색만 잡는다. 작업 폴더가 노트 폴더라 상대 경로로 검색한 호출과 서브에이전트 기록은 빠진다. 검색 뒤에 연 `.md` 파일을 답 후보로 붙인다. 비밀처럼 보이는 줄이 질의에 있으면 씨앗을 버리고, 직전 지시에서는 그 줄을 지운다.
+- **사본.** 노트 폴더는 계속 바뀐다. 색인·검색·풀은 `notes-snapshot` 이 뜬 사본(`$CACHE/notes/<이름>/snapshot.jsonl`)만 읽는다. 색인 조건의 말뭉치 지문은 이 사본의 sha256 이다. 숨김 폴더·심볼릭 링크는 따라가지 않고, UTF-8 이 아닌 파일은 건너뛰며 그 수를 출력한다. 본문 앞 BOM 은 지운다.
 - **docid** 는 노트 상대 경로의 FNV-1a 64 해시(`n` + 16진수)다.
 - **풀**은 질의마다 run 들의 상위 `--depth`(기본 10)와 `--extra` 문서의 합집합이다. (시드, qid)로 섞어서 판정자는 어느 run 이 무엇을 냈는지 모른다.
-- **판정**은 묶음마다 새 맥락의 `claude -p` 를 부른다. 도구와 MCP 는 끈다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)이고, 그 지문을 `summary.json` 에 적는다. 답의 문서 집합이 풀과 다르면 다시 부른다. 이미 판정한 질의는 건너뛰어 끊긴 판정을 이어 간다. 판정 일치도는 `hapax-eval agree` 로 잰다.
+  - 본문은 `--max-chars`(기본 20,000자)까지 다 보인다. 더 긴 노트는 앞부분과, 그 뒤에서 질의 낱말이 나오는 곳 최대 3군데(앞뒤 400자)를 보인다. 낱말은 질의의 원문 조각으로 찾아 어느 분석기에도 기울지 않는다.
+  - run 은 지금 사본에서 나온 것이어야 한다. `notes-search` 가 run 옆에 쓰는 `<run>.cond.json` 으로 확인하고, 사본 지문과 run 의 조건을 `pool.json` 에 적는다.
+  - 질의·정보 요구 파일에 같은 qid 가 두 번 있거나, 추가 문서의 qid 가 질의에 없거나, 추가 문서가 사본에 없으면 오류다.
+- **판정**은 묶음마다 새 맥락의 `claude -p` 를 부른다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고(`--safe-mode --setting-sources ""`) 도구 없이 부른다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)다. 답의 문서 집합이 풀과 다르면 다시 부른다.
+  - 질의마다 판정 조건(모델·기준 지문·판정자에게 준 글의 지문·플래그·CLI 판)을 `<qid>.meta.json` 에 남긴다. 파일은 임시 이름으로 쓴 뒤 바꾸고, `<qid>.qrels` 를 마지막에 쓴다.
+  - 이미 판정한 질의는 건너뛰어 끊긴 판정을 이어 간다. 이때 남은 판정의 조건이나 문서 집합이 지금과 다르면 멈춘다. 그래서 한 출력 폴더의 `all.qrels` 는 늘 한 조건의 판정이다. `summary.json` 은 폴더 전체를 모은다.
+  - 판정 일치도는 `hapax-eval agree` 로 잰다.
 
 ## 결정성과 색인 지문
 
