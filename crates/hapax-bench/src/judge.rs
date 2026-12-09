@@ -144,18 +144,23 @@ fn call_claude(claude: &str, model: &str, prompt: &str, workdir: &Path) -> Resul
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("{claude} 를 실행하지 못했다"))?;
-    child
-        .stdin
-        .take()
-        .context("stdin 을 열지 못했다")?
-        .write_all(prompt.as_bytes())?;
+    // 쓰기를 따로 돌린다. 자식이 stdin 을 다 읽기 전에 stdout·stderr 를 채우면 한 스레드로는 서로 기다린다.
+    let mut stdin = child.stdin.take().context("stdin 을 열지 못했다")?;
+    let input = prompt.to_owned();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let output = child.wait_with_output()?;
+    let written = writer.join();
+    // 자식이 일찍 끝나면 쓰기는 BrokenPipe 로 실패한다. 그때는 자식의 종료 상태와 stderr 가 더 쓸모 있다.
     ensure!(
         output.status.success(),
         "claude 가 {} 로 끝났다: {}",
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    match written {
+        Ok(result) => result.context("claude 에 묶음을 다 쓰지 못했다")?,
+        Err(_) => bail!("stdin 쓰기 스레드가 멈췄다"),
+    }
     Ok((
         String::from_utf8(output.stdout).context("claude 출력이 UTF-8 이 아니다")?,
         started.elapsed().as_secs_f64(),
