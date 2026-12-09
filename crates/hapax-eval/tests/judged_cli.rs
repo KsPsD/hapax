@@ -93,3 +93,51 @@ fn judged_folders_must_be_two_judges_and_fully_judged() {
     assert!(text(&bare.stderr).contains("--allow-pending 은 판정 폴더(--judged)에만"));
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn third_judge_must_differ_from_a_and_b() {
+    let root = std::env::temp_dir().join(format!("hapax-eval-third-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let path = |p: PathBuf| p.to_str().unwrap().to_owned();
+    // A·B 는 (q1, b) 에서 갈린다(0 · 1).
+    let a = path(folder(&root, "a", "opus", "q1 0 a 2\nq1 0 b 0\n", 0));
+    let b = path(folder(&root, "b", "haiku", "q1 0 a 2\nq1 0 b 1\n", 0));
+    // 셋째 판정: 갈린 쌍만 든 묶음(`pool --like` 로 A 의 묶음을 가리킨다).
+    let third = |name: &str, model: &str| {
+        let dir = folder(&root, name, model, "q1 0 b 1\n", 0);
+        let mut summary: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("summary.json")).unwrap()).unwrap();
+        summary["pool_json_sha256"] = "cj".into();
+        summary["pool_tsv_sha256"] = "ct".into();
+        summary["like"] = serde_json::json!({"pool_json_sha256": "pj", "pool_tsv_sha256": "pt"});
+        summary["queries"] = serde_json::json!([{"qid": "q1", "prompt": "c1"}]);
+        fs::write(dir.join("summary.json"), summary.to_string()).unwrap();
+        path(dir)
+    };
+    let merged = path(root.join("merged.qrels"));
+    let median = |c: &str| {
+        eval(&[
+            "median", "--judged", &a, "--judged", &b, "--judged", c, "--out", &merged,
+        ])
+    };
+    // C 가 A 나 B 와 같은 모델이면 멈추고 합친 판정을 쓰지 않는다.
+    for (model, roles) in [("opus", "A·C"), ("haiku", "B·C")] {
+        let stopped = median(&third(&format!("c-{model}"), model));
+        assert!(!stopped.status.success());
+        let error = text(&stopped.stderr);
+        assert!(
+            error.contains(&format!("{roles} 가 같은 판정자의 판정이다")),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("모델이 같다(claude-{model})")),
+            "{error}"
+        );
+        assert!(!Path::new(&merged).exists());
+    }
+    // 다른 모델이면 합친다: (q1, b) 는 0·1·1 의 중앙값 1.
+    let ok = median(&third("c-fable", "fable"));
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    assert_eq!(fs::read_to_string(&merged).unwrap(), "q1 0 a 2\nq1 0 b 1\n");
+    fs::remove_dir_all(&root).unwrap();
+}

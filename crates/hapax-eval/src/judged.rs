@@ -200,10 +200,15 @@ fn common_differences(a: &Condition, b: &Condition, la: &str, lb: &str) -> Vec<S
         .collect()
 }
 
-/// A·B 가 서로 다른 판정자의 판정인지 본다. 실제 모델(`models`, 비었으면 `--model` 이름)이 같거나 두 qrels 가
-/// 바이트까지 같으면(sha256) 멈춘다. 같은 폴더를 두 번 주면 갈린 쌍 0 으로 통과하고, 판정자 하나의 qrels 에 이중
-/// 판정을 확인했다는 기록이 붙는다(PR #10 재확인). 같은 판정자의 재판정 일치도는 `agree` 로 잰다(결정 011).
-pub fn check_two_judges(a: &Judged, b: &Judged) -> Result<()> {
+/// 두 판정(`roles` 는 오류 문구에 쓸 역할 이름, 예 `("A", "B")`)이 서로 다른 판정자의 것인지 본다. 실제 모델
+/// (`models`, 비었으면 `--model` 이름)이 같거나 두 qrels 가 바이트까지 같으면(sha256) 멈춘다.
+///
+/// - A·B: 같은 폴더를 두 번 주면 갈린 쌍 0 으로 통과하고, 판정자 하나의 qrels 에 이중 판정을 확인했다는 기록이
+///   붙는다(PR #10 재확인).
+/// - (A,C)·(B,C): 셋째 판정자가 A(또는 B)와 같은 모델이면 갈린 쌍의 중앙값이 그쪽으로 기운다.
+///
+/// 같은 판정자의 재판정 일치도는 `agree` 로 잰다(결정 011).
+pub fn check_two_judges(a: &Judged, b: &Judged, roles: (&str, &str)) -> Result<()> {
     let mut problems = Vec::new();
     if let (Some(ca), Some(cb)) = (&a.condition, &b.condition) {
         let (x, y) = if ca.models.is_empty() || cb.models.is_empty() {
@@ -223,8 +228,10 @@ pub fn check_two_judges(a: &Judged, b: &Judged) -> Result<()> {
     }
     ensure!(
         problems.is_empty(),
-        "A·B 가 같은 판정자의 판정이다 — {}. 잠금셋은 서로 다른 판정자 둘의 판정을 합친다. 같은 판정자의 재판정 \
-         일치도는 `hapax-eval agree --qrels {} --qrels {}` 로 잰다",
+        "{}·{} 가 같은 판정자의 판정이다 — {}. 잠금셋은 서로 다른 판정자(A·B, 갈린 쌍의 셋째 C)의 판정을 합친다. \
+         같은 판정자의 재판정 일치도는 `hapax-eval agree --qrels {} --qrels {}` 로 잰다",
+        roles.0,
+        roles.1,
         problems.join(" / "),
         a.qrels_path.display(),
         b.qrels_path.display()
@@ -373,6 +380,8 @@ mod tests {
         }
     }
 
+    const AB: (&str, &str) = ("A", "B");
+
     #[test]
     fn a_and_b_must_be_different_judges() {
         let a = judged(condition(), "sha-a");
@@ -384,9 +393,9 @@ mod tests {
             },
             "sha-b",
         );
-        check_two_judges(&a, &b).unwrap();
+        check_two_judges(&a, &b, AB).unwrap();
         // PR #10 재확인 반례: 같은 폴더를 A·B 로 두 번 줬다.
-        let error = check_two_judges(&a, &a).unwrap_err().to_string();
+        let error = check_two_judges(&a, &a, AB).unwrap_err().to_string();
         assert!(error.contains("모델이 같다(m-a)"), "{error}");
         assert!(error.contains("바이트까지 같다(sha256 sha-a…)"), "{error}");
         assert!(
@@ -401,7 +410,7 @@ mod tests {
             },
             "sha-c",
         );
-        let error = check_two_judges(&a, &again).unwrap_err().to_string();
+        let error = check_two_judges(&a, &again, AB).unwrap_err().to_string();
         assert!(
             error.contains("모델이 같다") && !error.contains("바이트"),
             "{error}"
@@ -417,15 +426,15 @@ mod tests {
                 sha,
             )
         };
-        check_two_judges(&unknown("opus", "x"), &unknown("haiku", "y")).unwrap();
-        assert!(check_two_judges(&unknown("opus", "x"), &unknown("opus", "y")).is_err());
+        check_two_judges(&unknown("opus", "x"), &unknown("haiku", "y"), AB).unwrap();
+        assert!(check_two_judges(&unknown("opus", "x"), &unknown("opus", "y"), AB).is_err());
         // 조건이 없는 qrels(`--qrels`)는 바이트만 견준다.
         let bare = |sha: &str| Judged {
             condition: None,
             ..judged(condition(), sha)
         };
-        check_two_judges(&bare("x"), &bare("y")).unwrap();
-        assert!(check_two_judges(&bare("x"), &bare("x")).is_err());
+        check_two_judges(&bare("x"), &bare("y"), AB).unwrap();
+        assert!(check_two_judges(&bare("x"), &bare("x"), AB).is_err());
     }
 
     #[test]

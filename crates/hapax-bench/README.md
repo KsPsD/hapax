@@ -150,7 +150,7 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
 
   - `disagree --judged` 는 두 판정이 같은 묶음을 같은 조건(사본·기준·플래그·CLI 판·환경·발췌 규칙·질의별 묶음 지문)으로 판정했는지 견준다. 그래서 둘째 판정 전에 Claude Code 판이 바뀌면 여기서 멈춘다. 두 판정의 실제 모델이 같거나(같은 폴더를 두 번 준 경우 포함) 덜 판정한 질의가 있어도 멈춘다(`--allow-pending` 으로 덜 판정한 채 넘길 수 있다).
   - 셋째 묶음은 `--like lock/packets` 로 만든다. 처음 묶음과 사본·`--seed`·`--max-chars`·`--excerpt`·질의 파일·정보 요구 파일이 하나라도 다르면 묶음을 쓰기 전에 멈춘다. `--run` 은 사본 확인과 `pool.json` 기록에만 쓰인다(`--depth 0`).
-  - `median --judged` 는 셋째 판정이 처음 두 판정과 같은 조건이고, 그 묶음의 `like` 가 처음 묶음을 가리키는지 본다. 합친 판정 옆 `merged.qrels.meta.json` 에 입력 sha256·판정 조건(모델 포함)·쌍 수(같음·중앙값)를 남긴다.
+  - `median --judged` 는 셋째 판정이 처음 두 판정과 같은 조건이고, 그 묶음의 `like` 가 처음 묶음을 가리키는지 본다. 셋째 판정자의 실제 모델이 처음 두 판정자 가운데 하나와 같아도 멈춘다. 합친 판정 옆 `merged.qrels.meta.json` 에 입력 sha256·판정 조건(모델 포함)·쌍 수(같음·중앙값)를 남긴다.
   - 한계: 셋째 판정자는 갈린 쌍만 든 묶음을 본다. 그래서 묶음 안 다른 문서(맥락)가 처음 두 판정자와 다르다. 묶음 안 다른 문서의 표시량이 쌍의 판정을 흔드는지는 파일럿에서 재판정 흔들림과 가르지 못했다(결정 011 의 "묶음 맥락 효과", 근거 약함). 셋째 등급은 맥락이 다른 판정이라는 것을 결과에 적는다.
 - **에이전트 과제 A/B**(결정 009)는 Claude Code 에이전트에게 정보 요구를 주고 맞는 노트를 최대 3개 고르게 한다. A 는 Read·Grep·Glob, B 는 A 에 Bash 로 `vault-search` 를 더한다(`--allowedTools "Bash(vault-search:*)"`).
   - 한계: B 의 Bash 는 `vault-search` 하나로 묶이지 않는다. Claude Code 2.1.340 은 `dontAsk` 에서도 작업 폴더 안의 읽기 전용 명령(`ls`·`cat`·`grep`·`find`·`wc`, `vault-search … | head` 같은 파이프)을 허용 규칙과 따로 통과시켰다. 잰 꼴 가운데 환경 읽기(`printenv`·`echo $VAR`)·파일로 보내는 리다이렉트(`> f`)·쓰기(`touch`)·작업 폴더 밖 경로는 거절했다(2026-12-09 실측). `env`·`set`·`2>&1` 같은 꼴은 재지 않았다. `ab-score` 가 이런 명령 조각을 `other_bash` 로 센다.

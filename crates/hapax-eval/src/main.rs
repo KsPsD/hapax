@@ -122,8 +122,8 @@ enum Command {
     /// `<out>.meta.json`(입력 sha256·판정 조건·쌍 수)을 쓴다
     Median {
         /// `hapax-bench judge` 출력 폴더 A·B, 그리고 갈린 쌍의 셋째 판정 C(갈린 쌍이 없으면 생략). A·B 는 서로
-        /// 다른 판정자가 같은 묶음·조건으로 판정한 것이어야 하고, C 는 A 와 같은 조건이며 그 묶음이 `pool --like` 로
-        /// A 의 묶음을 가리켜야 한다
+        /// 다른 판정자가 같은 묶음·조건으로 판정한 것이어야 하고, C 는 A·B 와 다른 판정자(실제 모델)이면서 A 와 같은
+        /// 조건이며 그 묶음이 `pool --like` 로 A 의 묶음을 가리켜야 한다
         #[arg(long = "judged")]
         judged: Vec<PathBuf>,
         /// 판정 집합(qrels) A·B(·C). 판정 조건은 견주지 않는다(--judged 대신 쓸 때만)
@@ -308,7 +308,7 @@ fn main() -> Result<()> {
             )?;
             let (a, b) = (&inputs[0], &inputs[1]);
             if let (Some(ca), Some(cb)) = (&a.condition, &b.condition) {
-                judged::check_two_judges(a, b)?;
+                judged::check_two_judges(a, b, ("A", "B"))?;
                 judged::check_same_packets(ca, cb)?;
             }
             print_pending(judged::check_pending(&inputs, allow_pending)?);
@@ -339,10 +339,13 @@ fn main() -> Result<()> {
                 "--judged(또는 --qrels)는 A·B 두 번, 셋째 판정이 있으면 세 번 준다",
             )?;
             if let (Some(ca), Some(cb)) = (&inputs[0].condition, &inputs[1].condition) {
-                judged::check_two_judges(&inputs[0], &inputs[1])?;
+                judged::check_two_judges(&inputs[0], &inputs[1], ("A", "B"))?;
                 judged::check_same_packets(ca, cb)?;
                 if let Some(cc) = inputs.get(2).and_then(|c| c.condition.as_ref()) {
                     judged::check_third(ca, cc)?;
+                    // 셋째 판정자가 A 나 B 와 같은 모델이면 갈린 쌍의 중앙값이 그쪽으로 기운다.
+                    judged::check_two_judges(&inputs[0], &inputs[2], ("A", "C"))?;
+                    judged::check_two_judges(&inputs[1], &inputs[2], ("B", "C"))?;
                 }
             }
             print_pending(judged::check_pending(&inputs, allow_pending)?);
