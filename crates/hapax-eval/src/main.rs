@@ -150,7 +150,7 @@ fn load_judgments(
     if judged.is_empty() {
         ensure!(counts.contains(&qrels.len()), "{usage}");
         eprintln!(
-            "판정 조건을 확인하지 않았다 — --qrels 는 qrels 파일만 읽는다. 판정 폴더를 --judged 로 주면 사본·기준·플래그·CLI 판·환경·발췌 규칙·묶음을 견준다"
+            "판정 조건을 확인하지 않았다 — --qrels 는 qrels 파일만 읽는다(두 파일이 바이트까지 같은지만 본다). 판정 폴더를 --judged 로 주면 사본·기준·플래그·CLI 판·환경·발췌 규칙·묶음을 견준다"
         );
         qrels.iter().map(|path| judged::read_qrels(path)).collect()
     } else {
@@ -307,8 +307,8 @@ fn main() -> Result<()> {
                 "--judged(또는 --qrels)는 정확히 두 번 준다",
             )?;
             let (a, b) = (&inputs[0], &inputs[1]);
+            judged::check_two_judges(a, b, ("A", "B"))?;
             if let (Some(ca), Some(cb)) = (&a.condition, &b.condition) {
-                judged::check_two_judges(a, b, ("A", "B"))?;
                 judged::check_same_packets(ca, cb)?;
             }
             print_pending(judged::check_pending(&inputs, allow_pending)?);
@@ -338,14 +338,16 @@ fn main() -> Result<()> {
                 2..=3,
                 "--judged(또는 --qrels)는 A·B 두 번, 셋째 판정이 있으면 세 번 준다",
             )?;
+            judged::check_two_judges(&inputs[0], &inputs[1], ("A", "B"))?;
+            if let Some(c) = inputs.get(2) {
+                // 셋째 판정자가 A 나 B 와 같은 모델이면 갈린 쌍의 중앙값이 그쪽으로 기운다.
+                judged::check_two_judges(&inputs[0], c, ("A", "C"))?;
+                judged::check_two_judges(&inputs[1], c, ("B", "C"))?;
+            }
             if let (Some(ca), Some(cb)) = (&inputs[0].condition, &inputs[1].condition) {
-                judged::check_two_judges(&inputs[0], &inputs[1], ("A", "B"))?;
                 judged::check_same_packets(ca, cb)?;
                 if let Some(cc) = inputs.get(2).and_then(|c| c.condition.as_ref()) {
                     judged::check_third(ca, cc)?;
-                    // 셋째 판정자가 A 나 B 와 같은 모델이면 갈린 쌍의 중앙값이 그쪽으로 기운다.
-                    judged::check_two_judges(&inputs[0], &inputs[2], ("A", "C"))?;
-                    judged::check_two_judges(&inputs[1], &inputs[2], ("B", "C"))?;
                 }
             }
             print_pending(judged::check_pending(&inputs, allow_pending)?);

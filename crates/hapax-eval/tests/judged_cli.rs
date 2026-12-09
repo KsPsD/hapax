@@ -141,3 +141,46 @@ fn third_judge_must_differ_from_a_and_b() {
     assert_eq!(fs::read_to_string(&merged).unwrap(), "q1 0 a 2\nq1 0 b 1\n");
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn bare_qrels_are_compared_by_bytes() {
+    let root = std::env::temp_dir().join(format!("hapax-eval-bare-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let path = |p: PathBuf| p.to_str().unwrap().to_owned();
+    // PR #12 리뷰(Sonnet): --qrels 는 조건이 없어도 두 파일이 바이트까지 같으면 멈춘다(모델 칸만 건너뛴다).
+    let file = |name: &str, body: &str| {
+        let at = root.join(name);
+        fs::write(&at, body).unwrap();
+        path(at)
+    };
+    let x = file("x.qrels", "q1 0 a 2\nq1 0 b 0\n");
+    let copy = file("copy.qrels", "q1 0 a 2\nq1 0 b 0\n");
+    let y = file("y.qrels", "q1 0 a 2\nq1 0 b 1\n");
+    for (command, out) in [("disagree", "split.tsv"), ("median", "merged.qrels")] {
+        let out = path(root.join(out));
+        for second in [&x, &copy] {
+            let same = eval(&[command, "--qrels", &x, "--qrels", second, "--out", &out]);
+            assert!(!same.status.success());
+            let error = text(&same.stderr);
+            assert!(error.contains("A·B 가 같은 판정자의 판정이다"), "{error}");
+            assert!(
+                error.contains("바이트까지 같다") && !error.contains("모델"),
+                "{error}"
+            );
+            assert!(!Path::new(&out).exists());
+        }
+    }
+    let ok = eval(&[
+        "disagree",
+        "--qrels",
+        &x,
+        "--qrels",
+        &y,
+        "--out",
+        &path(root.join("split.tsv")),
+    ]);
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    assert!(text(&ok.stdout).starts_with("쌍 2 · 갈린 쌍 1"));
+    fs::remove_dir_all(&root).unwrap();
+}

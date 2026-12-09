@@ -201,7 +201,8 @@ fn common_differences(a: &Condition, b: &Condition, la: &str, lb: &str) -> Vec<S
 }
 
 /// 두 판정(`roles` 는 오류 문구에 쓸 역할 이름, 예 `("A", "B")`)이 서로 다른 판정자의 것인지 본다. 실제 모델
-/// (`models`, 비었으면 `--model` 이름)이 같거나 두 qrels 가 바이트까지 같으면(sha256) 멈춘다.
+/// (`models`, 비었으면 `--model` 이름)이 같거나 두 qrels 가 바이트까지 같으면(sha256) 멈춘다. 조건이 없는 입력
+/// (`--qrels`)은 모델 칸이 없어 바이트만 견준다.
 ///
 /// - A·B: 같은 폴더를 두 번 주면 갈린 쌍 0 으로 통과하고, 판정자 하나의 qrels 에 이중 판정을 확인했다는 기록이
 ///   붙는다(PR #10 재확인).
@@ -222,7 +223,7 @@ pub fn check_two_judges(a: &Judged, b: &Judged, roles: (&str, &str)) -> Result<(
     }
     if a.qrels_sha256 == b.qrels_sha256 {
         problems.push(format!(
-            "두 qrels 가 바이트까지 같다(sha256 {}…) — 같은 폴더를 두 번 줬을 수 있다",
+            "두 qrels 가 바이트까지 같다(sha256 {}…) — 같은 판정을 두 번 줬을 수 있다",
             &a.qrels_sha256[..a.qrels_sha256.len().min(12)]
         ));
     }
