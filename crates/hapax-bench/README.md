@@ -78,7 +78,7 @@ hapax-bench seeds --sessions <세션 기록 폴더> --root <노트 경로 조각
 hapax-bench notes-snapshot --corpus corpus.json                     # 노트를 snapshot 하나로 얼린다
 hapax-bench notes-index    --corpus corpus.json --arm m
 hapax-bench notes-search   --corpus corpus.json --arm m --topics topics.tsv --out m.run
-hapax-bench notes-analyze  --arm m --topics topics.tsv --out m.tokens.tsv       # 질의 토큰 열(qid 탭 토큰 공백 구분)
+hapax-bench notes-analyze  --arm m-mixed --topics topics.tsv --out m-mixed.tokens.tsv   # 질의 토큰 열(qid 탭 토큰 공백 구분, ws·m·g·m-mixed)
 hapax-bench notes-core-index  --corpus corpus.json --arm g          # hapax 엔진 팔(ws·m·g·m-mixed)
 hapax-bench notes-core-search --corpus corpus.json --arm g --k1 0.9 --b 0.4 --topics topics.tsv --out g.run
 hapax-bench notes-fuse --corpus corpus.json --run g.run --run m.run [--allow-ragged] --out rrf-g-m.run   # RRF run

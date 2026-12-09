@@ -267,10 +267,12 @@ enum Command {
         out: PathBuf,
     },
     /// 질의 TSV(qid 탭 질의)를 한 arm 의 분석기(hapax-core — 색인·검색과 같은 것)로 나눈 토큰 열을
-    /// `qid<TAB>토큰 공백 구분` 으로 쓴다. 캐시·사본은 필요 없다. 두 arm 을 견주려면 두 번 돌린다
+    /// `qid<TAB>토큰 공백 구분` 으로 쓴다. 캐시·사본은 필요 없다. 두 arm 을 견주려면 두 번 돌린다.
+    /// 엔진 팔 넷(ws·m·g·m-mixed)을 받는다. m-mixed 는 원형을 그 첫 조각 바로 앞에 쓴다(둘이 같은 위치라는
+    /// 정보는 이 형식에 없다)
     NotesAnalyze {
         #[arg(long, value_enum)]
-        arm: Arm,
+        arm: arms::EngineArm,
         #[arg(long)]
         topics: PathBuf,
         /// 출력 TSV(비공개)
@@ -1004,6 +1006,7 @@ fn main() -> Result<()> {
         Command::NotesAnalyze { arm, topics, out } => {
             ensure_private(&out)?;
             let topics = pool::read_unique_pairs(&topics)?;
+            let arm = arm.arm();
             let analyzer = hapax_core::analysis::Analyzer::new(arm)?;
             let (text, tokens, empty) = analyze_topics(&analyzer, &topics)?;
             if let Some(parent) = out.parent() {
@@ -1583,6 +1586,73 @@ mod tests {
         let (text, tokens, empty) = analyze_topics(&m, &topics).unwrap();
         assert_eq!(text, "q1\t형태 소 분석 기 검색 돕\nq2\t\n");
         assert_eq!((tokens, empty), (6, 1));
+    }
+
+    /// 엔진 팔 넷을 명령행에서 받고(core `Arm` 은 g·m-mixed 를 명령행에서 숨긴다), m-mixed 는 사전이 분해하는
+    /// 복합어의 원형을 첫 조각과 같은 위치에 함께 낸다. 출력 열에서는 원형이 그 첫 조각 바로 앞에 온다.
+    #[test]
+    fn notes_analyze_takes_engine_arms_and_m_mixed_keeps_originals() {
+        for (name, arm) in [
+            ("ws", Arm::Ws),
+            ("m", Arm::M),
+            ("g", Arm::G),
+            ("m-mixed", Arm::MMixed),
+        ] {
+            let cli = Cli::try_parse_from([
+                "hapax-bench",
+                "notes-analyze",
+                "--arm",
+                name,
+                "--topics",
+                "t.tsv",
+                "--out",
+                "o.tsv",
+            ])
+            .unwrap();
+            let Command::NotesAnalyze { arm: parsed, .. } = cli.command else {
+                panic!("notes-analyze 가 아니다");
+            };
+            assert_eq!(parsed.arm(), arm);
+        }
+        let topics = vec![
+            ("q1".to_owned(), "무궁화 수영장에선 갔다".to_owned()),
+            ("q2".to_owned(), "쿠버네티스".to_owned()),
+        ];
+        let m = hapax_core::analysis::Analyzer::new(Arm::M).unwrap();
+        let (text, tokens, _) = analyze_topics(&m, &topics).unwrap();
+        assert_eq!(text, "q1\t무궁 화 수영 장 가\nq2\t쿠 버네 티스\n");
+        assert_eq!(tokens, 8);
+        let mixed = hapax_core::analysis::Analyzer::new(Arm::MMixed).unwrap();
+        let (text, tokens, _) = analyze_topics(&mixed, &topics).unwrap();
+        assert_eq!(
+            text,
+            "q1\t무궁화 무궁 화 수영장 수영 장 갔 가\nq2\t쿠 버네 티스\n"
+        );
+        assert_eq!(tokens, 11);
+        // 원형은 첫 조각과 같은 위치다(무궁화·무궁 = 0, 수영장·수영 = 2). 사전 밖 단어(q2)는 원형이 따로 없어 M 과 같다.
+        let positions: Vec<(String, u32)> = mixed
+            .tokens(&topics[0].1)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.text, t.position))
+            .collect();
+        let expected = [
+            ("무궁화", 0),
+            ("무궁", 0),
+            ("화", 1),
+            ("수영장", 2),
+            ("수영", 2),
+            ("장", 3),
+            ("갔", 4),
+            ("가", 4),
+        ];
+        assert_eq!(
+            positions,
+            expected
+                .iter()
+                .map(|&(t, p)| (t.to_owned(), p))
+                .collect::<Vec<_>>()
+        );
     }
 
     /// 가짜 저장소(`.git` 폴더 + data/private)에서 공개 경로로 새는 길을 막는지 본다.
