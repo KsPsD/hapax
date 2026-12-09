@@ -223,6 +223,8 @@ pub struct Builder<'a> {
     threads: usize,
     /// 문서 하나의 (단어, 위치) 정렬에 다시 쓰는 버퍼
     order: Vec<u32>,
+    /// 더하기가 오류(또는 panic)로 끝나 상태가 반쯤 바뀌었다. 그러면 쓰지 않는다.
+    poisoned: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -242,12 +244,46 @@ impl<'a> Builder<'a> {
             times: BuildTimes::default(),
             threads: threads.max(1),
             order: Vec::new(),
+            poisoned: false,
         })
+    }
+
+    /// 지금까지 더한 입력 열의 말뭉치 fingerprint(헤더에 들어갈 값). 쓰기 전에 입력을 대조할 때 쓴다.
+    pub fn corpus_fingerprint(&self) -> [u8; 32] {
+        self.corpus.clone().finalize().into()
+    }
+
+    fn ensure_clean(&self) -> Result<()> {
+        ensure!(
+            !self.poisoned,
+            "앞선 문서 더하기가 실패해 빌더가 반쯤 바뀐 상태다 — 새 Builder 로 처음부터 다시 만들어라"
+        );
+        Ok(())
     }
 
     /// 문서를 순서대로 더한다. docid 는 지금까지 더한 문서 수부터 이어 매긴다.
     /// 분석(`threads` 스레드)과 누적(이 스레드)을 [`BATCH`] 문서 단위로 겹쳐 돈다.
+    ///
+    /// 오류로 끝나면 일부 문서만 들어간 상태라 빌더를 오염으로 표시한다. 그 뒤 [`Builder::write`]·
+    /// [`Builder::to_bytes`] 는 거부한다.
     pub fn add<I, T>(&mut self, docs: &[(I, T)]) -> Result<()>
+    where
+        I: AsRef<str> + Sync,
+        T: AsRef<str> + Sync,
+    {
+        self.ensure_clean()?;
+        self.guarded(|builder| builder.add_docs(docs))
+    }
+
+    /// `f` 가 끝까지 가야 오염 표지가 원래대로 돌아간다. 오류든 panic 이든 도중에 나가면 오염으로 남는다.
+    fn guarded<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let was = std::mem::replace(&mut self.poisoned, true);
+        let result = f(self)?;
+        self.poisoned = was;
+        Ok(result)
+    }
+
+    fn add_docs<I, T>(&mut self, docs: &[(I, T)]) -> Result<()>
     where
         I: AsRef<str> + Sync,
         T: AsRef<str> + Sync,
@@ -294,7 +330,12 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// 문서 하나를 더한다. 도중에 실패하면(앞 단어의 포스팅은 이미 들어갔다) 빌더가 오염으로 남는다.
     fn add_tokens(&mut self, id: &str, text: &str, tokens: &[Token]) -> Result<()> {
+        self.guarded(|builder| builder.add_tokens_unguarded(id, text, tokens))
+    }
+
+    fn add_tokens_unguarded(&mut self, id: &str, text: &str, tokens: &[Token]) -> Result<()> {
         let doc = u32::try_from(self.doc_lens.len())
             .ok()
             .filter(|&d| d < MAX_DOCS)
@@ -370,7 +411,11 @@ impl<'a> Builder<'a> {
     }
 
     /// 파일로 쓴다: 같은 폴더의 임시 파일에 쓰고 fsync 한 뒤 `path` 로 rename 한다(폴더도 fsync).
+    ///
+    /// rename 이 실패하면 임시 파일을 지운다. rename 뒤 폴더 fsync 가 실패하면 오류를 내지만, 그때 `path` 는
+    /// 이미 새 색인으로 바뀌어 있다(정전에도 교체가 남는다는 보장만 없다). 오류 문맥이 그 상태를 밝힌다.
     pub fn write(self, path: &Path) -> Result<BuildStats> {
+        self.ensure_clean()?;
         let dir = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
             _ => std::path::PathBuf::from("."),
@@ -397,15 +442,30 @@ impl<'a> Builder<'a> {
                 return Err(e);
             }
         };
-        fs::rename(&tmp, path)
-            .with_context(|| format!("{} → {} rename", tmp.display(), path.display()))?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(anyhow::Error::new(e).context(format!(
+                "{} → {} rename 이 실패했다(임시 파일은 지웠고 기존 파일은 그대로다)",
+                tmp.display(),
+                path.display()
+            )));
+        }
         #[cfg(unix)]
-        File::open(&dir)?.sync_all()?;
+        File::open(&dir)
+            .and_then(|d| d.sync_all())
+            .with_context(|| {
+                format!(
+                    "{} 는 새 색인으로 교체됐지만 폴더 {} 의 fsync 가 실패했다 — 교체의 내구성은 보장되지 않는다",
+                    path.display(),
+                    dir.display()
+                )
+            })?;
         Ok(stats)
     }
 
     /// 메모리에 쓴다(테스트·작은 말뭉치용).
     pub fn to_bytes(self) -> Result<(Vec<u8>, BuildStats)> {
+        self.ensure_clean()?;
         let mut cursor = std::io::Cursor::new(Vec::new());
         let stats = self.write_to(&mut cursor)?;
         Ok((cursor.into_inner(), stats))
@@ -672,7 +732,7 @@ impl Index {
         };
         let mut total = 0u64;
         for doc in 0..index.header.docs {
-            total += u64::from(index.doc_len(doc));
+            total += u64::from(index.dl(doc));
         }
         ensure!(
             total == index.header.total_tokens,
@@ -733,8 +793,16 @@ impl Index {
         self.data.len() as u64
     }
 
-    /// 문서 `doc` 의 정확한 길이(토큰 수). `doc` 은 N 미만이어야 한다.
-    pub fn doc_len(&self, doc: u32) -> u32 {
+    /// 문서 `doc` 의 정확한 길이(토큰 수). `doc` 이 N 이상이면 오류다.
+    pub fn doc_len(&self, doc: u32) -> Result<u32> {
+        ensure!(doc < self.header.docs, "docid {doc} 가 N 을 넘는다");
+        Ok(self.dl(doc))
+    }
+
+    /// 범위를 확인하지 않는 [`Index::doc_len`]. 0..N 을 도는 crate 안 호출만 쓴다(`doc` ≥ N 이면 panic 할 수 있다).
+    #[inline]
+    pub(crate) fn dl(&self, doc: u32) -> u32 {
+        debug_assert!(doc < self.header.docs);
         let at = self.doc_lens.start + 4 * doc as usize;
         u32::from_le_bytes(self.data[at..at + 4].try_into().unwrap())
     }
@@ -872,7 +940,7 @@ impl Index {
         );
         let mut total = 0u64;
         for (doc, &tf) in sum_tf.iter().enumerate() {
-            let dl = self.doc_len(doc as u32);
+            let dl = self.dl(doc as u32);
             ensure!(
                 tf == u64::from(dl),
                 "문서 {doc}: Σ tf {tf} 가 dl {dl} 와 다르다"
@@ -979,7 +1047,14 @@ impl DocReader<'_> {
         let tf = if code & 1 == 1 {
             1
         } else {
-            vbyte::decode(self.bytes, &mut self.pos)?
+            // tf 1 은 표지 비트로만 쓴다. 따로 적힌 tf 가 2 미만이면(비정규 부호화·tf 0) 깨진 블록이다.
+            // tf 0 을 받아들이면 몫이 0 인 문서가 누적기의 "처음 닿음" 판정을 빠져나가 결과에 두 번 나온다.
+            let tf = vbyte::decode(self.bytes, &mut self.pos)?;
+            ensure!(
+                tf >= 2,
+                "문서 블록에 따로 적힌 tf 가 {tf} 이다(2 이상이어야 한다)"
+            );
+            tf
         };
         if self.first {
             self.doc = gap;
@@ -1044,4 +1119,42 @@ pub fn ensure_header(header: &Header, arm: Arm, analysis: &[u8; 32]) -> Result<(
         hex(analysis)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::Arm;
+
+    fn token(text: &str, position: u32) -> Token {
+        Token {
+            text: text.to_owned(),
+            position,
+        }
+    }
+
+    /// 문서 더하기가 도중에 실패하면(같은 단어에 같은 위치) 빌더는 쓰기·더하기를 거부한다.
+    #[test]
+    fn failed_add_poisons_the_builder() {
+        let analyzer = Analyzer::new(Arm::Ws).unwrap();
+        let mut builder = Builder::new(&analyzer, 1).unwrap();
+        builder.add(&[("d0", "a b")]).unwrap();
+        assert!(!builder.poisoned);
+        let broken = [token("a", 0), token("z", 1), token("z", 1)];
+        let error = builder.add_tokens("d1", "a z z", &broken).unwrap_err();
+        assert!(error.to_string().contains("같은 위치"), "{error}");
+        assert!(builder.poisoned);
+        let error = builder.add(&[("d2", "c")]).unwrap_err();
+        assert!(error.to_string().contains("반쯤"), "{error}");
+        let error = builder.to_bytes().unwrap_err();
+        assert!(error.to_string().contains("반쯤"), "{error}");
+
+        let mut builder = Builder::new(&analyzer, 1).unwrap();
+        builder.add_tokens("d1", "a z z", &broken).unwrap_err();
+        let dir = std::env::temp_dir().join(format!("hapax-core-poison-{}", std::process::id()));
+        let path = dir.join("x.idx");
+        let error = builder.write(&path).unwrap_err();
+        assert!(error.to_string().contains("반쯤"), "{error}");
+        assert!(!dir.exists(), "거부하면 아무것도 만들지 않는다");
+    }
 }

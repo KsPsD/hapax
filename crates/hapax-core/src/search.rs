@@ -37,11 +37,16 @@ pub struct Bm25 {
 }
 
 impl Bm25 {
-    /// k1 ≥ 0, 0 ≤ b ≤ 1, 둘 다 유한해야 한다(그래야 모든 몫이 양수다).
+    /// k1 의 상한. dl / avgdl ≤ N < 2^31 이라 norm ≤ 1e6 · 2^31 ≈ 2.1e15 로 유한하고, 가장 작은 몫
+    /// (idf ≈ 2.3e-10, tf 1)도 0 으로 내려가지 않는다.
+    pub const MAX_K1: f64 = 1e6;
+
+    /// 0 ≤ k1 ≤ [`Bm25::MAX_K1`], 0 ≤ b ≤ 1 이어야 한다(그래야 모든 몫이 유한한 양수다).
     pub fn new(k1: f64, b: f64) -> Result<Self> {
         ensure!(
-            k1.is_finite() && k1 >= 0.0,
-            "k1 {k1} 은 0 이상의 유한수여야 한다"
+            k1.is_finite() && (0.0..=Self::MAX_K1).contains(&k1),
+            "k1 {k1} 은 0 이상 {} 이하여야 한다 — 더 크면 길이 정규화가 inf 로 넘쳐 점수가 NaN 이 될 수 있다",
+            Self::MAX_K1
         );
         ensure!(
             b.is_finite() && (0.0..=1.0).contains(&b),
@@ -132,12 +137,16 @@ impl Ord for Ranked {
     }
 }
 
-/// 결과 열에서 상위 `k` 개를 순위 순서로 고른다.
+/// 힙을 미리 잡는 칸 수의 상한. 그보다 큰 k 는 힙이 자라면서 잡는다(맞은 수만큼만).
+const TOP_K_RESERVE: usize = 1024;
+
+/// 결과 열에서 상위 `k` 개를 순위 순서로 고른다. `k` 가 아주 커도(`usize::MAX`) 맞은 수만큼만 메모리를 쓴다.
 pub fn top_k(hits: impl IntoIterator<Item = Hit>, k: usize) -> Vec<Hit> {
     if k == 0 {
         return Vec::new();
     }
-    let mut heap: BinaryHeap<Ranked> = BinaryHeap::with_capacity(k + 1);
+    let mut heap: BinaryHeap<Ranked> =
+        BinaryHeap::with_capacity(k.min(TOP_K_RESERVE).saturating_add(1));
     for hit in hits {
         if heap.len() < k {
             heap.push(Ranked(hit));
@@ -170,7 +179,7 @@ impl<'i> Searcher<'i> {
         let avgdl = index.avgdl();
         let n = index.num_docs();
         let norms = (0..n)
-            .map(|d| params.norm(length(index.doc_len(d)), avgdl))
+            .map(|d| params.norm(length(index.dl(d)), avgdl))
             .collect();
         Self {
             index,
@@ -188,6 +197,8 @@ impl<'i> Searcher<'i> {
     /// 분석한 질의 단어 열로 상위 `k` 개를 낸다.
     pub fn search(&mut self, terms: &[String], k: usize) -> Result<Vec<Hit>> {
         let result = self.accumulate(terms);
+        // 맞은 문서보다 많이 고를 수는 없다.
+        let k = k.min(self.touched.len());
         let hits = match result {
             Ok(()) => Ok(top_k(
                 self.touched.iter().map(|&doc| Hit {
@@ -267,6 +278,9 @@ mod tests {
         assert_eq!(order, [5, 1, 0, 2]);
         assert!(top_k(hits, 0).is_empty());
         assert_eq!(top_k(hits, 99).len(), 5);
+        // 큰 k 도 미리 잡지 않으므로 abort·넘침 없이 끝난다.
+        assert_eq!(top_k(hits, usize::MAX), top_k(hits, 5));
+        assert_eq!(top_k(hits, 1 << 40).len(), 5);
     }
 
     #[test]
@@ -278,5 +292,24 @@ mod tests {
         assert!(Bm25::new(-1.0, 0.5).is_err());
         assert!(Bm25::new(1.2, 1.5).is_err());
         assert!(Bm25::new(f64::NAN, 0.5).is_err());
+    }
+
+    #[test]
+    fn k1_is_bounded_so_scores_stay_finite_and_positive() {
+        assert!(Bm25::new(Bm25::MAX_K1, 1.0).is_ok());
+        for k1 in [Bm25::MAX_K1 * 1.0001, 1e308, f64::INFINITY] {
+            let error = Bm25::new(k1, 1.0).unwrap_err().to_string();
+            assert!(error.contains("NaN"), "{error}");
+        }
+        // 가장 나쁜 경우: k1 상한, b 1, dl / avgdl 이 N(< 2^31)에 닿는 문서, 가장 흔한 단어, tf 1·tf 최대.
+        let params = Bm25::new(Bm25::MAX_K1, 1.0).unwrap();
+        let n = (1u32 << 31) - 1;
+        let avgdl = f64::from(u32::MAX) / f64::from(n);
+        let norm = params.norm(u32::MAX, avgdl);
+        assert!(norm.is_finite());
+        for tf in [1, u32::MAX] {
+            let score = params.term_score(Bm25::weight(1, n, n), tf, norm);
+            assert!(score.is_finite() && score > 0.0, "tf {tf}: {score}");
+        }
     }
 }

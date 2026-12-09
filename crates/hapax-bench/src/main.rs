@@ -148,10 +148,12 @@ enum Command {
         queries: usize,
         #[arg(long, default_value_t = 100)]
         k: usize,
-        /// BM25 k1(여러 번 주면 --b 와 짝을 지어 차례로 본다)
-        #[arg(long = "k1", default_values_t = [1.2])]
+        /// BM25 k1. 여러 번 주면 --b 와 순서대로 짝을 지어 차례로 본다. --k1·--b 를 둘 다 빼면 (1.2, 0.75) 하나다.
+        /// 하나만 주거나 개수가 다르면 오류다.
+        #[arg(long = "k1")]
         k1: Vec<f64>,
-        #[arg(long = "b", default_values_t = [0.75])]
+        /// BM25 b(--k1 과 짝)
+        #[arg(long = "b")]
         b: Vec<f64>,
         /// 분석·oracle 채점 스레드 수
         #[arg(long, default_value_t = 4)]
@@ -608,18 +610,12 @@ fn main() -> Result<()> {
             b,
             threads,
         } => {
-            ensure!(
-                k1.len() == b.len(),
-                "--k1 {}개와 --b {}개는 짝이 맞아야 한다",
-                k1.len(),
-                b.len()
-            );
             let args = engine::OracleArgs {
                 arm,
                 splits,
                 queries,
                 k,
-                params: k1.into_iter().zip(b).collect(),
+                params: engine::param_pairs(&k1, &b)?,
                 threads,
             };
             let report = engine::core_oracle_check(&data, &args)?;

@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use hapax_core::analysis::{Analyzer, Arm, hex};
 use hapax_core::index::{self, Index};
 use hapax_core::oracle::Oracle;
@@ -68,7 +68,23 @@ pub fn core_index(data: &Path, arm: Arm, threads: usize) -> Result<Value> {
         .map(|p| (p.docid.as_str(), p.text.as_str()))
         .collect();
     let path = index_path(data, arm);
-    let stats = index::build(&analyzer, &docs, threads, &path)?;
+    let mut builder = index::Builder::new(&analyzer, threads)?;
+    builder.add(&docs)?;
+    // 입력 열이 고정값과 다르면 쓰기 전에 멈춘다. 그래야 쓰던 색인이 남는다.
+    let input = hex(&builder.corpus_fingerprint());
+    let expected = expected_input().with_context(|| {
+        format!(
+            "이번 입력 열 sha256 은 {input} 이다. {} 는 건드리지 않았다",
+            path.display()
+        )
+    })?;
+    ensure!(
+        input == expected,
+        "입력 열 sha256 {input} 이 고정값 {expected} 과 다르다 — `compose` 를 바꿨으면 MIRACL_INPUT 을 고쳐라. \
+         {} 는 건드리지 않았다",
+        path.display()
+    );
+    let stats = builder.write(&path)?;
     eprintln!(
         "색인 {} ({} B, 빌드 {:.1}s + 쓰기 {:.1}s)",
         path.display(),
@@ -82,23 +98,13 @@ pub fn core_index(data: &Path, arm: Arm, threads: usize) -> Result<Value> {
     let start = Instant::now();
     let report = index.check_invariants()?;
     let check_secs = start.elapsed().as_secs_f64();
-    let expected = expected_input()?;
-    let input = stats.corpus_fingerprint.clone();
-    let result = json!({
+    Ok(json!({
         "build": stats,
         "load_secs": load_secs,
         "open_secs": open_secs,
         "invariants": report,
         "check_secs": check_secs,
-    });
-    if input != expected {
-        println!("{result}");
-        bail!(
-            "입력 열 sha256 {input} 이 고정값 {expected} 과 다르다 — 문서 구성이 바뀌었으면 MIRACL_INPUT 을 고쳐라 \
-             (그 전에는 core-search 가 이 색인을 쓰지 않는다)"
-        );
-    }
-    Ok(result)
+    }))
 }
 
 /// tantivy 의 1바이트 길이 양자화(fieldnorm id)를 거친 길이.
@@ -296,7 +302,13 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
         let engine_secs = start.elapsed().as_secs_f64();
         let start = Instant::now();
         // oracle 은 k+1 개를 구해 k 번째와 k+1 번째가 같은 점수인지(경계 동점)도 센다.
-        let mut expected = oracle_search_all(&oracle, &queries, params, args.k + 1, args.threads)?;
+        let mut expected = oracle_search_all(
+            &oracle,
+            &queries,
+            params,
+            args.k.saturating_add(1),
+            args.threads,
+        )?;
         let oracle_secs = start.elapsed().as_secs_f64();
         let mut hits = 0usize;
         let mut full = 0usize;
@@ -340,6 +352,24 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
         "oracle_build_secs": oracle_build_secs,
         "checks": checks,
     }))
+}
+
+/// `--k1`·`--b` 를 짝짓는다. 둘 다 없으면 (1.2, 0.75) 하나다. 하나만 주거나 개수가 다르면 오류다
+/// (기본값과 조용히 짝짓지 않는다).
+pub fn param_pairs(k1: &[f64], b: &[f64]) -> Result<Vec<(f64, f64)>> {
+    match (k1.is_empty(), b.is_empty()) {
+        (true, true) => Ok(vec![(1.2, 0.75)]),
+        (false, false) => {
+            ensure!(
+                k1.len() == b.len(),
+                "--k1 {}개와 --b {}개는 짝이 맞아야 한다",
+                k1.len(),
+                b.len()
+            );
+            Ok(k1.iter().copied().zip(b.iter().copied()).collect())
+        }
+        _ => bail!("--k1 과 --b 는 둘 다 주거나 둘 다 빼야 한다(둘 다 빼면 (1.2, 0.75))"),
+    }
 }
 
 fn oracle_search_all(
@@ -404,4 +434,70 @@ fn first_difference(index: &Index, engine: &[Hit], expected: &[Hit]) -> Result<O
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index() -> Index {
+        let analyzer = Analyzer::new(Arm::Ws).unwrap();
+        let docs = [("a", "x y"), ("b", "y z"), ("c", "z x")];
+        Index::from_bytes(index::build_bytes(&analyzer, &docs, 1).unwrap()).unwrap()
+    }
+
+    fn hits(list: &[(u32, f64)]) -> Vec<Hit> {
+        list.iter()
+            .map(|&(doc, score)| Hit { doc, score })
+            .collect()
+    }
+
+    #[test]
+    fn first_difference_catches_order_ulp_and_length() {
+        let index = index();
+        let expected = hits(&[(0, 2.0), (1, 1.5), (2, 1.0)]);
+        assert_eq!(
+            first_difference(&index, &expected, &expected).unwrap(),
+            None
+        );
+
+        // 순서만 다르다: 같은 hit 집합, 2·3위가 바뀌었다.
+        let swapped = hits(&[(0, 2.0), (2, 1.0), (1, 1.5)]);
+        let message = first_difference(&index, &swapped, &expected)
+            .unwrap()
+            .unwrap();
+        assert!(message.starts_with("2위가 다르다"), "{message}");
+
+        // 점수 비트가 1 ulp 다르다: docid·순서는 같다.
+        let mut ulp = expected.clone();
+        ulp[1].score = f64::from_bits(ulp[1].score.to_bits() + 1);
+        assert_ne!(ulp[1].score, expected[1].score);
+        let message = first_difference(&index, &ulp, &expected).unwrap().unwrap();
+        assert!(message.starts_with("2위가 다르다"), "{message}");
+
+        // 길이가 다르다: 앞은 모두 같고 한쪽이 짧다.
+        let short = &expected[..2];
+        let message = first_difference(&index, short, &expected).unwrap().unwrap();
+        assert!(
+            message.starts_with("3위가 다르다") && message.contains("엔진 없음"),
+            "{message}"
+        );
+        let message = first_difference(&index, &expected, short).unwrap().unwrap();
+        assert!(message.contains("oracle 없음"), "{message}");
+    }
+
+    #[test]
+    fn k1_and_b_must_come_in_pairs() {
+        assert_eq!(param_pairs(&[], &[]).unwrap(), [(1.2, 0.75)]);
+        assert_eq!(
+            param_pairs(&[1.2, 0.9], &[0.75, 0.4]).unwrap(),
+            [(1.2, 0.75), (0.9, 0.4)]
+        );
+        assert!(param_pairs(&[0.9], &[]).is_err(), "--k1 만 주면 오류");
+        assert!(param_pairs(&[], &[0.4]).is_err(), "--b 만 주면 오류");
+        assert!(
+            param_pairs(&[1.2, 0.9], &[0.75]).is_err(),
+            "개수가 다르면 오류"
+        );
+    }
 }

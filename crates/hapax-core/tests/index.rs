@@ -61,11 +61,13 @@ fn invariants_hold_and_header_matches_input() {
         assert_eq!(index.total_tokens(), oracle.total_tokens());
         assert_eq!(report.total_tokens, oracle.total_tokens());
         for doc in 0..6 {
-            assert_eq!(index.doc_len(doc), oracle.doc_len(doc));
+            assert_eq!(index.doc_len(doc).unwrap(), oracle.doc_len(doc));
             assert_eq!(index.external_id(doc).unwrap(), CORPUS[doc as usize].0);
         }
-        assert_eq!(index.doc_len(2), 0);
-        assert_eq!(index.doc_len(5), 0);
+        assert_eq!(index.doc_len(2).unwrap(), 0);
+        assert_eq!(index.doc_len(5).unwrap(), 0);
+        assert!(index.doc_len(6).is_err());
+        assert!(index.doc_len(u32::MAX).is_err());
         assert!(index.external_id(6).is_err());
         assert_eq!(
             index.header().analysis,
@@ -139,6 +141,33 @@ fn file_write_is_atomic_and_matches_bytes() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// rename 이 실패하면(대상이 비어 있지 않은 폴더) 오류를 내고 임시 파일을 남기지 않는다.
+#[test]
+fn failed_rename_removes_the_temporary_file() {
+    let dir = std::env::temp_dir().join(format!("hapax-core-rename-{}", std::process::id()));
+    let path = dir.join("x.idx");
+    std::fs::create_dir_all(path.join("sub")).unwrap();
+    let error = index::build(ws(), &CORPUS, 2, &path).unwrap_err();
+    assert!(format!("{error:#}").contains("rename"), "{error:#}");
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["x.idx"], "임시 파일이 남았다");
+    assert!(path.join("sub").is_dir(), "대상은 그대로다");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 빌더가 쓰기 전에 내주는 말뭉치 fingerprint 가 헤더에 들어간 값과 같다.
+#[test]
+fn corpus_fingerprint_is_known_before_writing() {
+    let mut builder = index::Builder::new(ws(), 2).unwrap();
+    builder.add(&CORPUS).unwrap();
+    let before = builder.corpus_fingerprint();
+    let (raw, _) = builder.to_bytes().unwrap();
+    assert_eq!(Index::from_bytes(raw).unwrap().header().corpus, before);
+}
+
 /// 어느 바이트를 뒤집어도 열지 않는다. magic 밖이면 체크섬 오류다.
 #[test]
 fn any_flipped_byte_is_rejected() {
@@ -157,6 +186,47 @@ fn any_flipped_byte_is_rejected() {
     assert!(Index::from_bytes(good[..HEADER_LEN - 1].to_vec()).is_err());
     assert!(Index::from_bytes(good[..good.len() - 1].to_vec()).is_err());
     assert!(Index::from_bytes(Vec::new()).is_err());
+}
+
+/// 체크섬을 다시 맞춘 조작 파일: 문서 블록의 tf 를 0 으로 바꾸면 열리기는 하지만(열 때는 사전·포스팅을 보지
+/// 않는다) 그 단어를 검색하면 오류가 난다. tf 0 을 받아들이면 같은 docid 가 결과에 두 번 나온다.
+#[test]
+fn tf_zero_in_a_rechecksummed_file_is_an_error() {
+    use sha2::{Digest, Sha256};
+    let mut raw = bytes(ws(), &CORPUS);
+    // ws 의 "rust" 항목: df 1 · 문서 블록 2바이트 · (간격 3 << 1 | tf≠1) · tf 3 · 위치 0, +6, +1
+    let entry = [1u8, 2, 6, 3, 0, 6, 1];
+    let header = Index::from_bytes(raw.clone()).unwrap().header().clone();
+    let (start, len) = header.sections[1];
+    let postings = &raw[start as usize..(start + len) as usize];
+    let found: Vec<usize> = postings
+        .windows(entry.len())
+        .enumerate()
+        .filter(|(_, w)| *w == entry)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(found.len(), 1, "항목을 하나만 찾아야 한다");
+    raw[start as usize + found[0] + 3] = 0; // tf 3 → 0
+    let mut hasher = Sha256::new();
+    hasher.update(&raw[..8]);
+    hasher.update(&raw[40..]);
+    let checksum: [u8; 32] = hasher.finalize().into();
+    raw[8..40].copy_from_slice(&checksum);
+
+    let index = Index::from_bytes(raw).expect("체크섬이 맞아 열린다");
+    let error = index.check_invariants().unwrap_err();
+    assert!(format!("{error:#}").contains("tf"), "{error:#}");
+    let mut searcher = Searcher::new(&index, Bm25::new(1.2, 0.75).unwrap());
+    // "rust" 와 "검색" 이 모두 d3 에 닿는다.
+    let terms = ws().terms("rust 검색").unwrap();
+    let error = searcher.search(&terms, 10).unwrap_err();
+    assert!(format!("{error:#}").contains("tf"), "{error:#}");
+    // 오류 뒤에도 누적기가 깨끗해 다른 질의는 정상이다.
+    let ok = searcher.search(&ws().terms("검색").unwrap(), 10).unwrap();
+    let mut docs: Vec<u32> = ok.iter().map(|h| h.doc).collect();
+    docs.sort_unstable();
+    docs.dedup();
+    assert_eq!(docs.len(), ok.len(), "같은 docid 가 두 번 나왔다: {ok:?}");
 }
 
 #[test]
@@ -186,6 +256,8 @@ fn edge_queries() {
         "{all:?}"
     );
     assert!(searcher.search(&terms, 0).unwrap().is_empty());
+    // 아주 큰 k 도 미리 잡지 않는다.
+    assert_eq!(searcher.search(&terms, usize::MAX).unwrap(), all);
     // 같은 질의를 다시 돌려도 같다(누적기 초기화).
     assert_eq!(searcher.search(&terms, 1_000).unwrap(), all);
     // 없는 단어가 섞여도 점수가 같다.
