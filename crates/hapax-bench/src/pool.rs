@@ -124,8 +124,9 @@ pub const MAX_EXCERPTS: usize = 3;
 ///
 /// - `v1`: 질의 낱말이 나오는 곳을 문서 순서로 앞에서부터 고른다. 파일럿 공식 묶음(Opus 공식 판정이 본 것)을
 ///   만든 규칙이라, 그 묶음을 바이트 그대로 다시 만들 수 있게 남긴다. 흔한 낱말이 앞에 몰려 있으면 자리를 다 차지한다.
-/// - `v2`: 낱말마다 첫 자리를 먼저 고르고(질의 낱말 순서대로), 남은 자리를 문서 순서로 채운다(결정 011 의 3).
-///   문구도 약하게 고쳤다 — 찾는 것은 어절 원문 조각이라 "질의 낱말이 없다"고 단정할 수 없다.
+/// - `v2`: 앞부분에 보이지 않는 낱말마다 한 자리를 먼저 고르고(뒤쪽 출현이 적은 낱말부터), 남은 자리를 문서 순서로
+///   채운다(결정 011 의 3, PR #10 리뷰). 그래도 담지 못한 낱말은 머리말에 적는다. 문구도 약하게 고쳤다 — 찾는 것은
+///   어절 원문 조각이라 "질의 낱말이 없다"고 단정할 수 없다. 자세한 것은 [`v2_windows`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Excerpt {
     V1,
@@ -146,12 +147,27 @@ fn fold_char(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
+/// `word` 가 `folded[from..]` 에서 나오는 자리(문서 순서, 겹치지 않게 앞에서부터).
+fn find(folded: &[char], word: &[char], from: usize) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut at = from;
+    while at + word.len() <= folded.len() {
+        if folded[at..at + word.len()] == word[..] {
+            found.push(at);
+            at += word.len();
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
 /// 판정자에게 보일 본문.
 ///
 /// - `max_chars` 자 이하면 전부 보인다.
 /// - 더 길면 앞 `max_chars` 자에 더해, 그 뒤에서 질의 낱말이 나오는 곳 최대 [`MAX_EXCERPTS`] 군데를 앞뒤
-///   [`EXCERPT_RADIUS`] 자씩 보인다. 어느 자리를 고르는지는 `rule`([`Excerpt`])이 정한다. 이미 고른 발췌와
-///   겹치는 자리는 건너뛴다. 보이는 순서는 문서 순서다.
+///   [`EXCERPT_RADIUS`] 자씩 보인다. 어느 자리를 고르는지는 `rule`([`Excerpt`])이 정한다. 발췌끼리는 겹치지
+///   않는다. 보이는 순서는 문서 순서다.
 /// - 질의 낱말은 질의를 공백으로 나눈 2자 이상 조각이고, 소문자로 맞춘 부분 문자열로 찾는다. 어느 분석기(ws·M)
 ///   에도 기울지 않게 원문 조각을 쓴다.
 ///
@@ -164,69 +180,19 @@ pub fn render(text: &str, query: &str, max_chars: usize, rule: Excerpt) -> Strin
         return text.to_owned();
     }
     let folded: Vec<char> = chars.iter().map(|c| fold_char(*c)).collect();
-    let words: Vec<Vec<char>> = query
+    // 원문 조각(머리말에 적는다)과, 소문자로 맞춘 조각(찾는 데 쓴다). `fold_char` 는 글자 하나를 하나로 바꾼다.
+    let pieces: Vec<&str> = query
         .split_whitespace()
         .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
         .filter(|word| word.chars().count() >= 2)
+        .collect();
+    let words: Vec<Vec<char>> = pieces
+        .iter()
         .map(|word| word.chars().map(fold_char).collect())
         .collect();
-    // 낱말마다 앞 발췌 뒤에서 나오는 자리(문서 순서).
-    let positions: Vec<Vec<usize>> = words
-        .iter()
-        .map(|word| {
-            let mut found = Vec::new();
-            let mut at = max_chars;
-            while at + word.len() <= total {
-                if folded[at..at + word.len()] == word[..] {
-                    found.push(at);
-                    at += word.len();
-                } else {
-                    at += 1;
-                }
-            }
-            found
-        })
-        .collect();
-    let window = |at: usize| {
-        (
-            at.saturating_sub(EXCERPT_RADIUS).max(max_chars),
-            (at + EXCERPT_RADIUS).min(total),
-        )
-    };
-    let mut hits: Vec<usize> = positions.iter().flatten().copied().collect();
-    hits.sort_unstable();
-    let windows = match rule {
-        Excerpt::V1 => {
-            let mut windows: Vec<(usize, usize)> = Vec::new();
-            for at in hits {
-                let (start, end) = window(at);
-                if windows.last().is_some_and(|last| start < last.1) {
-                    continue;
-                }
-                if windows.len() == MAX_EXCERPTS {
-                    break;
-                }
-                windows.push((start, end));
-            }
-            windows
-        }
-        Excerpt::V2 => {
-            // v1 은 문서 순서로 고르므로 바로 앞 발췌와만 견주면 됐다. 여기서는 순서가 섞이므로 고른 것 모두와 견준다.
-            let mut windows: Vec<(usize, usize)> = Vec::new();
-            let firsts = positions.iter().filter_map(|found| found.first().copied());
-            for at in firsts.chain(hits) {
-                if windows.len() == MAX_EXCERPTS {
-                    break;
-                }
-                let (start, end) = window(at);
-                if windows.iter().any(|&(s, e)| start < e && s < end) {
-                    continue;
-                }
-                windows.push((start, end));
-            }
-            windows.sort_unstable();
-            windows
-        }
+    let (windows, missed) = match rule {
+        Excerpt::V1 => (v1_windows(&folded, &words, max_chars), Vec::new()),
+        Excerpt::V2 => v2_windows(&folded, &words, max_chars),
     };
     let (none, some) = match rule {
         Excerpt::V1 => ("그 뒤에는 질의 낱말이 없다", "질의 낱말이 나오는 곳"),
@@ -235,14 +201,24 @@ pub fn render(text: &str, query: &str, max_chars: usize, rule: Excerpt) -> Strin
             "질의 어절이 그대로 나오는 곳",
         ),
     };
+    // v2 만: 뒤에 나오지만 발췌에 담지 못한 낱말을 적는다(판정자가 빠진 것을 알게).
+    let missed = if missed.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<&str> = missed.iter().map(|&i| pieces[i]).collect();
+        format!(
+            " · 뒤에 나오지만 발췌에 담지 못한 질의 어절: {}",
+            list.join(", ")
+        )
+    };
     let mut out: String = chars[..max_chars].iter().collect();
     if windows.is_empty() {
         out.push_str(&format!(
-            "\n\n(앞 {max_chars}자만 보였다 · 전체 {total}자 · {none})"
+            "\n\n(앞 {max_chars}자만 보였다 · 전체 {total}자 · {none}{missed})"
         ));
     } else {
         out.push_str(&format!(
-            "\n\n(앞 {max_chars}자만 보였다 · 전체 {total}자 · 아래는 그 뒤에서 {some} {}군데의 발췌다)",
+            "\n\n(앞 {max_chars}자만 보였다 · 전체 {total}자 · 아래는 그 뒤에서 {some} {}군데의 발췌다{missed})",
             windows.len()
         ));
         for (start, end) in windows {
@@ -251,6 +227,141 @@ pub fn render(text: &str, query: &str, max_chars: usize, rule: Excerpt) -> Strin
         }
     }
     out
+}
+
+/// v1 의 발췌 창: 앞부분 뒤에서 질의 낱말이 나오는 자리를 문서 순서로 앞에서부터, 바로 앞 창과 겹치지 않는 것만.
+/// 파일럿 공식 묶음을 바이트 그대로 다시 만드는 규칙이라 바꾸지 않는다.
+fn v1_windows(folded: &[char], words: &[Vec<char>], max_chars: usize) -> Vec<(usize, usize)> {
+    let total = folded.len();
+    let window = |at: usize| {
+        (
+            at.saturating_sub(EXCERPT_RADIUS).max(max_chars),
+            (at + EXCERPT_RADIUS).min(total),
+        )
+    };
+    let mut hits: Vec<usize> = words
+        .iter()
+        .flat_map(|word| find(folded, word, max_chars))
+        .collect();
+    hits.sort_unstable();
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    for at in hits {
+        let (start, end) = window(at);
+        if windows.last().is_some_and(|last| start < last.1) {
+            continue;
+        }
+        if windows.len() == MAX_EXCERPTS {
+            break;
+        }
+        windows.push((start, end));
+    }
+    windows
+}
+
+/// v2 의 발췌 창(문서 순서)과, 뒤에 나오지만 어느 창에도 다 담지 못한 낱말(질의 순서의 번호).
+///
+/// 1. **대상 낱말**: 앞 `max_chars` 자 안에 다 보이는 낱말은 뺀다. 앞부분 끝에 걸친 출현은 뒤쪽 출현으로 친다
+///    (낱말 길이 − 1 자 앞부터 찾고, 그 창은 낱말 첫 글자부터 시작해 낱말을 다 보인다).
+/// 2. **순서**: 뒤쪽 출현이 적은 낱말부터, 같으면 질의 순서. 질의에 같은 낱말이 또 있으면 한 번만 본다.
+/// 3. **낱말마다** 출현을 앞에서부터 본다. (가) 이미 고른 창 안에 다 들어 있으면 그 낱말은 보인다. (나) 그 출현의
+///    창이 어느 창과도 겹치지 않으면 고른다. (다) 겹치면, 겹치는 창의 끝(앞쪽 창)이나 시작(뒤쪽 창)까지 줄여도
+///    낱말이 다 남을 때 줄인 창을 고른다. (라) 셋 다 아니면 다음 출현을 본다. 창이 [`MAX_EXCERPTS`] 개가 되면 멈춘다.
+/// 4. 남은 자리는 v1 처럼 문서 순서로, 고른 창 어느 것과도 겹치지 않는 출현의 창으로 채운다.
+///
+/// v1·첫 v2 는 낱말의 자리가 앞서 고른 창과 겹치기만 하면 건너뛰고, 앞부분에 이미 보이는 낱말에도 자리를 줘서,
+/// 뒤에 다른 자리가 있는 낱말도 빠질 수 있었다(PR #10 리뷰).
+fn v2_windows(
+    folded: &[char],
+    words: &[Vec<char>],
+    max_chars: usize,
+) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let total = folded.len();
+    let mut distinct: Vec<usize> = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        if !distinct.iter().any(|&j| words[j] == *word) {
+            distinct.push(i);
+        }
+    }
+    let positions: Vec<Vec<usize>> = words
+        .iter()
+        .map(|word| find(folded, word, max_chars.saturating_sub(word.len() - 1)))
+        .collect();
+    let in_head: Vec<bool> = words
+        .iter()
+        .map(|word| !find(&folded[..max_chars], word, 0).is_empty())
+        .collect();
+    // 걸친 출현(at < max_chars)의 창은 낱말 첫 글자부터다. 그 밖은 v1 과 같다.
+    let window = |at: usize| {
+        (
+            at.saturating_sub(EXCERPT_RADIUS).max(max_chars).min(at),
+            (at + EXCERPT_RADIUS).min(total),
+        )
+    };
+    let shows = |windows: &[(usize, usize)], at: usize, len: usize| {
+        windows.iter().any(|&(s, e)| s <= at && at + len <= e)
+    };
+    let overlaps = |windows: &[(usize, usize)], (start, end): (usize, usize)| {
+        windows.iter().any(|&(s, e)| start < e && s < end)
+    };
+    let mut targets: Vec<usize> = distinct
+        .iter()
+        .copied()
+        .filter(|&i| !in_head[i] && !positions[i].is_empty())
+        .collect();
+    // 안정 정렬이라 출현 수가 같으면 질의 순서 그대로다.
+    targets.sort_by_key(|&i| positions[i].len());
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    for &i in &targets {
+        if windows.len() == MAX_EXCERPTS {
+            break;
+        }
+        let len = words[i].len();
+        for &at in &positions[i] {
+            if shows(&windows, at, len) {
+                break;
+            }
+            let (start, end) = window(at);
+            if !overlaps(&windows, (start, end)) {
+                windows.push((start, end));
+                break;
+            }
+            let (mut s, mut e) = (start, end);
+            for &(ws, we) in windows.iter().filter(|&&(ws, we)| start < we && ws < end) {
+                if ws <= at {
+                    s = s.max(we);
+                } else {
+                    e = e.min(ws);
+                }
+            }
+            if s <= at && at + len <= e {
+                windows.push((s, e));
+                break;
+            }
+        }
+    }
+    let mut hits: Vec<usize> = positions.iter().flatten().copied().collect();
+    hits.sort_unstable();
+    for at in hits {
+        if windows.len() == MAX_EXCERPTS {
+            break;
+        }
+        let candidate = window(at);
+        if !overlaps(&windows, candidate) {
+            windows.push(candidate);
+        }
+    }
+    windows.sort_unstable();
+    let missed = distinct
+        .into_iter()
+        .filter(|&i| {
+            !in_head[i]
+                && !positions[i].is_empty()
+                && !positions[i]
+                    .iter()
+                    .any(|&at| shows(&windows, at, words[i].len()))
+        })
+        .collect();
+    (windows, missed)
 }
 
 /// `out_dir` 에 `pool.tsv`(qid\tdocid, 섞인 순서)와 질의별 `<qid>.md` 를 쓴다. 긴 본문은 `rule` 로 발췌한다.
@@ -386,19 +497,134 @@ mod tests {
     }
 
     #[test]
-    fn v2_matches_v1_when_every_word_is_already_shown() {
-        // 낱말마다 첫 자리가 문서 순서 앞 세 자리 안에 있으면 두 규칙의 발췌 자리는 같다(문구만 다르다).
+    fn v2_matches_v1_for_a_single_word() {
+        // 질의 낱말이 하나면 v2 도 그 첫 자리부터 문서 순서로 고르므로 발췌 자리가 v1 과 같다(문구만 다르다).
+        // 낱말이 여럿이면 v2 는 뒤쪽 출현이 적은 낱말을 먼저 보이므로 첫 창의 중심이 달라질 수 있다.
         let gap = "가".repeat(1000);
         let text =
             format!("머리말머리말머리말머{gap}Notion 설정{gap}notion{gap}NOTION{gap}notion 끝");
-        let v1 = render(&text, "notion 설정", 10, Excerpt::V1);
-        let v2 = render(&text, "notion 설정", 10, Excerpt::V2);
+        let v1 = render(&text, "notion", 10, Excerpt::V1);
+        let v2 = render(&text, "notion", 10, Excerpt::V2);
         assert_eq!(
             v1.replace("질의 낱말이 나오는 곳", "질의 어절이 그대로 나오는 곳"),
             v2
         );
         assert_eq!(Excerpt::V1.label(), "v1");
         assert_eq!(Excerpt::V2.label(), "v2");
+    }
+
+    /// `len` 자 채움 글("가")의 정한 자리(문자 번호)에 낱말을 둔다.
+    fn placed(len: usize, words: &[(usize, &str)]) -> String {
+        let mut chars = vec!['가'; len];
+        for (at, word) in words {
+            for (k, c) in word.chars().enumerate() {
+                chars[at + k] = c;
+            }
+        }
+        chars.into_iter().collect()
+    }
+
+    const MISSED: &str = "뒤에 나오지만 발췌에 담지 못한 질의 어절";
+
+    #[test]
+    fn v2_shrinks_a_window_instead_of_dropping_a_word_whose_place_overlaps() {
+        // PR #10 리뷰(Opus) 반례: 베타의 첫 자리(1500)가 알파 첫 자리(1000)의 창 바로 밖이라 창끼리 겹친다.
+        // 첫 v2 는 알파 창만 셋 보이고 베타(9000자째도)를 하나도 보이지 못했다.
+        let text = placed(
+            10_000,
+            &[
+                (1000, "알파"),
+                (3000, "알파"),
+                (5000, "알파"),
+                (7000, "알파"),
+                (1500, "베타"),
+                (9000, "베타"),
+            ],
+        );
+        let v2 = render(&text, "알파 베타", 10, Excerpt::V2);
+        // 베타(출현 2)가 먼저 [1100, 1900) 을 받고, 알파 1000자째의 창은 그 시작까지 줄여 [600, 1100) 이 된다.
+        // 남은 한 자리는 문서 순서로 알파 3000자째다.
+        for start in [600, 1100, 2600] {
+            assert!(v2.contains(&format!("[… {start}자째부터 …]")), "{start}");
+        }
+        assert_eq!(v2.matches("[… ").count(), 3);
+        assert!(v2.contains("베타") && v2.contains("알파"));
+        assert!(!v2.contains(MISSED));
+        // v1 은 베타를 보이지 못한다(파일럿 재현을 위해 그대로 둔다).
+        assert!(!render(&text, "알파 베타", 10, Excerpt::V1).contains("베타"));
+        // Sonnet 반례도 같은 꼴이다: 둘째 낱말의 유일한 자리가 첫 낱말 창 끝에서 100자 뒤.
+        let text = placed(5000, &[(1000, "감마"), (1500, "델타")]);
+        let v2 = render(&text, "감마 델타", 10, Excerpt::V2);
+        assert!(v2.contains("감마") && v2.contains("델타"), "{v2}");
+        assert!(!v2.contains(MISSED));
+    }
+
+    #[test]
+    fn v2_gives_no_place_to_a_word_already_shown_in_the_head() {
+        // PR #10 리뷰(Opus) 반례: 머리는 앞부분에 이미 보인다. 첫 v2 는 머리·하나·두울 에 자리를 주고 세엣을 뺐다.
+        let text = placed(
+            10_000,
+            &[
+                (0, "머리"),
+                (1000, "머리"),
+                (3000, "하나"),
+                (5000, "두울"),
+                (7000, "세엣"),
+            ],
+        );
+        let v2 = render(&text, "머리 하나 두울 세엣", 10, Excerpt::V2);
+        for word in ["하나", "두울", "세엣"] {
+            assert!(v2.contains(word), "{word}");
+        }
+        assert!(
+            !v2.contains("[… 600자째부터 …]"),
+            "머리 1000자째는 고르지 않는다"
+        );
+        assert!(!v2.contains(MISSED));
+    }
+
+    #[test]
+    fn v2_prefers_rare_words_and_names_the_words_it_could_not_show() {
+        // PR #10 리뷰(Sonnet) 반례: 낱말 넷, 셋째까지는 질의 순서로 자리를 받아 델타(유일한 자리)가 빠졌다.
+        // 이제는 뒤쪽 출현이 적은 낱말(베타·감마·델타)이 먼저다. 자리가 셋이라 알파는 담지 못하고 머리말에 적는다.
+        let text = placed(
+            10_000,
+            &[
+                (1000, "알파"),
+                (2000, "알파"),
+                (3000, "알파"),
+                (5000, "베타"),
+                (7000, "감마"),
+                (9000, "델타"),
+            ],
+        );
+        let v2 = render(&text, "알파 베타 감마 델타", 10, Excerpt::V2);
+        for word in ["베타", "감마", "델타"] {
+            assert!(v2.contains(word), "{word}");
+        }
+        assert!(v2.contains(&format!("3군데의 발췌다 · {MISSED}: 알파)")));
+        // 같은 낱말이 질의에 두 번 있어도 한 번만 센다.
+        let twice = render(&text, "알파 베타 감마 델타 알파", 10, Excerpt::V2);
+        assert!(twice.contains(&format!("{MISSED}: 알파)")));
+        // 결정적이다.
+        assert_eq!(v2, render(&text, "알파 베타 감마 델타", 10, Excerpt::V2));
+        // v1 은 담지 못한 낱말을 적지 않는다(문구를 바꾸지 않는다).
+        assert!(!render(&text, "알파 베타 감마 델타", 10, Excerpt::V1).contains(MISSED));
+    }
+
+    #[test]
+    fn v2_counts_a_word_cut_by_the_head_as_a_later_place() {
+        // 앞 10자 끝에 "알파"가 걸쳐 있다(9–10자째). v1 은 10자째부터 찾아 못 찾는다.
+        let text = placed(2000, &[(9, "알파")]);
+        let v1 = render(&text, "알파", 10, Excerpt::V1);
+        assert!(v1.contains("그 뒤에는 질의 낱말이 없다"));
+        // v2 는 9자째부터 찾고, 그 창은 낱말 첫 글자부터라 낱말을 다 보인다.
+        let v2 = render(&text, "알파", 10, Excerpt::V2);
+        assert!(v2.contains("[… 9자째부터 …]\n알파가"), "{v2}");
+        assert!(!v2.contains(MISSED));
+        // 앞부분 안에 다 든 낱말은 뒤쪽 출현이 아니다.
+        let head = placed(2000, &[(8, "알파")]);
+        assert!(render(&head, "알파", 10, Excerpt::V2).contains("찾지 못했다"));
     }
 
     #[test]
