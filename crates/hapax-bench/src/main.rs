@@ -83,6 +83,17 @@ enum Command {
         #[arg(long)]
         keep_punct: bool,
     },
+    /// 글을 팔의 분석기로 돌려 색인 단어를 한 줄에 하나씩 보인다(디버깅용)
+    Analyze {
+        #[arg(long, value_enum)]
+        arm: Arm,
+        /// M 팔에서 구두점·기호로 시작하는 토큰을 남긴다
+        #[arg(long)]
+        keep_punct: bool,
+        /// 분석할 글(여러 개면 줄마다 따로)
+        #[arg(required = true)]
+        text: Vec<String>,
+    },
     /// 분석기만 돌려 질의당 단어 수를 본다(색인 불필요)
     QueryStats {
         #[arg(long, value_enum)]
@@ -302,6 +313,17 @@ fn main() -> Result<()> {
                 out.display()
             );
             println!("{}", serde_json::to_string(&stats)?);
+        }
+        Command::Analyze {
+            arm,
+            keep_punct,
+            text,
+        } => {
+            let morph = morph_for(arm, keep_punct)?;
+            for line in &text {
+                let terms = baseline::query_terms(arm, morph.as_ref(), line)?;
+                println!("{line}\t{}", terms.join(" | "));
+            }
         }
         Command::QueryStats { split } => {
             let topics = miracl::read_topics(&data, split)?;
