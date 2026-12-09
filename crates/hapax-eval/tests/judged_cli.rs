@@ -168,6 +168,10 @@ fn one_sided_pending_is_named_before_packets() {
         );
         assert!(error.contains("마저 판정하라"), "{error}");
         assert!(!error.contains("판정 조건이 다르다"), "{error}");
+        assert!(
+            !error.contains("그 전에"),
+            "묶음·조건이 같으면 덧붙이지 않는다: {error}"
+        );
         // --allow-pending 이어도 쌍이 어긋나면 멈춘다. 그때도 pending 과 처방을 말하고, 진행한다고 쓰지 않는다.
         let args = [
             "--judged",
@@ -233,5 +237,65 @@ fn bare_qrels_are_compared_by_bytes() {
     ]);
     assert!(ok.status.success(), "{}", text(&ok.stderr));
     assert!(text(&ok.stdout).starts_with("쌍 2 · 갈린 쌍 1"));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn pending_stop_also_names_condition_and_packet_differences() {
+    let root = std::env::temp_dir().join(format!("hapax-eval-before-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let path = |p: PathBuf| p.to_str().unwrap().to_owned();
+    let patch = |dir: &PathBuf, edit: &dyn Fn(&mut serde_json::Value)| {
+        let at = dir.join("summary.json");
+        let mut summary: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&at).unwrap()).unwrap();
+        edit(&mut summary);
+        fs::write(&at, summary.to_string()).unwrap();
+    };
+    // PR #12 재확인(rc) 반례: A 는 다 판정했다. B 는 다른 풀의 폴더를 잘못 고른 꼴이다(묶음 sha·CLI 판이 다르고
+    // pending 2). pending 만 말하면 B 의 묶음으로 남은 질의를 판정한 뒤에야 묶음 오류를 만난다.
+    let a = path(folder(&root, "a", "opus", "q1 0 a 2\n", 0));
+    let b = folder(&root, "b", "haiku", "q1 0 a 1\n", 2);
+    patch(&b, &|summary| {
+        summary["pool_tsv_sha256"] = "other".into();
+        summary["cli_versions"] = serde_json::json!(["1.1"]);
+    });
+    let b = path(b);
+    for (command, out) in [("disagree", "split.tsv"), ("median", "merged.qrels")] {
+        let out = path(root.join(out));
+        let stopped = eval(&[command, "--judged", &a, "--judged", &b, "--out", &out]);
+        assert!(!stopped.status.success());
+        let error = text(&stopped.stderr);
+        assert!(
+            error.contains("pending: A 0 · B 2") && error.contains("마저 판정하라"),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                "그 전에: A·B 의 판정 조건이 다르다 — CLI 판: A 1.0 · B 1.1 / 묶음(pool.json·pool.tsv sha256)이 다르다"
+            ),
+            "{error}"
+        );
+        assert!(!Path::new(&out).exists());
+    }
+    // 셋째 판정도: A·B 는 맞고 C 가 덜 판정했으며 CLI 판이 다르고 like 기록이 없다.
+    let fine = path(folder(&root, "fine", "haiku", "q1 0 a 1\n", 0));
+    let c = folder(&root, "c", "fable", "q1 0 a 0\n", 1);
+    patch(&c, &|summary| {
+        summary["pool_json_sha256"] = "cj".into();
+        summary["cli_versions"] = serde_json::json!(["1.1"]);
+    });
+    let c = path(c);
+    let merged = path(root.join("merged.qrels"));
+    let args = [
+        "median", "--judged", &a, "--judged", &fine, "--judged", &c, "--out", &merged,
+    ];
+    let stopped = eval(&args);
+    assert!(!stopped.status.success());
+    let error = text(&stopped.stderr);
+    assert!(error.contains("pending: A 0 · B 0 · C 1"), "{error}");
+    assert!(error.contains("그 전에: 셋째 판정의 조건이 A 와 맞지 않는다 — CLI 판: A 1.0 · C 1.1 / 셋째 묶음에 like 기록이 없다"), "{error}");
+    assert!(!error.contains("A·B 의 판정 조건이 다르다"), "{error}");
+    assert!(!Path::new(&merged).exists());
     fs::remove_dir_all(&root).unwrap();
 }

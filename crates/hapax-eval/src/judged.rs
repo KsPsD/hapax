@@ -243,6 +243,10 @@ pub fn check_two_judges(a: &Judged, b: &Judged, roles: (&str, &str)) -> Result<(
 /// 덜 판정한 질의(`pending`)가 있는 폴더를 본다. 모두 0 이면 `None`. 하나라도 있으면 `allow` 가 아닐 때 멈추고,
 /// `allow` 면 폴더별 수(`A 1 · B 0`)를 돌려준다. 같은 질의를 A·B 모두 덜 판정했으면 쌍 집합이 같아 그 질의가 조용히
 /// 평가에서 빠진다(PR #10 재확인, PR #4 의 실패 꼴). `--qrels` 로 받은 입력(조건 없음)은 세지 않는다.
+///
+/// 멈출 때 A·B(·C)의 조건·묶음 차이([`packet_differences`]·[`third_differences`], 질의별 지문은 빼고)가 있으면 `그
+/// 전에:` 로 함께 적는다. 이 검사가 묶음 검사보다 앞이라, 다른 묶음(또는 다른 CLI 판)의 폴더를 잘못 골랐을 때
+/// "마저 판정하라"만 보고 그 묶음대로 판정을 돌린 뒤에야 묶음 오류를 만나지 않게(PR #12 재확인).
 pub fn check_pending(inputs: &[Judged], allow: bool) -> Result<Option<String>> {
     let counts: Vec<(&str, usize)> = inputs
         .iter()
@@ -257,22 +261,57 @@ pub fn check_pending(inputs: &[Judged], allow: bool) -> Result<Option<String>> {
         .map(|(role, pending)| format!("{role} {pending}"))
         .collect::<Vec<_>>()
         .join(" · ");
-    ensure!(
-        allow,
+    if allow {
+        return Ok(Some(list));
+    }
+    let condition = |i: usize| inputs.get(i).and_then(|input| input.condition.as_ref());
+    let mut found = Vec::new();
+    if let (Some(a), Some(b)) = (condition(0), condition(1)) {
+        let differences = packet_differences(a, b);
+        if !differences.is_empty() {
+            found.push(format!(
+                "A·B 의 판정 조건이 다르다 — {}",
+                differences.join(" / ")
+            ));
+        }
+        if let Some(c) = condition(2) {
+            let differences = third_differences(a, c);
+            if !differences.is_empty() {
+                found.push(format!(
+                    "셋째 판정의 조건이 A 와 맞지 않는다 — {}",
+                    differences.join(" / ")
+                ));
+            }
+        }
+    }
+    let before = if found.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " 그 전에: {}. 폴더를 잘못 골랐으면 마저 판정해도 합칠 수 없다.",
+            found.join("; ")
+        )
+    };
+    bail!(
         "덜 판정한 질의가 있다(pending: {list}) — 그 질의는 합친 판정에서 빠진다. 같은 judge 명령을 다시 돌려 \
-         마저 판정하라(판정한 질의는 건너뛴다). 일부만 합치려면 --allow-pending"
-    );
-    Ok(Some(list))
+         마저 판정하라(판정한 질의는 건너뛴다).{before} 일부만 합치려면 --allow-pending"
+    )
+}
+
+/// A·B 의 조건 칸([`common_differences`])과 묶음(`pool.json`·`pool.tsv` sha256) 가운데 다른 것. 질의별 지문은 뺀다.
+fn packet_differences(a: &Condition, b: &Condition) -> Vec<String> {
+    let mut problems = common_differences(a, b, "A", "B");
+    if a.pool_json_sha256 != b.pool_json_sha256 || a.pool_tsv_sha256 != b.pool_tsv_sha256 {
+        problems.push("묶음(pool.json·pool.tsv sha256)이 다르다".to_owned());
+    }
+    problems
 }
 
 /// A·B 가 같은 묶음을 같은 조건으로 판정했는지 본다. 다른 칸을 모두 말하고 멈춘다. 한쪽에만 있는 질의가 있고 덜
 /// 판정한 쪽이 있으면(`--allow-pending`) 폴더별 `pending` 수와 처방을 붙인다 — 묶음이 아니라 판정이 덜 끝난 것일
 /// 수 있다.
 pub fn check_same_packets(a: &Condition, b: &Condition) -> Result<()> {
-    let mut problems = common_differences(a, b, "A", "B");
-    if a.pool_json_sha256 != b.pool_json_sha256 || a.pool_tsv_sha256 != b.pool_tsv_sha256 {
-        problems.push("묶음(pool.json·pool.tsv sha256)이 다르다".to_owned());
-    }
+    let mut problems = packet_differences(a, b);
     let qids: BTreeSet<&String> = a.prompts.keys().chain(b.prompts.keys()).collect();
     let differing: Vec<&String> = qids
         .into_iter()
@@ -304,6 +343,17 @@ pub fn check_same_packets(a: &Condition, b: &Condition) -> Result<()> {
 /// 셋째 판정(C)이 A 와 같은 조건이고, C 의 묶음이 `pool --like` 로 A 의 묶음을 가리키는지 본다. 묶음 지문은
 /// 견주지 않는다(C 는 갈린 쌍만 든 다른 묶음이다). 다른 칸을 모두 말하고 멈춘다.
 pub fn check_third(a: &Condition, c: &Condition) -> Result<()> {
+    let problems = third_differences(a, c);
+    ensure!(
+        problems.is_empty(),
+        "셋째 판정의 조건이 A 와 맞지 않는다 — {}",
+        problems.join(" / ")
+    );
+    Ok(())
+}
+
+/// 셋째 판정(C)의 조건 칸 가운데 A 와 다른 것과, C 의 묶음 `like` 가 A 의 묶음을 가리키지 않는 것.
+fn third_differences(a: &Condition, c: &Condition) -> Vec<String> {
     let mut problems = common_differences(a, c, "A", "C");
     let first = a.pool_json_sha256.as_ref().map(|json| Packets {
         pool_json_sha256: json.clone(),
@@ -322,12 +372,7 @@ pub fn check_third(a: &Condition, c: &Condition) -> Result<()> {
         ),
         _ => {}
     }
-    ensure!(
-        problems.is_empty(),
-        "셋째 판정의 조건이 A 와 맞지 않는다 — {}",
-        problems.join(" / ")
-    );
-    Ok(())
+    problems
 }
 
 #[cfg(test)]
