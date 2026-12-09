@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
-//! hapax index  --corpus <이름> [--arm ws|m] [--full]
+//! hapax index  --corpus <이름> [--arm ws|m] [--full] [--json]
 //! hapax status --corpus <이름> [--json]
 //! ```
 
@@ -68,7 +68,8 @@ enum Command {
         #[arg(long, hide = true)]
         timings: bool,
     },
-    /// 무조건 색인 파일을 다시 쓴다. 이전 색인을 쓸 수 있으면 바뀐 문서만 분석해 병합한다(바이트는 전체 재색인과 같다).
+    /// 무조건 색인 파일을 다시 쓴다. 이전 색인을 쓸 수 있으면 모든 파일을 읽어 내용(sha256)이 바뀐 문서만 분석해
+    /// 병합한다(바이트는 전체 재색인과 같다).
     Index {
         #[arg(long)]
         corpus: String,
@@ -173,6 +174,14 @@ fn run() -> Result<()> {
                 },
                 &mut timings,
             )?;
+            if found.stale_same_stat > 0 {
+                eprintln!(
+                    "hapax: hit {}개는 색인 뒤 내용이 바뀌었는데(stale) 크기·mtime 은 색인 때와 같다. 질의마다 하는 확인은 크기·mtime 만 보므로 auto 재색인으로는 고쳐지지 않는다 — `hapax index --corpus {} --arm {}` 가 모든 파일을 읽어 고친다",
+                    found.stale_same_stat,
+                    corpus.name,
+                    arm.name()
+                );
+            }
             let response = Response {
                 corpus: corpus.name.clone(),
                 snapshot: prepared.manifest.snapshot().to_owned(),

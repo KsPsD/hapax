@@ -12,10 +12,15 @@
 //! # 재색인: 병합과 전체
 //!
 //! 이전 색인을 쓸 수 있으면(짝·분석 fingerprint·설정·읽기 규칙 판·manifest 형식이 같다) **병합**한다([`merge`]).
-//! 바뀐 후보(stat 이 다르거나 새 파일)만 읽고, 내용이 바뀐 문서만 분석해 이전 색인과 합친다(`hapax_core::index::
-//! Builder::with_base`). 그 밖에는 **전체 재색인**한다. 병합한 색인의 바이트는 같은 폴더를 전체 재색인한 바이트와
-//! 같다(불변조건 I1). 그래서 어느 쪽을 골랐는지는 시간에만 영향이 있다. 병합이 실패하면(이전 색인이 깨졌다 등)
-//! 같은 잠금 아래서 전체 재색인으로 넘어간다.
+//! 내용이 바뀐 문서만 분석해 이전 색인과 합친다(`hapax_core::index::Builder::with_base`). 그 밖에는 **전체
+//! 재색인**한다. 어떤 후보를 읽는지는 부른 쪽이 정한다([`Reuse`]).
+//!
+//! - `auto` 재색인: 크기·mtime 이 바뀐 후보와 새 후보만 읽는다.
+//! - `hapax index`: 모든 후보를 읽어 원본 sha256 으로 견준다.
+//!
+//! 병합한 색인의 바이트는 같은 폴더를 전체 재색인한 바이트와 같다(불변조건 I1). `auto` 병합은 크기·mtime 이 같은
+//! 파일의 내용·읽기 가능 여부도 같다고 본다(신선도 판정과 같은 가정). `hapax index` 병합은 이 가정 없이 같다. 병합이
+//! 실패하면(이전 색인이 깨졌다 등) 같은 잠금 아래서 전체 재색인으로 넘어간다.
 //! - `never`: 옛 색인으로 검색하되 낡은 정도(추가·변경·삭제, 건너뛴 폴더·이름 수 변화)를 응답에 싣는다. 옛 색인을
 //!   쓸 수 없으면 오류다: 없다, 짝이 깨졌다, 분석이나 읽기 규칙 판이 바뀌었다, 설정이 바뀌었다. 앞의 넷은 그 색인의
 //!   hit 를 지금 파일과 대응할 수 없어서고, 설정은 지금 제외 규칙이 옛 색인에 효력이 없어서다.
@@ -162,12 +167,15 @@ pub struct BuildReport {
     pub analyzed: usize,
     /// 걸어 본 `.md` 후보 수(제외된 것 포함).
     pub files: usize,
+    /// 이번에 읽은 후보 수. 전체 재색인과 `hapax index` 병합은 제외 폴더 밖의 모든 후보, `auto` 병합은 크기·mtime 이
+    /// 바뀌었거나 새로 생겼거나 이전에 색인되지 않았던 후보다.
+    pub read_files: usize,
     pub counts: Counts,
     pub index_bytes: u64,
     pub manifest_bytes: u64,
     pub threads: usize,
     pub walk_ms: f64,
-    /// 파일 읽기·sha256·비밀 줄 판정(병합이면 바뀐 후보와 색인되지 않았던 후보만)
+    /// 파일 읽기·sha256·비밀 줄 판정(`read_files` 개. 병합이면 원본 sha256 이 같은 후보는 비밀 줄 판정을 하지 않는다)
     pub read_ms: f64,
     /// 이전 색인 열기(체크섬 확인 포함, 병합만)
     pub open_ms: f64,
@@ -493,8 +501,10 @@ pub fn default_threads() -> usize {
         .min(8)
 }
 
-/// 명시적 재색인: 배타 잠금을 잡고 무조건 색인 파일을 다시 쓴다. 이전 색인을 쓸 수 있으면 병합하고, `full` 이거나
-/// 쓸 수 없으면 전체 재색인한다. 어느 쪽이든 바이트는 같다(I1).
+/// 명시적 재색인: 배타 잠금을 잡고 무조건 색인 파일을 다시 쓴다. 이전 색인을 쓸 수 있으면 **내용 기준으로**
+/// 병합하고([`Reuse::Content`]: 모든 후보를 읽어 원본 sha256 으로 견준다), `full` 이거나 쓸 수 없으면 전체
+/// 재색인한다. 어느 쪽이든 바이트는 같은 폴더의 전체 재색인과 같다(I1, stat 과 무관하다). 그래서 크기·mtime 에
+/// 드러나지 않아 `auto` 가 놓친 변경도 이 명령이 고친다.
 pub fn index(
     corpus: &Corpus,
     analyzer: &Analyzer,
@@ -517,7 +527,7 @@ pub fn index(
             inspect(corpus, analyzer.arm(), analysis, &walked.scan)
         };
         let base = loaded.as_ref().filter(|_| check.usable());
-        let reuse = if full { Reuse::Nothing } else { Reuse::Stat };
+        let reuse = if full { Reuse::Nothing } else { Reuse::Content };
         reindex(corpus, analyzer, analysis, threads, walked, base, reuse)
     })();
     lock.unlock()?;
@@ -622,9 +632,12 @@ impl Counts {
 enum Reuse {
     /// 전체 재색인: 이전 색인을 쓰지 않는다. 모든 후보를 읽어 분석한다.
     Nothing,
-    /// 병합: 이전에 색인됐고 (크기, mtime)이 같은 후보는 읽지 않고 이전 문서를 쓴다(신선도 판정과 같은 가정). 그 밖은
-    /// 읽어서 원본 sha256 이 이전과 같으면 이전 문서를 쓴다.
+    /// `auto` 병합: 이전에 색인됐고 (크기, mtime)이 같은 후보는 읽지 않고 이전 문서를 쓴다(신선도 판정과 같은 가정).
+    /// 그 밖은 읽어서 원본 sha256 이 이전과 같으면 이전 문서를 쓴다.
     Stat,
+    /// `hapax index` 병합: stat 을 믿지 않고 모든 후보를 읽는다. 원본 sha256 이 이전과 같으면 이전 문서를 쓴다. 그래서
+    /// 크기·mtime 에 드러나지 않는 변경(같은 크기로 고치고 mtime 을 되돌림, 읽기 권한 변경)도 전체 재색인과 같이 반영한다.
+    Content,
 }
 
 /// 후보 하나의 판정.
@@ -637,7 +650,7 @@ enum Verdict<'m> {
     Read(Read),
 }
 
-/// 후보 하나를 판정한다. **전체 재색인과 병합이 모두 이 함수를 거친다**(읽기 규칙을 바꾸면 여기만 고친다).
+/// 후보 하나를 판정한다. **전체 재색인과 두 병합이 모두 이 함수를 거친다**(읽기 규칙을 바꾸면 여기만 고친다).
 ///
 /// 순서는 [`hapax_core::corpus::read`] 와 같다: 제외 폴더 → 읽기(루트 안의 정규 파일만, [`Root::read`]) → UTF-8 →
 /// 비밀 줄·내용 제외. 병합은 읽기 앞뒤에서 이전 문서를 다시 쓸 수 있는지 본다([`Reuse`]).
@@ -648,13 +661,16 @@ enum Verdict<'m> {
 /// - 원본 sha256 이 이전과 같으면 색인 글도 같다(경로·설정·읽기 규칙 판이 같을 때만 병합하므로). 그래서 비밀 줄
 ///   판정 없이 이전 문서를 쓴다.
 /// - 읽지 못하면 이전에 색인됐어도 전체 재색인처럼 읽기 실패로 센다. `Stat` 은 stat 이 같은 후보를 읽지 않으므로 이
-///   경우를 모른다.
+///   경우를 모른다(README "한계").
+///
+/// `read` 에 읽은 후보 수를 더한다.
 fn judge<'m>(
     root: &mut Root,
     filter: &Filter,
     file: &Current,
     before: Option<&'m FileEntry>,
     reuse: Reuse,
+    read: &mut usize,
 ) -> Verdict<'m> {
     if filter.excluded_by_dir(&file.relative) {
         return Verdict::ExcludedByDir;
@@ -666,6 +682,7 @@ fn judge<'m>(
     {
         return Verdict::Base(before);
     }
+    *read += 1;
     // 걷기 뒤 링크로 바뀐 파일·폴더는 읽지 않는다(읽기 실패로 센다).
     let Ok(bytes) = root.read(&file.relative) else {
         return Verdict::Read(Read::Unreadable);
@@ -688,6 +705,8 @@ struct Plan {
     order: Vec<Result<u32, usize>>,
     /// 새로 분석할 (docid, 색인 글), 최종 열 순서.
     texts: Vec<(String, String)>,
+    /// 읽은 후보 수.
+    read: usize,
 }
 
 /// 걸은 후보마다 [`judge`] 로 판정해 최종 문서 열·manifest 항목·셈을 만든다. `base` 는 다시 쓸 수 있는 이전
@@ -707,12 +726,13 @@ fn plan(corpus: &Corpus, scan: &Scan, base: Option<&Manifest>, reuse: Reuse) -> 
         counts: Counts::of_scan(scan),
         order: Vec::new(),
         texts: Vec::new(),
+        read: 0,
     };
     for file in &scan.files {
         let mut entry = FileEntry::candidate(&file.relative, file.size, file.mtime_ns);
         let doc = u32::try_from(out.order.len()).context("문서가 너무 많다")?;
         let before = known.get(file.relative.as_str()).copied();
-        match judge(&mut root, &filter, file, before, reuse) {
+        match judge(&mut root, &filter, file, before, reuse, &mut out.read) {
             Verdict::ExcludedByDir => out.counts.excluded_by_dir += 1,
             Verdict::Base(before) => {
                 entry.doc = Some(doc);
@@ -783,6 +803,7 @@ fn rebuild(
         files,
         counts,
         texts: docs,
+        read,
         ..
     } = plan(corpus, &walked.scan, None, Reuse::Nothing)?;
     let read_ms = read_start.elapsed().as_secs_f64() * 1e3;
@@ -804,6 +825,7 @@ fn rebuild(
             files,
             counts,
             analyzed,
+            read_files: read,
             walk_ms: walked.walk_ms,
             read_ms,
             open_ms: 0.0,
@@ -812,8 +834,9 @@ fn rebuild(
     )
 }
 
-/// 병합: 바뀐 후보만 읽고 내용이 바뀐 문서만 분석해 이전 색인과 합친다. `base` 는 쓸 수 있는 이전 manifest 다(부르는
-/// 쪽이 [`Check::usable`] 을 확인했다). 최종 문서 열은 전체 재색인과 같은 판정([`judge`])·순서로 정한다.
+/// 병합: 내용이 바뀐 문서만 분석해 이전 색인과 합친다. `base` 는 쓸 수 있는 이전 manifest 다(부르는 쪽이
+/// [`Check::usable`] 을 확인했다). 어떤 후보를 읽는지는 `reuse` 가 정한다([`Reuse::Stat`]·[`Reuse::Content`]).
+/// 최종 문서 열은 전체 재색인과 같은 판정([`judge`])·순서로 정한다.
 #[allow(clippy::too_many_arguments)]
 fn merge(
     corpus: &Corpus,
@@ -833,6 +856,7 @@ fn merge(
         counts,
         order,
         texts,
+        read,
     } = plan(corpus, &walked.scan, Some(old), reuse)?;
     let fingerprint = corpus_fingerprint(&files)?;
     let read_ms = read_start.elapsed().as_secs_f64() * 1e3;
@@ -869,6 +893,7 @@ fn merge(
             files,
             counts,
             analyzed,
+            read_files: read,
             walk_ms: walked.walk_ms,
             read_ms,
             open_ms,
@@ -884,6 +909,7 @@ struct Finished {
     files: Vec<FileEntry>,
     counts: Counts,
     analyzed: usize,
+    read_files: usize,
     walk_ms: f64,
     read_ms: f64,
     open_ms: f64,
@@ -902,6 +928,7 @@ fn finish(
         files,
         counts,
         analyzed,
+        read_files,
         walk_ms,
         read_ms,
         open_ms,
@@ -936,6 +963,7 @@ fn finish(
         docs: stats.docs,
         analyzed,
         files: loaded.manifest.files.len(),
+        read_files,
         counts,
         index_bytes: stats.bytes.total,
         manifest_bytes: file_len(&manifest_path),

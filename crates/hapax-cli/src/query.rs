@@ -10,7 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::guard::Root;
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, mtime_ns};
 use crate::secret;
 use crate::snippet::{self, Terms};
 use crate::timing::Timings;
@@ -152,6 +152,16 @@ pub struct Request<'q> {
 pub struct Found {
     pub hits: Vec<HitOut>,
     pub filtered: usize,
+    /// `stale` 인 hit 가운데 지금 파일의 (크기, mtime)이 manifest 와 같은 것의 수. 말뭉치 수준 확인(stat)으로는 보이지
+    /// 않는 변경(크기·mtime 을 보존한 쓰기, 읽기 권한 변경)이라 `auto` 재색인으로는 고쳐지지 않는다. 응답 JSON 에는 싣지
+    /// 않고 stderr 안내에만 쓴다.
+    pub stale_same_stat: usize,
+}
+
+/// 루트 아래 `relative` 가 지금 정규 파일이고 그 (크기, mtime)이 `(size, mtime)` 과 같은가(stat 만 한다).
+fn same_stat(root: &std::path::Path, relative: &str, size: u64, mtime: i64) -> bool {
+    std::fs::symlink_metadata(root.join(relative))
+        .is_ok_and(|m| m.file_type().is_file() && m.len() == size && mtime_ns(&m) == mtime)
 }
 
 /// 검색해 hit 를 만든다. `index` 와 `manifest` 는 짝이 맞아야 한다(문서 번호 ↔ 파일).
@@ -192,6 +202,7 @@ pub fn search(
     let mut root = Root::new(&manifest.root).ok();
     let mut out = Vec::with_capacity(hits.len());
     let mut filtered = 0;
+    let mut stale_same_stat = 0;
     for hit in hits {
         let entry = &manifest.files[doc_files[hit.doc as usize]];
         let id = index.external_id(hit.doc)?;
@@ -217,6 +228,9 @@ pub fn search(
             (Some(bytes), Some(expected)) => hex(&Sha256::digest(bytes)) != *expected,
             _ => true,
         };
+        if stale && same_stat(&manifest.root, &entry.path, entry.size, entry.mtime_ns) {
+            stale_same_stat += 1;
+        }
         let title = secret::title(std::path::Path::new(&entry.path));
         let snippet = match bytes.as_deref().map(std::str::from_utf8) {
             Some(Ok(text)) => snippet::make(text, &title, analyzer, &snippet_terms)
@@ -244,6 +258,7 @@ pub fn search(
     Ok(Found {
         hits: out,
         filtered,
+        stale_same_stat,
     })
 }
 

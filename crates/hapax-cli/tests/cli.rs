@@ -1703,3 +1703,91 @@ fn broken_base_falls_back_to_a_full_rebuild() {
     assert_eq!(report["kind"], "full");
     assert!(report["fallback"].as_str().unwrap().contains("체크섬"));
 }
+
+/// 리뷰 재현(E1·E2): 크기·mtime 에 드러나지 않는 변경 — 같은 길이로 고치고 mtime 을 되돌린 파일, 읽기 권한을 없앤
+/// 파일 — 은 `auto` 병합이 읽지 않아 놓친다. 그 hit 는 stale 이고 stderr 가 `hapax index` 를 안내한다. `hapax index` 는
+/// 모든 파일을 읽어 내용으로 견주므로 `--full` 과 같은 바이트·manifest 를 만든다(두 arm).
+#[cfg(unix)]
+#[test]
+fn index_merges_by_content_even_when_stat_hides_the_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    basic(&f);
+    f.config(&["a/b/"], &[]);
+    f.write("same.md", "rust alpha\n");
+    f.write("locked.md", "rust 잠긴 파일\n");
+    for arm in ["ws", "m"] {
+        f.index(arm);
+    }
+    // E2: 같은 길이로 고치고 mtime 을 되돌린다.
+    let same = f.root.join("same.md");
+    let mtime = fs::metadata(&same).unwrap().modified().unwrap();
+    f.write("same.md", "rust omega\n");
+    set_mtime(&same, mtime);
+    // E1: 바뀌지 않은 파일의 읽기 권한을 없앤다(mtime 은 그대로다). root 로 돌면 권한이 막지 않는다.
+    let locked = f.root.join("locked.md");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked = fs::read(&locked).is_err();
+    // 다른 파일 하나를 고쳐 auto 가 병합하게 한다.
+    f.write("rust.md", "# Rust\n\n고친 rust 파일\n");
+    for arm in ["ws", "m"] {
+        let out = f.ok(&["search", "omega", "--corpus", "t", "--json", "--arm", arm]);
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["refresh_kind"], "merge", "{arm}");
+        assert!(
+            paths(&r).is_empty(),
+            "{arm}: auto 는 stat 이 같은 파일을 읽지 않는다"
+        );
+        let out = f.ok(&["search", "alpha", "--corpus", "t", "--json", "--arm", arm]);
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let hit = r["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["path"].as_str().unwrap().ends_with("/same.md"))
+            .unwrap();
+        assert_eq!(hit["stale"], true, "{arm}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|l| l.contains(&format!("`hapax index --corpus t --arm {arm}`")))
+                .count(),
+            1,
+            "{arm}: 응답당 한 줄 — {stderr}"
+        );
+
+        let out = f.ok(&["index", "--corpus", "t", "--arm", arm, "--json"]);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["kind"], "merge", "{arm}");
+        assert_eq!(
+            report["analyzed"], 1,
+            "{arm}: 내용이 바뀐 same.md 만 분석한다"
+        );
+        assert_eq!(
+            report["read_files"].as_u64().unwrap() + 1,
+            report["files"].as_u64().unwrap(),
+            "{arm}: 제외 폴더(a/b/deep.md) 밖의 모든 후보를 읽는다"
+        );
+        assert_eq!(
+            report["counts"]["skipped_unreadable"],
+            usize::from(blocked),
+            "{arm}"
+        );
+        assert_same_as_full(&f, arm, "stat 에 드러나지 않는 변경");
+        let out = f.ok(&["search", "omega", "--corpus", "t", "--json", "--arm", arm]);
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(paths(&r).len(), 1, "{arm}");
+        assert_eq!(r["hits"][0]["stale"], false, "{arm}");
+        assert!(out.stderr.is_empty(), "{arm}");
+    }
+    // 바뀐 것이 없어도 `hapax index` 는 모두 읽고, 분석은 하지 않는다.
+    let out = f.ok(&["index", "--corpus", "t", "--json"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (report["kind"].clone(), report["analyzed"].clone()),
+        ("merge".into(), 0.into())
+    );
+    assert_same_as_full(&f, "ws", "바뀐 것 없음");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+}
