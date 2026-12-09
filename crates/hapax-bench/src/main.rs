@@ -559,7 +559,7 @@ enum Command {
         depth: usize,
         #[arg(long, default_value_t = 100)]
         k: usize,
-        /// 다른 질의 파일(sha256·질의 수)로 만든 run 도 합친다
+        /// 다른 질의 파일(sha256·질의 수)로 만든 run 도 합친다. 그렇게 합친 run 은 `pool` 에 넣지 못한다(질의 파일 대조)
         #[arg(long)]
         allow_ragged: bool,
         /// run 출력(비공개)
@@ -1273,8 +1273,9 @@ fn main() -> Result<()> {
             // run 은 지금 사본으로 만든 것이어야 한다. 사본을 다시 뜬 뒤 옛 run 으로 풀을 만들면
             // 순위는 옛 본문, 판정은 새 본문이 된다.
             // run 바이트가 조건 파일의 run_sha256 과, RRF run 의 구성 sha256 이 같이 넣은 구성 run 과 맞는지도 본다.
+            // run 이 쓴 질의 파일(topics_sha256)이 --topics 와 같은지도 본다(글만 고친 질의 파일은 qid 가 같다).
             let corpus_now = format!("notes:{}", notes.fingerprint);
-            let run_files = arms::pool_run_records(&runs, &corpus_now)?;
+            let run_files = arms::pool_run_records(&runs, &corpus_now, &topics_sha256)?;
             let runs = runs
                 .iter()
                 .map(|path| Run::from_path(path))

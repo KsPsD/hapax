@@ -709,7 +709,12 @@ pub fn notes_fuse(base: &Path, args: &NotesFuseArgs<'_>) -> Result<Value> {
 ///   `notes-search` 의 tantivy run) 지금처럼 받는다.
 /// - RRF 의 구성 run: RRF run 의 `components[]` 마다, 같은 호출에 넘긴 run 가운데 파일 이름이나 조건이 같은 run 이
 ///   있으면 그중 하나는 sha256 이 `components[].sha256` 과 같아야 한다. 그런 run 이 없으면 대조하지 않는다.
-pub fn pool_run_records(runs: &[PathBuf], corpus_now: &str) -> Result<Vec<Value>> {
+/// - 질의 파일: [`check_topics_sha256`].
+pub fn pool_run_records(
+    runs: &[PathBuf],
+    corpus_now: &str,
+    topics_sha256: &str,
+) -> Result<Vec<Value>> {
     let mut records = Vec::with_capacity(runs.len());
     let mut conds = Vec::with_capacity(runs.len());
     for path in runs {
@@ -720,6 +725,7 @@ pub fn pool_run_records(runs: &[PathBuf], corpus_now: &str) -> Result<Vec<Value>
             "{} 는 다른 사본({corpus_of_run})에서 나온 run 이다. 지금 사본은 {corpus_now}",
             path.display()
         );
+        check_topics_sha256(path, &cond, topics_sha256)?;
         let bytes = fs::read(path).with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
         let sha256 = sha256_hex(&bytes);
         check_run_sha256(path, &cond, &sha256)?;
@@ -757,6 +763,42 @@ pub fn pool_run_records(runs: &[PathBuf], corpus_now: &str) -> Result<Vec<Value>
         }
     }
     Ok(records)
+}
+
+/// `pool` 에 넣을 run 이 `pool --topics` 와 같은 질의 파일로 만든 것인지 본다(`topics_sha256` 은 그 파일 바이트의
+/// sha256). 질의 글만 고친 파일은 qid 가 같아서, 이것을 보지 않으면 run 은 옛 글로 찾고 판정자는 새 글을 본다.
+/// - 조건 파일의 `topics_sha256` 이 문자열이면 `topics_sha256` 과 같아야 한다.
+/// - RRF run 은 `components[].topics_sha256` 마다도 견준다. 구성 run 들의 질의 파일이 달라(`notes-fuse --allow-ragged`)
+///   `topics_sha256` 이 null 인 RRF run 은 구성 하나는 반드시 어긋나므로 풀에 넣지 않는다.
+/// - 그 칸이 없는 조건 파일(그 칸을 쓰기 전의 조건 파일, `notes-search` 의 tantivy run)은 지금처럼 받는다.
+fn check_topics_sha256(path: &Path, cond: &Value, topics_sha256: &str) -> Result<()> {
+    let short = |sha: &str| sha.get(..16).unwrap_or(sha).to_owned();
+    if let Some(run_topics) = cond["topics_sha256"].as_str() {
+        ensure!(
+            run_topics == topics_sha256,
+            "{} 는 다른 질의 파일(topics sha256 {})로 만든 run 이다. --topics 는 {} — 판정자가 보는 질의 글과 run 이 \
+             찾은 질의 글이 다를 수 있다. 이 질의 파일로 run 을 다시 만들어라",
+            path.display(),
+            short(run_topics),
+            short(topics_sha256)
+        );
+    }
+    let components = cond.get("components").and_then(Value::as_array);
+    for component in components.into_iter().flatten() {
+        let Some(component_topics) = component["topics_sha256"].as_str() else {
+            continue;
+        };
+        ensure!(
+            component_topics == topics_sha256,
+            "{} 의 구성 run {} 은 다른 질의 파일(topics sha256 {})로 만들었다. --topics 는 {} — 구성 run 을 이 질의 \
+             파일로 다시 만들고 RRF run 도 다시 만들어라",
+            path.display(),
+            component["file"].as_str().unwrap_or("?"),
+            short(component_topics),
+            short(topics_sha256)
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -987,17 +1029,69 @@ mod tests {
         );
         assert_eq!(cond["components"][1]["queries"], 2);
 
-        // pool: 조건 파일의 run_sha256 과 RRF 의 구성 sha256 을 대조한다.
+        // pool: 조건 파일의 run_sha256 과 RRF 의 구성 sha256, run 의 질의 파일과 --topics 를 대조한다.
         let corpus_now = format!("notes:{fingerprint}");
-        let pool_error =
-            |runs: &[PathBuf]| format!("{:#}", pool_run_records(runs, &corpus_now).unwrap_err());
+        let topics_sha = sha256_file(&topics).unwrap();
+        let pool_records = |runs: &[PathBuf]| pool_run_records(runs, &corpus_now, &topics_sha);
+        let pool_error = |runs: &[PathBuf]| format!("{:#}", pool_records(runs).unwrap_err());
         let all = [outs[0].clone(), outs[1].clone(), fused.clone()];
-        let records = pool_run_records(&all, &corpus_now).unwrap();
+        let records = pool_records(&all).unwrap();
         assert_eq!(records.len(), 3);
         assert_eq!(records[2]["sha256"], sha256_file(&fused).unwrap());
         // 구성 run 이 같은 호출에 없으면 대조하지 않는다.
-        pool_run_records(&[outs[1].clone(), fused.clone()], &corpus_now).unwrap();
-        // run_sha256 이 없는 옛 조건 파일(tantivy run 등)은 지금처럼 받는다.
+        pool_records(&[outs[1].clone(), fused.clone()]).unwrap();
+        // 질의 파일: 질의 수·qid 는 같고 글만 고친 질의 파일로 만든 run 은 받지 않는다(notes-fuse 는 이미 멈춘다).
+        let edited = tmp.join("topics-edited.tsv");
+        fs::write(
+            &edited,
+            "q1\t재무 제표\nq2\t무궁화 꽃\nq3\t검색 엔진 bm25\n",
+        )
+        .unwrap();
+        let g_edited = tmp.join("runs/g-edited.run");
+        notes_core_search(
+            &base,
+            &NotesSearchArgs {
+                arm: Arm::G,
+                k1: 0.9,
+                b: 0.4,
+                topics: &edited,
+                k: 100,
+                out: &g_edited,
+            },
+        )
+        .unwrap();
+        let error = pool_error(&[g_edited.clone(), outs[1].clone()]);
+        assert!(
+            error.contains("g-edited.run 는 다른 질의 파일") && error.contains(&topics_sha[..16]),
+            "{error}"
+        );
+        // 그 질의 파일로 pool 을 만들면 받는다.
+        let edited_sha = sha256_file(&edited).unwrap();
+        pool_run_records(std::slice::from_ref(&g_edited), &corpus_now, &edited_sha).unwrap();
+        // 고친 질의 파일로 만든 run 끼리 합친 RRF 도 받지 않는다.
+        let m_edited = tmp.join("runs/m-edited.run");
+        notes_core_search(
+            &base,
+            &NotesSearchArgs {
+                arm: Arm::M,
+                k1: 0.9,
+                b: 0.4,
+                topics: &edited,
+                k: 100,
+                out: &m_edited,
+            },
+        )
+        .unwrap();
+        let rrf_edited = tmp.join("runs/rrf-edited.run");
+        fuse(&[g_edited, m_edited], 100, false, &rrf_edited).unwrap();
+        assert!(pool_error(&[rrf_edited]).contains("rrf-edited.run 는 다른 질의 파일"));
+        // ragged RRF run(topics_sha256 null)은 구성 run 마다 견준다: 질의 2개 파일로 만든 구성 run 에서 멈춘다.
+        let error = pool_error(std::slice::from_ref(&ragged));
+        assert!(
+            error.contains("구성 run m-topics2.run 은 다른 질의 파일"),
+            "{error}"
+        );
+        // run_sha256·topics_sha256 이 없는 옛 조건 파일(tantivy run 등)은 지금처럼 받는다.
         let old = tmp.join("runs/tantivy.run");
         fs::write(&old, "q1 Q0 nx 1 1.5 tantivy-m\n").unwrap();
         fs::write(
@@ -1006,7 +1100,7 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        pool_run_records(&[old.clone(), fused.clone()], &corpus_now).unwrap();
+        pool_records(&[old.clone(), fused.clone()]).unwrap();
         // 조건 파일을 쓴 뒤 바뀐 run 은 받지 않는다.
         let changed = tmp.join("runs/changed.run");
         assert!(pool_error(&[changed]).contains("바뀌었다"));
@@ -1032,7 +1126,7 @@ mod tests {
             crate::run_condition_path(&renamed),
         )
         .unwrap();
-        pool_run_records(&[renamed.clone(), fused.clone()], &corpus_now).unwrap();
+        pool_records(&[renamed.clone(), fused.clone()]).unwrap();
         let m_cond = read_condition(&renamed).unwrap();
         fs::write(&renamed, "q1 Q0 nx 1 1 hapax-x\n").unwrap();
         let mut cond = m_cond.clone();
@@ -1041,7 +1135,7 @@ mod tests {
         assert!(pool_error(&[renamed, fused.clone()]).contains("구성 run"));
         // 다시 만든 G run 으로는 RRF 를 다시 만들 수 있다.
         fuse(&outs, 100, false, &fused).unwrap();
-        pool_run_records(&all, &corpus_now).unwrap();
+        pool_records(&all).unwrap();
 
         // 사본이 바뀌면: 옛 색인으로 검색하지 않고, 옛 run 을 합치지 않는다.
         fs::write(root.join("새.md"), "새 노트\n").unwrap();
