@@ -101,6 +101,8 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
     - 규칙은 `pool.json` 의 `excerpt` 에 남는다(이 칸이 없는 `pool.json` 이나 `pool.json` 이 없는 묶음은 `v1`). 판정은 `v1` 이 아닌 묶음이면 규칙 이름을 묶음 지문에 함께 해시한다. 긴 노트가 없는 묶음은 두 규칙의 바이트가 같아도, v1 묶음과 v2 묶음의 판정이 한 폴더에 섞이지 않는다. `v1` 묶음의 지문은 v2 전과 같다.
     - 한계: 이 방식은 `ws` 가 맞추는 표면형 자리를 찾는다. 어절에 조사가 붙어 있으면 본문의 어간만 있는 자리를 못 찾고, `m` 만 맞추는 다른 활용형 자리도 못 찾는다. 줄인 창은 앞뒤 400자보다 맥락이 짧다. 파일럿에서 긴 노트 규칙을 받은 쌍은 294쌍 중 10쌍이었다.
   - run 은 지금 snapshot 에서 나온 것이어야 한다. `notes-search` 가 run 옆에 쓰는 `<run>.cond.json`(snapshot fingerprint·검색 조건)으로 확인한다. 이 파일은 run 의 내용과는 묶여 있지 않아서, run 만 바꿔치기하면 잡지 못한다. 그래서 `pool.json` 에 run 마다 sha256 을 적어 둔다.
+  - `pool.json` 에는 묶음 조건(snapshot·`depth`·`seed`·`max_chars`·`excerpt`)과 질의 파일·정보 요구 파일의 sha256(`topics_sha256`·`needs_sha256`, 정보 요구를 주지 않았으면 null)이 남는다.
+  - `--like <앞 묶음 폴더>` 는 그 폴더 `pool.json` 의 snapshot·`seed`·`max_chars`·`excerpt`·`topics_sha256`·`needs_sha256` 가운데 하나라도 지금 값과 다르면 묶음을 쓰기 전에 멈춘다. 그 칸이 없는 옛 `pool.json` 도 멈춘다. 같으면 앞 묶음의 `pool.json`·`pool.tsv` sha256 을 이 묶음 `pool.json` 의 `like` 에 남긴다. 셋째 판정 묶음은 이것으로 처음 묶음과 같은 조건임을 보이고, `hapax-eval median --judged` 가 그 기록을 본다.
   - 추가 문서(`--extra`)의 둘째 칸은 노트 상대 경로(`ab-score` 의 `unjudged.tsv`)나 docid(`hapax-eval disagree` 의 출력)다. `--depth 0` 이면 run 상위는 넣지 않고 추가 문서만 담는다. 추가 문서가 없는 질의도 문서 0개짜리 `<qid>.md` 는 쓰지만 `pool.tsv` 에 없어 판정하지 않는다.
   - 질의·정보 요구 파일에 같은 qid 가 두 번 있거나, 추가 문서의 qid 가 질의에 없거나, 추가 문서가 snapshot 에 없으면 오류다.
 - **판정**은 묶음마다 새 context 의 `claude -p` 를 부른다. 사용자 설정·CLAUDE.md·훅·스킬·플러그인·MCP 를 끄고(`--safe-mode --setting-sources ""`), effort 를 `--effort high` 로 못 박고, 도구 없이 부른다. 환경은 비우고 `ab-run` 과 같은 허용 목록(아래)만 넘기며 자동 업데이트를 끈다. 판정 기준은 [src/judge_rubric.md](src/judge_rubric.md)(0 관련 없음 · 1 일부 관련 · 2 핵심)다. 답의 문서 집합이 풀과 다르면 다시 부른다.

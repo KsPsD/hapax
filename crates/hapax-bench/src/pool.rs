@@ -18,6 +18,41 @@ use anyhow::{Context, Result, bail};
 use hapax_eval::stats::{FNV_OFFSET, SplitMix64, fnv1a64};
 use hapax_eval::trec::Run;
 use serde::Serialize;
+use sha2::Digest as _;
+
+/// 바이트의 sha256(16진수 소문자).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// `pool --like` 가 견주는 `pool.json` 칸. 하나라도 다르면 앞 묶음과 같은 조건의 묶음이 아니다
+/// (셋째 판정 묶음이 처음 묶음과 다른 사본·정보 요구·발췌 규칙으로 만들어지는 실수를 막는다, PR #10 리뷰).
+pub const LIKE_KEYS: [&str; 6] = [
+    "snapshot",
+    "seed",
+    "max_chars",
+    "excerpt",
+    "topics_sha256",
+    "needs_sha256",
+];
+
+/// 앞 묶음의 `pool.json`(`first`)과 지금 묶음의 조건(`now`)에서 [`LIKE_KEYS`] 가운데 다른 칸을
+/// `칸: 앞 값 · 지금 값` 으로 돌려준다. 앞 묶음에 칸이 없으면(그 칸을 남기기 전의 `pool`) 견줄 수 없어 오류다.
+pub fn like_mismatches(first: &serde_json::Value, now: &serde_json::Value) -> Result<Vec<String>> {
+    let mut mismatches = Vec::new();
+    for key in LIKE_KEYS {
+        let Some(had) = first.get(key) else {
+            bail!(
+                "앞 묶음의 pool.json 에 {key} 칸이 없다 — 그 칸을 남기기 전의 pool 이 만든 묶음이라 견줄 수 없다"
+            );
+        };
+        let now = now.get(key).unwrap_or(&serde_json::Value::Null);
+        if had != now {
+            mismatches.push(format!("{key}: 앞 {had} · 지금 {now}"));
+        }
+    }
+    Ok(mismatches)
+}
 
 /// `qid\t값` 줄을 읽는다. 빈 줄과 `#` 로 시작하는 줄은 건너뛴다. 같은 qid 가 여러 번 나와도 된다
 /// (추가 문서처럼 질의 하나에 여러 줄인 자료). 질의·정보 요구처럼 qid 마다 한 줄이어야 하면 [`read_unique_pairs`].
@@ -625,6 +660,39 @@ mod tests {
         // 앞부분 안에 다 든 낱말은 뒤쪽 출현이 아니다.
         let head = placed(2000, &[(8, "알파")]);
         assert!(render(&head, "알파", 10, Excerpt::V2).contains("찾지 못했다"));
+    }
+
+    #[test]
+    fn like_compares_the_conditions_of_the_first_packets() {
+        let first = serde_json::json!({
+            "snapshot": "s1", "seed": 7, "max_chars": 20000, "excerpt": "v2",
+            "topics_sha256": "t", "needs_sha256": "n", "depth": 10,
+        });
+        // 깊이·run 은 견주지 않는다(셋째 묶음은 `--depth 0`).
+        let same = serde_json::json!({
+            "snapshot": "s1", "seed": 7, "max_chars": 20000, "excerpt": "v2",
+            "topics_sha256": "t", "needs_sha256": "n", "depth": 0,
+        });
+        assert!(like_mismatches(&first, &same).unwrap().is_empty());
+        // `--needs` 를 빠뜨리고 기본 발췌 규칙이 달라진 셋째 묶음.
+        let mut other = same.clone();
+        other["needs_sha256"] = serde_json::Value::Null;
+        other["excerpt"] = "v1".into();
+        let found = like_mismatches(&first, &other).unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].starts_with("excerpt: 앞 \"v2\" · 지금 \"v1\""));
+        assert!(found[1].starts_with("needs_sha256: 앞 \"n\" · 지금 null"));
+        // 정보 요구를 쓰지 않은 두 묶음은 같다(둘 다 null).
+        let mut no_needs = first.clone();
+        no_needs["needs_sha256"] = serde_json::Value::Null;
+        let mut also = same.clone();
+        also["needs_sha256"] = serde_json::Value::Null;
+        assert!(like_mismatches(&no_needs, &also).unwrap().is_empty());
+        // 그 칸을 남기기 전의 pool.json 은 견줄 수 없다.
+        let old = serde_json::json!({"snapshot": "s1", "seed": 7, "max_chars": 20000});
+        let error = like_mismatches(&old, &same).unwrap_err().to_string();
+        assert!(error.contains("excerpt 칸이 없다"), "{error}");
+        assert_eq!(sha256_hex(b"").len(), 64);
     }
 
     #[test]

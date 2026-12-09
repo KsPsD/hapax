@@ -304,6 +304,11 @@ enum Command {
         excerpt: pool::Excerpt,
         #[arg(long, default_value_t = 20_261_208)]
         seed: u64,
+        /// 같은 조건이어야 하는 앞 묶음 폴더(셋째 판정 묶음이면 처음 묶음). 그 pool.json 과 사본·--seed·
+        /// --max-chars·--excerpt·질의 파일·정보 요구 파일(sha256) 가운데 하나라도 다르면 멈춘다. 그 묶음의
+        /// pool.json·pool.tsv sha256 을 이 묶음 pool.json 의 `like` 에 남긴다
+        #[arg(long)]
+        like: Option<PathBuf>,
         /// 출력 폴더(비공개): pool.tsv 와 질의별 <qid>.md
         #[arg(long)]
         out_dir: PathBuf,
@@ -1077,11 +1082,59 @@ fn main() -> Result<()> {
             max_chars,
             excerpt,
             seed,
+            like,
             out_dir,
         } => {
             ensure_private(&out_dir)?;
             let config = notes::CorpusConfig::from_path(&corpus)?;
             let notes = notes::read_snapshot(&notes_dir(&cache, &config))?;
+            // 판정자가 본 질의·정보 요구가 어느 파일에서 왔는지(`--like` 가 견준다).
+            let topics_sha256 = pool::sha256_hex(
+                &fs::read(&topics)
+                    .with_context(|| format!("{} 를 읽지 못했다", topics.display()))?,
+            );
+            let needs_sha256 = match &needs {
+                Some(path) => {
+                    Some(pool::sha256_hex(&fs::read(path).with_context(|| {
+                        format!("{} 를 읽지 못했다", path.display())
+                    })?))
+                }
+                None => None,
+            };
+            let condition = serde_json::json!({
+                "snapshot": notes.fingerprint,
+                "seed": seed,
+                "max_chars": max_chars,
+                "excerpt": excerpt.label(),
+                "topics_sha256": topics_sha256,
+                "needs_sha256": needs_sha256,
+            });
+            // 묶음을 쓰기 전에 앞 묶음과 견준다.
+            let like_record = match &like {
+                Some(dir) => {
+                    let read = |name: &str| {
+                        let path = dir.join(name);
+                        fs::read(&path)
+                            .with_context(|| format!("{} 를 읽지 못했다", path.display()))
+                    };
+                    let first_json = read("pool.json")?;
+                    let first_tsv = read("pool.tsv")?;
+                    let first: serde_json::Value = serde_json::from_slice(&first_json)
+                        .with_context(|| format!("{}/pool.json 을 읽지 못했다", dir.display()))?;
+                    let mismatches = pool::like_mismatches(&first, &condition)?;
+                    ensure!(
+                        mismatches.is_empty(),
+                        "{} 의 묶음과 조건이 다르다 — {}",
+                        dir.display(),
+                        mismatches.join(" / ")
+                    );
+                    Some(serde_json::json!({
+                        "pool_json_sha256": pool::sha256_hex(&first_json),
+                        "pool_tsv_sha256": pool::sha256_hex(&first_tsv),
+                    }))
+                }
+                None => None,
+            };
             let docs: HashMap<String, pool::Doc<'_>> = notes
                 .paths
                 .iter()
@@ -1168,7 +1221,8 @@ fn main() -> Result<()> {
             };
             let (built, stats) = pool::build(&runs, &qids, depth, &extra_docs, seed);
             pool::write(&out_dir, &built, &topics, &needs, &docs, max_chars, excerpt)?;
-            // `excerpt` 칸이 없는 pool.json 은 v2 전의 묶음이다(판정은 v1 로 읽는다).
+            // `excerpt` 칸이 없는 pool.json 은 v2 전의 묶음이다(판정은 v1 로 읽는다). `topics_sha256`·`needs_sha256`
+            // (정보 요구를 주지 않았으면 null)·`like`(`--like` 를 주지 않았으면 null)는 PR #10 리뷰 뒤에 더했다.
             let meta = serde_json::json!({
                 "snapshot": notes.fingerprint,
                 "depth": depth,
@@ -1177,6 +1231,9 @@ fn main() -> Result<()> {
                 "excerpt": excerpt.label(),
                 "excerpt_radius": pool::EXCERPT_RADIUS,
                 "max_excerpts": pool::MAX_EXCERPTS,
+                "topics_sha256": condition["topics_sha256"],
+                "needs_sha256": condition["needs_sha256"],
+                "like": like_record,
                 "runs": run_files,
                 "pool": stats,
             });
