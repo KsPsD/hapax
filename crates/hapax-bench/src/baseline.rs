@@ -428,6 +428,57 @@ pub struct SearchStats {
 
 pub type Hits = Vec<(String, f64)>;
 
+/// 글을 줄마다 되풀이해 분석할 때 쓰는 분석기. 질의·색인과 같은 분석이다.
+pub struct LineAnalyzer<'a> {
+    arm: Arm,
+    morph: Option<&'a Morph>,
+    analyzer: TextAnalyzer,
+}
+
+impl<'a> LineAnalyzer<'a> {
+    pub fn new(arm: Arm, morph: Option<&'a Morph>) -> Result<Self> {
+        let analyzer = match arm {
+            Arm::Ws => tantivy::tokenizer::TokenizerManager::default()
+                .get(arm.tokenizer())
+                .context("tantivy 기본 분석기")?,
+            Arm::M => {
+                ensure!(morph.is_some(), "M 팔에는 형태소 분석기가 필요하다");
+                m_text_analyzer()
+            }
+        };
+        Ok(Self {
+            arm,
+            morph,
+            analyzer,
+        })
+    }
+
+    /// (단어, 글 안 바이트 위치). M 은 분석이 글을 바꿔서 위치를 0 으로 둔다.
+    pub fn tokens(&mut self, text: &str) -> Result<Vec<(String, usize)>> {
+        let analyzed;
+        let (input, keep_offsets) = match self.arm {
+            Arm::Ws => (text, true),
+            Arm::M => {
+                analyzed = self
+                    .morph
+                    .context("M 팔에는 형태소 분석기가 필요하다")?
+                    .analyze(text)?;
+                (analyzed.as_str(), false)
+            }
+        };
+        let mut stream = self.analyzer.token_stream(input);
+        let mut out = Vec::new();
+        while stream.advance() {
+            let token = stream.token();
+            out.push((
+                token.text.clone(),
+                if keep_offsets { token.offset_from } else { 0 },
+            ));
+        }
+        Ok(out)
+    }
+}
+
 /// 질의 분석만 한다(색인 불필요).
 pub fn query_terms(arm: Arm, morph: Option<&Morph>, query: &str) -> Result<Vec<String>> {
     let text = match arm {

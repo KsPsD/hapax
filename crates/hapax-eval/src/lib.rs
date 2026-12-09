@@ -6,10 +6,12 @@
 pub mod agree;
 pub mod compare;
 pub mod metrics;
+pub mod paired;
 pub mod stats;
 pub mod trec;
 
 pub use agree::{Agreement, agreement};
 pub use compare::{CompareConfig, Comparison, Report, Verdict, compare};
 pub use metrics::{Evaluation, Metric};
+pub use paired::{Paired, paired};
 pub use trec::{Qrels, Run};

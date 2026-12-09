@@ -7,7 +7,8 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use hapax_eval::compare::{GUARD, PRIMARY};
 use hapax_eval::{
-    Agreement, CompareConfig, Evaluation, Metric, Qrels, Report, Run, agreement, compare,
+    Agreement, CompareConfig, Evaluation, Metric, Paired, Qrels, Report, Run, agreement, compare,
+    paired,
 };
 use serde_json::json;
 
@@ -66,6 +67,27 @@ enum Command {
         /// Recall@20 비열등 한계, [0, 1)
         #[arg(long, default_value_t = 0.02)]
         margin: f64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 단위(과제·질의)마다 값 하나씩인 두 표(`단위<탭>값`)의 쌍대 비교: Δ(B − A), bootstrap CI, 부호 뒤집기 p,
+    /// σ_d, 검출 한계. qrels·run 에서 나오지 않는 지표(에이전트 과제의 도달률·토큰 등)에 쓴다
+    Paired {
+        #[arg(long)]
+        a: PathBuf,
+        #[arg(long)]
+        b: PathBuf,
+        /// 값 하나의 반올림 오차 상한(부호 뒤집기의 동점 판정 폭). 값을 그대로 적었으면 0
+        #[arg(long, default_value_t = 0.0)]
+        value_error: f64,
+        /// bootstrap 재표집 횟수
+        #[arg(long, default_value_t = 10_000)]
+        bootstrap: usize,
+        /// 단위가 16개를 넘을 때 부호 뒤집기 표본 수
+        #[arg(long, default_value_t = 10_000)]
+        permutations: usize,
+        #[arg(long, default_value_t = 20_261_208)]
+        seed: u64,
         #[arg(long)]
         json: bool,
     },
@@ -149,6 +171,36 @@ fn main() -> Result<()> {
                 print_compare_table(&mut out, &report)?;
             }
         }
+        Command::Paired {
+            a,
+            b,
+            value_error,
+            bootstrap,
+            permutations,
+            seed,
+            json,
+        } => {
+            ensure!(
+                value_error.is_finite() && value_error >= 0.0,
+                "--value-error 는 0 이상의 유한한 수다"
+            );
+            let config = CompareConfig {
+                bootstrap,
+                permutations,
+                seed,
+                ..CompareConfig::default()
+            };
+            let a_values = hapax_eval::paired::read_values(&a)?;
+            let b_values = hapax_eval::paired::read_values(&b)?;
+            let result = paired(&a_values, &b_values, value_error, &config)?;
+            let mut out = io::stdout().lock();
+            if json {
+                serde_json::to_writer_pretty(&mut out, &result)?;
+                writeln!(out)?;
+            } else {
+                print_paired(&mut out, &result)?;
+            }
+        }
         Command::Agree { qrels, json } => {
             ensure!(qrels.len() == 2, "--qrels 는 정확히 두 번 준다");
             let a = Qrels::from_path(&qrels[0])?;
@@ -167,6 +219,28 @@ fn main() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn print_paired(out: &mut impl Write, r: &Paired) -> Result<()> {
+    writeln!(
+        out,
+        "단위 {} · A {} · B {} · Δ(B−A) {} ({}) · 95% CI [{}, {}] · p {} · σ_d {} · 검출 한계 {}",
+        r.n,
+        fmt_value(r.a_mean),
+        fmt_value(r.b_mean),
+        fmt_signed(r.delta),
+        if r.relative.is_finite() {
+            format!("{:+.1}%", r.relative * 100.0)
+        } else {
+            "—".to_owned()
+        },
+        fmt_signed(r.ci_low),
+        fmt_signed(r.ci_high),
+        fmt_value(r.p),
+        fmt_value(r.sd_diff),
+        fmt_value(r.mde)
+    )?;
     Ok(())
 }
 

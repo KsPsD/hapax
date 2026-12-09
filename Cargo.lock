@@ -782,6 +782,7 @@ dependencies = [
  "clap",
  "flate2",
  "hapax-eval",
+ "libc",
  "lindera",
  "rayon",
  "serde",
@@ -789,6 +790,7 @@ dependencies = [
  "sha2 0.10.9",
  "tantivy",
  "unicode-general-category",
+ "unicode-normalization",
 ]
 
 [[package]]
