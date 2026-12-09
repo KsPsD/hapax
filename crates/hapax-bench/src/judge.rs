@@ -256,13 +256,34 @@ fn read_attempt(raw: &str, run_problem: Option<String>, docs: &[String]) -> Outc
 pub struct FailedAttempt {
     pub qid: String,
     pub problem: String,
-    /// `--model` 로 준 이름.
+    /// 판정 조건(`QueryLog` 와 같은 칸). 요약은 지금 조건과 같은 실패만 비용에 넣는다.
     pub model: String,
+    pub rubric: String,
+    pub prompt: String,
+    pub flags: String,
+    pub cli_version: String,
     /// 출력에 적힌 실제 모델(출력을 못 읽었으면 빈 칸).
     pub actual_model: String,
-    pub cli_version: String,
     pub cost_usd: f64,
     pub wall_secs: f64,
+}
+
+impl FailedAttempt {
+    fn same_condition(&self, expected: &QueryLog) -> bool {
+        (
+            &self.model,
+            &self.rubric,
+            &self.prompt,
+            &self.flags,
+            &self.cli_version,
+        ) == (
+            &expected.model,
+            &expected.rubric,
+            &expected.prompt,
+            &expected.flags,
+            &expected.cli_version,
+        )
+    }
 }
 
 /// 실패한 시도를 다음 빈 번호로 남기고 사유를 돌려준다. 앞선 실행의 기록을 덮지 않는다.
@@ -290,8 +311,8 @@ fn record_failure(out: &Path, raw: &str, failure: FailedAttempt) -> Result<Strin
     Ok(failure.problem)
 }
 
-/// 폴더에 남은 실패 기록 가운데 `qids` 의 것.
-fn read_failures(out: &Path, qids: &BTreeSet<&str>) -> Result<Vec<FailedAttempt>> {
+/// 폴더에 남은 실패 기록.
+fn read_failures(out: &Path) -> Result<Vec<FailedAttempt>> {
     let mut failures = Vec::new();
     for entry in fs::read_dir(out)? {
         let path = entry?.path();
@@ -302,11 +323,10 @@ fn read_failures(out: &Path, qids: &BTreeSet<&str>) -> Result<Vec<FailedAttempt>
         if !(name.contains(".failed-") && name.ends_with(".meta.json")) {
             continue;
         }
-        let failure: FailedAttempt = serde_json::from_str(&fs::read_to_string(&path)?)
-            .with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
-        if qids.contains(failure.qid.as_str()) {
-            failures.push(failure);
-        }
+        failures.push(
+            serde_json::from_str(&fs::read_to_string(&path)?)
+                .with_context(|| format!("{} 를 읽지 못했다", path.display()))?,
+        );
     }
     Ok(failures)
 }
@@ -357,10 +377,12 @@ pub struct Summary {
     pub cost_usd: f64,
     /// 생각 토큰 합. 모르는 판정이 하나라도 있으면 비어 있다.
     pub thinking_tokens: Option<u64>,
-    /// 폴더에 남은 실패 기록(앞선 실행 것 포함)의 수·비용·시간.
+    /// 폴더에 남은 실패 기록(앞선 실행 것 포함) 가운데 지금 조건과 같은 것의 수·비용·시간.
     pub failed_attempts: usize,
     pub failed_cost_usd: f64,
     pub failed_wall_secs: f64,
+    /// 다른 조건(또는 풀에 없는 질의)의 실패 기록 수. 비용에 넣지 않는다.
+    pub failed_other_conditions: usize,
     pub queries: Vec<QueryLog>,
 }
 
@@ -508,6 +530,12 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
     };
     fs::create_dir_all(options.out)?;
     let cli_version = claude_version(&claude);
+    // 판을 못 읽으면 실행 파일부터 잘못됐다. 판정 실패로 세지 않고 바로 멈춘다.
+    ensure!(
+        cli_version != "?",
+        "`{} --version` 이 실패했다 — claude 실행 파일을 확인하라",
+        claude.display()
+    );
     let expected = |qid: &str| -> Result<(String, QueryLog)> {
         let packet_path = options.packets.join(format!("{qid}.md"));
         let packet = fs::read_to_string(&packet_path)
@@ -565,15 +593,19 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         models.len() <= 1,
         "이 폴더의 판정에 실제 모델이 섞여 있다: {models:?}"
     );
-    let failure = |qid: &str, call: Option<&Call>, problem: String, wall_secs: f64| FailedAttempt {
-        qid: qid.to_owned(),
-        problem,
-        model: options.model.to_owned(),
-        actual_model: call.map(|call| call.model.clone()).unwrap_or_default(),
-        cli_version: cli_version.clone(),
-        cost_usd: call.map_or(0.0, |call| call.cost_usd),
-        wall_secs,
-    };
+    let failure =
+        |expected: &QueryLog, call: Option<&Call>, problem: String, wall_secs: f64| FailedAttempt {
+            qid: expected.qid.clone(),
+            problem,
+            model: expected.model.clone(),
+            rubric: expected.rubric.clone(),
+            prompt: expected.prompt.clone(),
+            flags: expected.flags.clone(),
+            cli_version: expected.cli_version.clone(),
+            actual_model: call.map(|call| call.model.clone()).unwrap_or_default(),
+            cost_usd: call.map_or(0.0, |call| call.cost_usd),
+            wall_secs,
+        };
     let workdir = temp_workdir()?;
     let mut judged_now = 0usize;
     let mut skipped = 0usize;
@@ -588,11 +620,9 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             let mut done = None;
             for attempt in 1..=options.attempts {
                 let started = Instant::now();
-                let (raw, run_problem) =
-                    match call_claude(&claude, options.model, &prompt, &workdir) {
-                        Ok(output) => output,
-                        Err(error) => (String::new(), Some(format!("{error:#}"))),
-                    };
+                // 띄우지도 못했으면(실행 파일·입출력 문제) 판정 실패가 아니라 환경 문제라 바로 멈춘다.
+                let (raw, run_problem) = call_claude(&claude, options.model, &prompt, &workdir)
+                    .with_context(|| format!("{qid}: claude 를 띄우지 못했다"))?;
                 let wall = started.elapsed().as_secs_f64();
                 let (call, problem) = match read_attempt(&raw, run_problem, docs) {
                     Outcome::Judged(call, judgments) => match models.first() {
@@ -605,7 +635,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                             record_failure(
                                 options.out,
                                 &raw,
-                                failure(qid, Some(&call), problem.clone(), wall),
+                                failure(&expected, Some(&call), problem.clone(), wall),
                             )?;
                             bail!("{qid}: {problem}");
                         }
@@ -619,7 +649,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                 last_problem = record_failure(
                     options.out,
                     &raw,
-                    failure(qid, call.as_ref(), problem, wall),
+                    failure(&expected, call.as_ref(), problem, wall),
                 )?;
             }
             let Some((raw, wall, call, judgments, attempts)) = done else {
@@ -684,12 +714,16 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         failed_attempts: 0,
         failed_cost_usd: 0.0,
         failed_wall_secs: 0.0,
+        failed_other_conditions: 0,
         queries: Vec::new(),
     };
     let mut all = String::new();
+    let mut conditions = std::collections::HashMap::new();
     for (qid, docs) in &pool {
         let (_, expected) = expected(qid)?;
-        let Some(log) = existing(qid, docs, &expected)? else {
+        let found = existing(qid, docs, &expected)?;
+        conditions.insert(qid.clone(), expected);
+        let Some(log) = found else {
             summary.pending += 1;
             continue;
         };
@@ -700,9 +734,16 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         summary.pairs += docs.len();
         summary.wall_secs += log.wall_secs;
         summary.cost_usd += log.call.cost_usd;
+        // 이 칸이 생기기 전 판정이면 원래 출력에서 읽는다.
+        let thinking = log.call.thinking_tokens.or_else(|| {
+            fs::read_to_string(options.out.join(format!("{qid}.json")))
+                .ok()
+                .and_then(|raw| parse_cli_json(&raw).ok())
+                .and_then(|call| call.thinking_tokens)
+        });
         summary.thinking_tokens = summary
             .thinking_tokens
-            .zip(log.call.thinking_tokens)
+            .zip(thinking)
             .map(|(sum, tokens)| sum + tokens);
         summary.cli_versions.insert(log.cli_version.clone());
         summary.models.insert(log.call.model.clone());
@@ -713,11 +754,16 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         "이 폴더의 판정에 실제 모델이 섞여 있다: {:?}",
         summary.models
     );
-    let qids: BTreeSet<&str> = pool.iter().map(|(qid, _)| qid.as_str()).collect();
-    for failed in read_failures(options.out, &qids)? {
-        summary.failed_attempts += 1;
-        summary.failed_cost_usd += failed.cost_usd;
-        summary.failed_wall_secs += failed.wall_secs;
+    // 지금 조건과 같은 실패만 센다. 판정을 지우고 다른 조건으로 폴더를 다시 쓴 경우의 앞 실패는 따로 센다.
+    for failed in read_failures(options.out)? {
+        match conditions.get(&failed.qid) {
+            Some(expected) if failed.same_condition(expected) => {
+                summary.failed_attempts += 1;
+                summary.failed_cost_usd += failed.cost_usd;
+                summary.failed_wall_secs += failed.wall_secs;
+            }
+            _ => summary.failed_other_conditions += 1,
+        }
     }
     summary.cost_usd += summary.failed_cost_usd;
     write_atomic(&options.out.join("all.qrels"), &all)?;
@@ -903,6 +949,28 @@ printf '{"type":"result","is_error":false,"result":"%s","duration_ms":5,"total_c
         assert_eq!(second.cost_usd, 1.0);
         assert_eq!(second.thinking_tokens, Some(4));
         assert_eq!(second.models.iter().collect::<Vec<_>>(), ["fake-a"]);
+        // 생각 토큰 칸이 없는 옛 meta 는 원래 출력에서 읽는다.
+        let meta_path = out.join("q1.meta.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        meta["call"]
+            .as_object_mut()
+            .unwrap()
+            .remove("thinking_tokens");
+        fs::write(&meta_path, meta.to_string()).unwrap();
+        let third = run(&options(&packets, &out, &claude, "m1", &[])).unwrap();
+        assert_eq!((third.judged_now, third.thinking_tokens), (0, Some(4)));
+        // 실행 파일이 없으면 판정 실패로 세지 않고 바로 멈춘다.
+        let error = run(&options(&packets, &out, "hapax-없는-claude", "m1", &[])).unwrap_err();
+        assert!(format!("{error:#}").contains("--version"), "{error:#}");
+        assert!(
+            !fs::read_dir(&out).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".failed-")),
+            "실패 기록이 생기지 않는다"
+        );
         assert_eq!(
             fs::read_to_string(out.join("all.qrels")).unwrap(),
             "q1 0 a 2\nq1 0 b 0\nq2 0 c 1\n"
@@ -1018,6 +1086,25 @@ printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"us
         let meta: QueryLog =
             serde_json::from_str(&fs::read_to_string(out.join("q1.meta.json")).unwrap()).unwrap();
         assert_eq!(meta.attempts, 2);
+        // 다른 조건(묶음 지문이 다르다)의 실패 기록은 비용에 넣지 않고 따로 센다.
+        let mut other: FailedAttempt =
+            serde_json::from_str(&fs::read_to_string(out.join("q1.failed-1.meta.json")).unwrap())
+                .unwrap();
+        other.prompt = "0000000000000000".into();
+        fs::write(
+            out.join("q1.failed-9.meta.json"),
+            serde_json::to_string(&other).unwrap(),
+        )
+        .unwrap();
+        let again = run(&options).unwrap();
+        assert_eq!(
+            (
+                again.failed_attempts,
+                again.failed_other_conditions,
+                again.cost_usd
+            ),
+            (3, 1, 2.0)
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

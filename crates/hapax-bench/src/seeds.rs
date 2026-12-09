@@ -97,6 +97,8 @@ fn harness_flagged(record: &Value) -> bool {
 }
 
 /// 사용자가 쓴 지시가 아니라 하네스가 넣은 글(스킬 본문·작업 알림·압축 요약·system-reminder 등)인가.
+/// 슬래시 명령 기록은 인자까지 통째로 버린다. 인자가 사용자 지시일 수도 있지만(`/스킬 무엇을 찾아줘`),
+/// 설정 명령(`/model opus`)과 가를 수 없어 직전 지시를 엉뚱한 글로 덮게 된다.
 fn injected(record: &Value, text: &str) -> bool {
     let text = text.trim_start();
     harness_flagged(record)
@@ -112,24 +114,6 @@ fn injected(record: &Value, text: &str) -> bool {
         ]
         .iter()
         .any(|prefix| text.starts_with(prefix))
-}
-
-/// 슬래시 명령 기록(`<command-name>…<command-args>…</command-args>`)에서 사용자가 붙인 인자.
-fn command_args(text: &str) -> Option<&str> {
-    let start = text.find("<command-args>")? + "<command-args>".len();
-    let end = start + text[start..].find("</command-args>")?;
-    Some(text[start..end].trim()).filter(|args| !args.is_empty())
-}
-
-/// 사용자가 쓴 지시. 하네스가 넣은 글이면 `None` 이다. 슬래시 명령 기록은 사용자가 붙인 인자만 지시로 본다.
-fn instruction(record: &Value, text: String) -> Option<String> {
-    if !injected(record, &text) {
-        return Some(text);
-    }
-    if harness_flagged(record) || !text.trim_start().starts_with("<command-") {
-        return None;
-    }
-    command_args(&text).map(str::to_owned)
 }
 
 /// 비밀처럼 보이는 줄을 지운다.
@@ -174,7 +158,7 @@ fn session_events(path: &Path, root: &str) -> Result<Vec<Event>> {
             .to_owned();
         match record.get("type").and_then(Value::as_str) {
             Some("user") => {
-                if let Some(text) = user_text(message).and_then(|text| instruction(&record, text)) {
+                if let Some(text) = user_text(message).filter(|text| !injected(&record, text)) {
                     last_user = without_secrets(&text).chars().take(CONTEXT_CHARS).collect();
                 }
             }
@@ -445,28 +429,11 @@ mod tests {
         assert!(injected(&plain, "<system-reminder>\n…"));
         assert!(injected(&plain, "Base directory for this skill: /x"));
         assert!(injected(&serde_json::json!({"isMeta": true}), "아무 글"));
-        // 슬래시 명령은 사용자가 붙인 인자만 지시로 남는다.
-        let command = "<command-message>x</command-message>\n<command-name>/x</command-name>\n<command-args>노트에서 빵 레시피 찾아줘</command-args>";
-        assert_eq!(
-            instruction(&plain, command.into()),
-            Some("노트에서 빵 레시피 찾아줘".into())
-        );
-        assert_eq!(
-            instruction(
-                &plain,
-                "<command-name>/clear</command-name>\n<command-args></command-args>".into()
-            ),
-            None
-        );
-        assert_eq!(
-            instruction(&serde_json::json!({"isMeta": true}), command.into()),
-            None
-        );
-        assert_eq!(instruction(&plain, "<system-reminder>x".into()), None);
-        assert_eq!(
-            instruction(&plain, "빵 찾아줘".into()),
-            Some("빵 찾아줘".into())
-        );
+        // 슬래시 명령은 인자가 있어도 버린다(설정 명령과 가를 수 없다).
+        assert!(injected(
+            &plain,
+            "<command-message>x</command-message>\n<command-name>/model</command-name>\n<command-args>opus</command-args>"
+        ));
         assert_eq!(
             without_secrets("찾아줘\nexport GITHUB_TOKEN=ghp_a1b2c3d4e5f6g7h8i9j0k1l2\n끝"),
             "찾아줘\n끝"
