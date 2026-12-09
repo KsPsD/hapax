@@ -85,24 +85,33 @@ pub fn looks_secret(line: &str) -> bool {
         "비밀번호",
         "토큰",
     ];
+    // 판정은 `개인 키 머리줄 || (열쇠 낱말 && 연속 토큰)` 이다. 대부분의 줄은 둘 다 아니므로 싼 필요조건
+    // (`-----` 가 있다 · 연속 토큰이 있다)을 먼저 보고, 소문자 사본은 그 뒤에만 만든다. `-` 로 소문자화되는
+    // 다른 글자가 없으므로 `lower` 에 `-----begin` 이 있으면 원래 줄에 `-----` 가 있다. 결과는 순서와 무관하다.
+    let header = line.contains("-----");
+    let run = credential_run(line);
+    if !header && !run {
+        return false;
+    }
     let lower = line.to_lowercase();
-    if lower.contains("-----begin") && lower.contains("private key") {
+    if header && lower.contains("-----begin") && lower.contains("private key") {
         return true;
     }
-    let keyed = PREFIXES
+    run && PREFIXES
         .iter()
         .chain(KEYS.iter())
-        .any(|k| lower.contains(k));
-    keyed && credential_run(line)
+        .any(|k| lower.contains(k))
 }
 
+/// ASCII 영숫자·`_-+/=.` 가 20자 이상 이어지고 그 안에 숫자와 글자가 다 있는가. 셀 글자가 모두 ASCII 라서
+/// 바이트로 본다 — ASCII 가 아닌 글자의 바이트는 모두 0x80 이상이라 글자 단위로 볼 때처럼 연속을 끊는다.
 fn credential_run(line: &str) -> bool {
     let (mut len, mut digit, mut alpha) = (0usize, false, false);
-    for c in line.chars() {
-        if c.is_ascii_alphanumeric() || "_-+/=.".contains(c) {
+    for &b in line.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"_-+/=.".contains(&b) {
             len += 1;
-            digit |= c.is_ascii_digit();
-            alpha |= c.is_ascii_alphabetic();
+            digit |= b.is_ascii_digit();
+            alpha |= b.is_ascii_alphabetic();
             if len >= 20 && digit && alpha {
                 return true;
             }
@@ -246,13 +255,15 @@ impl Filter {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let text = format!("{title}\n{body}");
-        let lowered = text.to_ascii_lowercase();
-        if self
-            .needles
-            .iter()
-            .any(|needle| lowered.contains(needle.as_str()))
-        {
-            return None;
+        if !self.needles.is_empty() {
+            let lowered = text.to_ascii_lowercase();
+            if self
+                .needles
+                .iter()
+                .any(|needle| lowered.contains(needle.as_str()))
+            {
+                return None;
+            }
         }
         let mut kept = Vec::new();
         let mut redacted = 0usize;
@@ -357,6 +368,72 @@ mod tests {
         assert!(!looks_secret(
             "커밋 1a695b5c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a 를 보라"
         ));
+    }
+
+    /// 옮기기 전 그대로의 판정(소문자 사본을 먼저 만들고 모두 본다).
+    fn looks_secret_reference(line: &str) -> bool {
+        const KEYS: [&str; 19] = [
+            "ghp_",
+            "gho_",
+            "github_pat_",
+            "xoxb-",
+            "xoxp-",
+            "sk-ant-",
+            "sk-proj-",
+            "akia",
+            "aiza",
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "api_key",
+            "apikey",
+            "access_key",
+            "credential",
+            "비밀번호",
+            "토큰",
+        ];
+        let lower = line.to_lowercase();
+        if lower.contains("-----begin") && lower.contains("private key") {
+            return true;
+        }
+        KEYS.iter().any(|k| lower.contains(k)) && credential_run_reference(line)
+    }
+
+    fn credential_run_reference(line: &str) -> bool {
+        let (mut len, mut digit, mut alpha) = (0usize, false, false);
+        for c in line.chars() {
+            if c.is_ascii_alphanumeric() || "_-+/=.".contains(c) {
+                len += 1;
+                digit |= c.is_ascii_digit();
+                alpha |= c.is_ascii_alphabetic();
+                if len >= 20 && digit && alpha {
+                    return true;
+                }
+            } else {
+                (len, digit, alpha) = (0, false, false);
+            }
+        }
+        false
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4096))]
+        /// 싼 검사를 먼저 하는 판정이 옮기기 전 판정과 같다.
+        #[test]
+        fn looks_secret_matches_the_reference(
+            pieces in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "-----", "BEGIN", "begin", "PRIVATE KEY", "private \u{212a}ey", "-", "İ", "Σ",
+                    "password", "PassWord", "TOKEN", "토큰", "비밀번호", "ghp_", "AKIA", "sk-ant-",
+                    "a1b2c3d4e5", "Xy7pQ2rT9vW4zK8mN3bL", "_", "/", " ", ":", "=", "가", "x", "0",
+                ]),
+                0..24,
+            ),
+        ) {
+            let line: String = pieces.concat();
+            proptest::prop_assert_eq!(looks_secret(&line), looks_secret_reference(&line), "{:?}", line);
+        }
     }
 
     #[test]
