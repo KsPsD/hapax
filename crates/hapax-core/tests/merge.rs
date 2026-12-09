@@ -403,3 +403,103 @@ fn inconsistent_base_is_rejected() {
     let error = merged(Arm::Ws, &raw, &plan, 1, BATCH_BYTES, [0; 32]).unwrap_err();
     assert!(format!("{error:#}").contains("Σ tf"), "{error:#}");
 }
+
+/// 작은 LCG(시험 입력을 정한다).
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) as usize) % n
+    }
+}
+
+/// 띄엄띄엄 나오는 낱말: 문서 `i` 에 `p{P}` 가 `i % P == 0` 일 때 든다. 간격 63·64·65 는 문서 블록 값 `간격 << 1`
+/// (126·128·130)이 1·2바이트 경계에 걸리고, 97·300 은 2바이트다.
+const PERIODS: [usize; 5] = [63, 64, 65, 97, 300];
+
+fn sparse_text(i: usize, r: &mut Lcg) -> String {
+    let mut words = vec![format!("w{}", r.below(5)), "공통".to_owned()];
+    for p in PERIODS {
+        if i.is_multiple_of(p) {
+            words.push(format!("p{p}"));
+        }
+    }
+    words.join(" ")
+}
+
+/// 긴 문서: `멀리` 가 위치 0 과 `far` 에 있고(위치 간격이 3바이트), `마디` 가 150 마다 있다(2바이트).
+fn long_text(far: usize, extra: &str) -> String {
+    let mut words: Vec<String> = (0..=far)
+        .map(|p| match p {
+            p if p == 0 || p == far => "멀리".to_owned(),
+            p if p.is_multiple_of(150) => "마디".to_owned(),
+            p => format!("t{}", p % 40),
+        })
+        .collect();
+    words.push(extra.to_owned());
+    words.join(" ")
+}
+
+/// 여러 바이트 VByte 회귀(리뷰 r1 의 큰 입력 시험을 줄인 것). 문서 수백 개에 띄엄띄엄 나오는 낱말([`PERIODS`])과
+/// 위치가 큰 긴 문서 하나를 두고, 라운드마다 무작위로 고치고·지우고·넣는다. 지우기는 간격을 줄여 2바이트 블록 값을
+/// 1바이트로, 넣기는 늘려 1바이트를 2바이트로 만든다. 긴 문서는 앞 두 라운드는 옮기고(Base) 마지막 라운드에 고친다. 병합
+/// 결과 위에 쌓고, 라운드마다 병합 바이트 == 전체 빌드 바이트를 본다(ws 스레드 1·3, M 스레드 3 — 부호화는 arm 과
+/// 무관하고 M 은 분석이 느려서다).
+#[test]
+fn wide_gaps_and_large_positions() {
+    for (arm, threads) in [(Arm::Ws, 1), (Arm::Ws, 3), (Arm::M, 3)] {
+        let mut r = Lcg(0x5EED ^ threads as u64);
+        let mut texts: Vec<String> = (0..330).map(|i| sparse_text(i, &mut r)).collect();
+        texts[7] = long_text(16_500, "긴글");
+        let mut state = State::new(texts);
+        let mut base = full(arm, &state.docs, threads, fingerprint(0));
+        state.commit();
+        for round in 0..3 {
+            for _ in 0..1 + r.below(12) {
+                let at = r.below(state.docs.len() + 1);
+                let op = match r.below(3) {
+                    0 => Op::Add(at, sparse_text(at, &mut r)),
+                    1 => Op::Modify(at, sparse_text(at, &mut r)),
+                    _ => Op::Delete(at),
+                };
+                // 긴 문서는 정해 둔 라운드에만 고친다(그 밖에는 옮기는 길을 탄다).
+                let n = state.docs.len();
+                let target = match &op {
+                    Op::Add(..) => None,
+                    Op::Modify(at, _) | Op::Delete(at) => Some(at % n),
+                };
+                if target.is_some_and(|t| state.docs[t].1.len() > 10_000) {
+                    continue;
+                }
+                state.apply(&op);
+            }
+            if round == 2 {
+                let at = state
+                    .docs
+                    .iter()
+                    .position(|(_, t)| t.ends_with("긴글"))
+                    .unwrap();
+                state.apply(&Op::Modify(at, long_text(17_000, "고친 긴글")));
+            }
+            let fp = fingerprint(round + 1);
+            let expected = full(arm, &state.docs, threads, fp);
+            let got = merged(arm, &base, &state.plan(), threads, BATCH_BYTES, fp).unwrap();
+            assert!(
+                got == expected,
+                "{arm:?} 스레드 {threads} 라운드 {round}: 병합 {} B ≠ 전체 {} B",
+                got.len(),
+                expected.len()
+            );
+            Index::from_bytes(got.clone())
+                .unwrap()
+                .check_invariants()
+                .unwrap();
+            base = got;
+            state.commit();
+        }
+    }
+}

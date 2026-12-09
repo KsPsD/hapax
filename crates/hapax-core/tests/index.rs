@@ -2,11 +2,12 @@
 
 use std::sync::OnceLock;
 
-use hapax_core::analysis::{Analyzer, Arm};
+use hapax_core::analysis::{Analyzer, Arm, hex};
 use hapax_core::index::{self, HEADER_LEN, Index};
 use hapax_core::oracle::Oracle;
 use hapax_core::search::{Bm25, Hit, Searcher};
 use proptest::prelude::*;
+use sha2::{Digest, Sha256};
 
 fn ws() -> &'static Analyzer {
     static WS: OnceLock<Analyzer> = OnceLock::new();
@@ -366,6 +367,63 @@ proptest! {
                 let df = index.term(term).unwrap().map_or(0, |p| p.df);
                 prop_assert_eq!(df, oracle.df(term));
             }
+        }
+    }
+}
+
+/// 고정 말뭉치: 여러 바이트 VByte 를 덮는다. docid 간격 70(문서 블록 값 `간격 << 1` 이 2바이트), tf 1 과 여럿, 위치
+/// 간격 200(2바이트)과 17,000(3바이트), 빈 문서, 한글·이모지·기호.
+fn pinned_corpus() -> Vec<(String, String)> {
+    let mut docs: Vec<(String, String)> = (0..90usize)
+        .map(|i| {
+            let mut text = format!("공통 낱말 w{} 검색 엔진", i % 7);
+            if i.is_multiple_of(3) {
+                text.push_str(" 검색 검색");
+            }
+            if [0, 70, 89].contains(&i) {
+                text.push_str(" 드문낱말");
+            }
+            (format!("d{i:02}"), text)
+        })
+        .collect();
+    docs[5].1.clear();
+    docs[6].1 = "Rust 😀 x_y ... 형태소 RUST".to_owned();
+    docs[40].1 = (0..17_100usize)
+        .map(|p| match p {
+            0 | 17_000 => "멀리".to_owned(),
+            p if p.is_multiple_of(200) => "마디".to_owned(),
+            p => format!("t{}", p % 50),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    docs
+}
+
+/// 작은 고정 말뭉치의 색인 바이트 sha256 을 두 arm 모두 묶는다(스레드 수와 무관하다). 문서 블록·위치·사전·헤더의
+/// 부호화가 바뀌면 이 값이 바뀐다. 그때는 `FORMAT_VERSION` 을 올리고 값을 고친다. 병합은 이전 색인의 바이트를 그대로
+/// 옮기므로, 판을 그대로 두면 이전 판이 쓴 색인과의 병합이 두 부호화를 섞는다(`src/index/merge.rs` 머리 주석).
+/// 분석이 바뀌어도 값이 바뀌지만, 그쪽은 `analysis_fingerprint_is_pinned` 가 먼저 알린다.
+#[test]
+fn index_bytes_are_pinned() {
+    let docs = pinned_corpus();
+    for (analyzer, expected) in [
+        (
+            ws(),
+            "9004d18b2063035f387f08c08700277455b8e17fdd80c2f39c8102ca6352e1e7",
+        ),
+        (
+            m(),
+            "19020d994a838995a4d326a10febeb382aae0d6ba97a44e317073a14a6ffd45c",
+        ),
+    ] {
+        for threads in [1, 3] {
+            let bytes = index::build_bytes(analyzer, &docs, threads).unwrap();
+            assert_eq!(
+                hex(&Sha256::digest(&bytes)),
+                expected,
+                "{:?} 스레드 {threads}: 부호화를 바꿨으면 FORMAT_VERSION 을 올리고 이 값을 고쳐라",
+                analyzer.arm()
+            );
         }
     }
 }
