@@ -20,3 +20,13 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  msrv:
+    name: msrv (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      # rust-version(작업 공간 Cargo.toml)과 같은 판으로 빌드되는지만 본다. let-chains 1.88, File::lock 1.89.
+      - run: cargo check --workspace --all-targets
