@@ -19,6 +19,8 @@ serde.workspace = true
 serde_json.workspace = true
 hapax-core = { path = "../hapax-core", features = ["clap"] }
 sha2 = "0.11"
+# 사람용 출력에서 서식 문자(Cf)를 가린다. lindera 가 이미 쓰는 판이다.
+unicode-general-category = "1"
 
 [dev-dependencies]
 proptest = "1"

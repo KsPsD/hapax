@@ -1,6 +1,7 @@
 //! 응답: 한 줄 JSON(`--json`, 64 KiB 상한)과 사람용 출력.
 //!
-//! 사람용 출력은 터미널에 그대로 나가므로 노트 글·헤딩·경로의 제어 문자를 보이는 꼴로 바꾼다([`visible`]).
+//! 사람용 출력은 터미널에 그대로 나가므로 노트 글·헤딩·경로의 제어 문자와 서식 문자를 보이는 꼴로 바꾼다
+//! ([`visible`]).
 //! JSON 은 serde 가 제어 문자를 이스케이프하므로 글을 바꾸지 않는다(snippet 이 원본 바이트 그대로라는 계약).
 
 use std::borrow::Cow;
@@ -8,6 +9,7 @@ use std::fmt::Write as _;
 
 use anyhow::Result;
 use serde::Serialize;
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::query::HitOut;
 use crate::store::StaleReport;
@@ -44,14 +46,21 @@ pub struct Response {
 
 /// 제어 문자를 `cat -v` 꼴로 바꾼다. `\n`·`\t` 는 둔다. C0 은 `^@`–`^_`, DEL 은 `^?`, C1(U+0080–U+009F)은
 /// `M-^@`–`M-^_` 다. 터미널 이스케이프(`ESC [ …`)가 화면을 바꾸지 못하게 한다.
+///
+/// 유니코드 서식 문자(일반 범주 `Cf`: 양방향 제어 U+202A–U+202E·U+2066–U+2069, 제로폭 U+200B–U+200F, BOM 등)는
+/// `\u{202e}` 꼴로 바꾼다. 화면을 제어하지는 못하지만 경로·글이 뒤집혀 보이거나 보이지 않는 글자가 숨는다.
 pub fn visible(text: &str) -> Cow<'_, str> {
     let control = |c: char| c.is_control() && c != '\n' && c != '\t';
-    if !text.chars().any(control) {
+    let format = |c: char| !c.is_ascii() && get_general_category(c) == GeneralCategory::Format;
+    if !text.chars().any(|c| control(c) || format(c)) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
         match c as u32 {
+            _ if format(c) => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
             _ if !control(c) => out.push(c),
             0x7F => out.push_str("^?"),
             code @ 0x80..=0x9F => {
@@ -304,6 +313,31 @@ mod tests {
         assert_eq!(lines[2], "    첫 줄");
         assert_eq!(lines[3], "    둘째 줄");
         assert_eq!(response(Vec::new()).to_human(), "결과 없음\n");
+    }
+
+    /// 서식 문자(Cf)는 `\u{…}` 꼴이 된다. 사람용 출력의 경로·헤딩·snippet 에 그대로 나가지 않는다.
+    #[test]
+    fn format_characters_are_made_visible() {
+        assert_eq!(visible("a\u{202e}b\u{200b}c"), "a\\u{202e}b\\u{200b}c");
+        assert_eq!(
+            visible("\u{2066}x\u{2069}\u{feff}\u{ad}"),
+            "\\u{2066}x\\u{2069}\\u{feff}\\u{ad}"
+        );
+        // 서식 문자가 아닌 글자(한글, 결합 문자, 이모지)는 그대로다.
+        assert!(matches!(visible("한글 e\u{301} 😀"), Cow::Borrowed(_)));
+        let mut h = hit(0, "본문 \u{202e}txt.exe");
+        h.path = "/notes/\u{202e}dm.exe".into();
+        h.heading_path = vec!["H\u{200d}1".into()];
+        let text = response(vec![h]).to_human();
+        assert!(
+            !text
+                .chars()
+                .any(|c| get_general_category(c) == GeneralCategory::Format),
+            "{text:?}"
+        );
+        assert!(text.contains("/notes/\\u{202e}dm.exe"));
+        assert!(text.contains("[H\\u{200d}1]"));
+        assert!(text.contains("    본문 \\u{202e}txt.exe"));
     }
 
     #[test]
