@@ -4,8 +4,9 @@
 //! 검색 뒤 `lookahead` 번 안에 연(Read) 대상 말뭉치 노트(`.md`)들(암묵적 정답 후보).
 //! 출력은 비공개 자료다. 저장소 밖이나 `data/private/` 아래에만 써라.
 //!
-//! 잡는 범위: 명령(또는 Grep 경로)에 말뭉치 경로 조각이 든 검색만 잡는다. 작업 폴더가 말뭉치라 상대 경로로
-//! 검색한 호출과, 하위 폴더의 서브에이전트 기록은 빠진다. 그래서 씨앗 수는 실제 검색 수보다 적다.
+//! 잡는 범위: 명령(또는 Grep 경로)에 말뭉치 경로 조각이 경로 성분으로 든 검색만 잡는다. 조각 앞뒤가 이름을
+//! 잇는 글자면(`-Users-u-Documents-Notes-x` 같은 세션 기록 폴더 이름) 말뭉치가 아니다. 작업 폴더가 말뭉치라
+//! 상대 경로로 검색한 호출과, 하위 폴더의 서브에이전트 기록은 빠진다. 그래서 씨앗 수는 실제 검색 수보다 적다.
 //! 비밀처럼 보이는 줄([`crate::notes::looks_secret`])이 질의에 있으면 씨앗을 버리고, 직전 지시에서는 그 줄을 지운다.
 
 use std::fs::File;
@@ -57,23 +58,48 @@ fn is_search_command(command: &str) -> bool {
         })
 }
 
+/// 경로 이름을 잇는 글자. 말뭉치 경로 조각의 앞뒤에 이게 붙어 있으면 다른 이름의 일부다.
+fn continues_name(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+/// `text` 에서 `root` 조각이 경로 성분 경계로 나오는 자리 뒤의 나머지들.
+fn after_root<'a>(text: &'a str, root: &'a str) -> impl Iterator<Item = &'a str> {
+    let root = root.trim_end_matches('/');
+    text.match_indices(root).filter_map(move |(at, _)| {
+        let rest = &text[at + root.len()..];
+        // 조각이 `/` 로 시작하면 그 `/` 가 앞 경계다.
+        let glued_before =
+            !root.starts_with('/') && text[..at].chars().next_back().is_some_and(continues_name);
+        let glued_after = rest.chars().next().is_some_and(continues_name);
+        (!glued_before && !glued_after).then_some(rest)
+    })
+}
+
 /// `path` 안에서 `root` 조각 뒤의 상대 경로. 조각 바로 뒤가 `/` 이거나 경로 끝이어야 한다
 /// (`/notes` 가 `/notes-old/a.md` 를 잡지 않게).
 fn relative(path: &str, root: &str) -> Option<String> {
-    let root = root.trim_end_matches('/');
-    path.match_indices(root).find_map(|(at, _)| {
-        let rest = &path[at + root.len()..];
+    after_root(path, root).find_map(|rest| {
         (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/').to_owned())
     })
 }
 
+/// 명령이나 경로에 `root` 조각이 경로 성분으로 나오는가.
+fn mentions_root(text: &str, root: &str) -> bool {
+    after_root(text, root).next().is_some()
+}
+
+/// 하네스가 넣은 기록이라고 표시돼 있는가.
+fn harness_flagged(record: &Value) -> bool {
+    ["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"]
+        .iter()
+        .any(|key| record.get(key).and_then(Value::as_bool) == Some(true))
+}
+
 /// 사용자가 쓴 지시가 아니라 하네스가 넣은 글(스킬 본문·작업 알림·압축 요약·system-reminder 등)인가.
 fn injected(record: &Value, text: &str) -> bool {
-    let flag = |key: &str| record.get(key).and_then(Value::as_bool) == Some(true);
     let text = text.trim_start();
-    flag("isMeta")
-        || flag("isCompactSummary")
-        || flag("isVisibleInTranscriptOnly")
+    harness_flagged(record)
         || [
             "<task-notification>",
             "<system-reminder>",
@@ -86,6 +112,24 @@ fn injected(record: &Value, text: &str) -> bool {
         ]
         .iter()
         .any(|prefix| text.starts_with(prefix))
+}
+
+/// 슬래시 명령 기록(`<command-name>…<command-args>…</command-args>`)에서 사용자가 붙인 인자.
+fn command_args(text: &str) -> Option<&str> {
+    let start = text.find("<command-args>")? + "<command-args>".len();
+    let end = start + text[start..].find("</command-args>")?;
+    Some(text[start..end].trim()).filter(|args| !args.is_empty())
+}
+
+/// 사용자가 쓴 지시. 하네스가 넣은 글이면 `None` 이다. 슬래시 명령 기록은 사용자가 붙인 인자만 지시로 본다.
+fn instruction(record: &Value, text: String) -> Option<String> {
+    if !injected(record, &text) {
+        return Some(text);
+    }
+    if harness_flagged(record) || !text.trim_start().starts_with("<command-") {
+        return None;
+    }
+    command_args(&text).map(str::to_owned)
 }
 
 /// 비밀처럼 보이는 줄을 지운다.
@@ -130,7 +174,7 @@ fn session_events(path: &Path, root: &str) -> Result<Vec<Event>> {
             .to_owned();
         match record.get("type").and_then(Value::as_str) {
             Some("user") => {
-                if let Some(text) = user_text(message).filter(|text| !injected(&record, text)) {
+                if let Some(text) = user_text(message).and_then(|text| instruction(&record, text)) {
                     last_user = without_secrets(&text).chars().take(CONTEXT_CHARS).collect();
                 }
             }
@@ -146,7 +190,7 @@ fn session_events(path: &Path, root: &str) -> Result<Vec<Event>> {
                     let field = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("");
                     let event = match item.get("name").and_then(Value::as_str) {
                         Some("Bash")
-                            if field("command").contains(root)
+                            if mentions_root(field("command"), root)
                                 && is_search_command(field("command")) =>
                         {
                             Event::Search {
@@ -156,7 +200,7 @@ fn session_events(path: &Path, root: &str) -> Result<Vec<Event>> {
                                 user_context: last_user.clone(),
                             }
                         }
-                        Some("Grep") if field("path").contains(root) => Event::Search {
+                        Some("Grep") if mentions_root(field("path"), root) => Event::Search {
                             timestamp: timestamp.clone(),
                             tool: "grep-tool",
                             query: field("pattern").to_owned(),
@@ -371,6 +415,27 @@ mod tests {
             relative("/x/notes-old/y/notes/c.md", "/notes/"),
             Some("c.md".into())
         );
+        // 조각이 `/` 로 시작하지 않으면 앞쪽 경계도 본다(세션 기록 폴더 이름에 붙은 조각).
+        assert_eq!(relative("/a/-Users-u-Notes/x.md", "Notes"), None);
+        assert_eq!(relative("/a/Notes/x.md", "Notes"), Some("x.md".into()));
+    }
+
+    #[test]
+    fn searches_count_only_when_the_root_is_a_path_component() {
+        assert!(mentions_root("rg 빵 ~/Documents/Notes/a", "Notes"));
+        assert!(mentions_root("cd ~/Documents/Notes; rg 빵", "Notes"));
+        assert!(mentions_root("rg 빵 \"$HOME/Notes\"", "Notes"));
+        assert!(mentions_root("/home/u/Notes", "/Notes"));
+        assert!(!mentions_root(
+            "rg 빵 ~/.claude/projects/-Users-u-Documents-Notes-x/",
+            "Notes"
+        ));
+        assert!(!mentions_root(
+            "rg 빵 ~/.claude/projects/-Users-u-Documents-Notes/",
+            "Notes"
+        ));
+        assert!(!mentions_root("rg 빵 ~/NotesOld/a", "Notes"));
+        assert!(!mentions_root("rg 빵 /home/u/Notes-old", "/Notes"));
     }
 
     #[test]
@@ -380,6 +445,28 @@ mod tests {
         assert!(injected(&plain, "<system-reminder>\n…"));
         assert!(injected(&plain, "Base directory for this skill: /x"));
         assert!(injected(&serde_json::json!({"isMeta": true}), "아무 글"));
+        // 슬래시 명령은 사용자가 붙인 인자만 지시로 남는다.
+        let command = "<command-message>x</command-message>\n<command-name>/x</command-name>\n<command-args>노트에서 빵 레시피 찾아줘</command-args>";
+        assert_eq!(
+            instruction(&plain, command.into()),
+            Some("노트에서 빵 레시피 찾아줘".into())
+        );
+        assert_eq!(
+            instruction(
+                &plain,
+                "<command-name>/clear</command-name>\n<command-args></command-args>".into()
+            ),
+            None
+        );
+        assert_eq!(
+            instruction(&serde_json::json!({"isMeta": true}), command.into()),
+            None
+        );
+        assert_eq!(instruction(&plain, "<system-reminder>x".into()), None);
+        assert_eq!(
+            instruction(&plain, "빵 찾아줘".into()),
+            Some("빵 찾아줘".into())
+        );
         assert_eq!(
             without_secrets("찾아줘\nexport GITHUB_TOKEN=ghp_a1b2c3d4e5f6g7h8i9j0k1l2\n끝"),
             "찾아줘\n끝"

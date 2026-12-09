@@ -204,7 +204,8 @@ enum Command {
 }
 
 /// 경로를 절대 경로로 풀고, 이미 있는 가장 가까운 조상을 `canonicalize` 한다(심볼릭 링크·`..` 해소).
-/// 아직 없는 꼬리 부분에 `..` 가 있으면 오류다.
+/// 아직 없는 꼬리 부분에 `..` 가 있으면 오류다. 끊긴 심볼릭 링크도 "있는" 것으로 쳐서 풀다가 오류가 난다
+/// (없는 꼬리로 보면 그 링크를 따라 쓰는 파일이 엉뚱한 곳에 생긴다).
 fn resolve_path(path: &Path) -> Result<PathBuf> {
     use std::path::Component;
     let absolute = if path.is_absolute() {
@@ -214,10 +215,18 @@ fn resolve_path(path: &Path) -> Result<PathBuf> {
     };
     let components: Vec<Component<'_>> = absolute.components().collect();
     let mut split = components.len();
-    while split > 1 && !components[..split].iter().collect::<PathBuf>().exists() {
+    while split > 1
+        && fs::symlink_metadata(components[..split].iter().collect::<PathBuf>()).is_err()
+    {
         split -= 1;
     }
-    let mut resolved = fs::canonicalize(components[..split].iter().collect::<PathBuf>())?;
+    let existing: PathBuf = components[..split].iter().collect();
+    let mut resolved = fs::canonicalize(&existing).with_context(|| {
+        format!(
+            "{} 를 풀지 못했다(끊긴 심볼릭 링크일 수 있다)",
+            existing.display()
+        )
+    })?;
     for component in &components[split..] {
         match component {
             Component::Normal(name) => resolved.push(name),
@@ -518,6 +527,7 @@ fn main() -> Result<()> {
                     "model": summary.model,
                     "rubric": summary.rubric,
                     "cli_versions": summary.cli_versions,
+                    "models": summary.models,
                     "judged_now": summary.judged_now,
                     "skipped": summary.skipped,
                     "judged": summary.judged,
@@ -525,6 +535,9 @@ fn main() -> Result<()> {
                     "pairs": summary.pairs,
                     "wall_secs": summary.wall_secs,
                     "cost_usd": summary.cost_usd,
+                    "thinking_tokens": summary.thinking_tokens,
+                    "failed_attempts": summary.failed_attempts,
+                    "failed_cost_usd": summary.failed_cost_usd,
                 })
             );
         }
@@ -684,6 +697,15 @@ mod tests {
         fs::create_dir_all(repo.join("results")).unwrap();
         std::os::unix::fs::symlink(repo.join("results"), repo.join("data/private/link")).unwrap();
         assert!(ensure_private(&repo.join("data/private/link/x.jsonl")).is_err());
+        // 끊긴 링크(대상이 아직 없다)를 거쳐 공개 경로에 쓰는 경우.
+        std::os::unix::fs::symlink(
+            repo.join("results/dangle.jsonl"),
+            repo.join("data/private/dangle.jsonl"),
+        )
+        .unwrap();
+        assert!(ensure_private(&repo.join("data/private/dangle.jsonl")).is_err());
+        std::os::unix::fs::symlink(repo.join("gone"), repo.join("data/private/gone")).unwrap();
+        assert!(ensure_private(&repo.join("data/private/gone/x.jsonl")).is_err());
         // 작업 트리의 `.git` 이 파일이어도(worktree) 루트로 본다.
         let worktree = base.join("worktree");
         fs::create_dir_all(&worktree).unwrap();
