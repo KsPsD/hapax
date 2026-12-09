@@ -56,6 +56,14 @@ hapax-bench notes-search   --corpus corpus.json --arm m --topics topics.tsv --ou
 hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.run \
                   [--extra extra.tsv] [--needs needs.tsv] --out-dir packets   # 판정 풀·묶음
 hapax-bench judge --packets packets --model opus --out judgments/opus [--qid q1]   # LLM 판정 → qrels
+
+# 에이전트 과제 A/B — 작업 폴더(내보낸 트리)는 git 저장소 밖에 둔다
+hapax-bench notes-export --corpus corpus.json --out ~/.cache/hapax/ab/export      # 사본 → 파일 트리
+hapax-bench notes-query  --corpus corpus.json --arm ws -k 10 검색어               # 사람이 읽는 hit
+hapax-bench ab-run   --export ~/.cache/hapax/ab/export --corpus corpus.json --tasks needs.tsv \
+                     --reps 3 --jobs 2 --out ab/runs                              # A·B 실행 기록
+hapax-bench ab-score --runs ab/runs --export ~/.cache/hapax/ab/export --qrels all.qrels --out ab/score
+hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv                # 과제 쌍대 비교
 ```
 
 - **말뭉치 설정**(JSON, 저장소 밖에 둔다): `{"name": "notes", "root": "/path/to/notes", "exclude_dirs": ["Archive/"], "exclude_if_contains": ["회사명"]}`. 무엇을 빼는지 자체가 사적 정보라서 설정 파일로 둔다. `exclude_dirs` 는 상대 경로의 문자열 접두라서 폴더는 끝에 `/` 를 붙인다. `exclude_if_contains` 는 파일 이름과 본문을 ASCII 대소문자 무시로 본다.
@@ -74,6 +82,13 @@ hapax-bench judge --packets packets --model opus --out judgments/opus [--qid q1]
   - 이미 판정한 질의는 건너뛰어 끊긴 판정을 이어 간다. 부르기 전에 남은 판정을 모두 지금 조건(모델 이름·기준·묶음·플래그·CLI 판)과 문서 집합으로 대조하고, 다르면 멈춘다. `--model` 별칭이 가리키는 실제 모델이 바뀌어도 새 판정을 쓰기 전에 멈춘다. 그래서 한 출력 폴더의 `all.qrels` 는 늘 한 조건의 판정이다. `summary.json` 은 폴더 전체를 모은다.
   - CLI 판이 다르면 이어 가지 못하므로, 한 평가셋을 판정하는 동안에는 Claude Code 판이 바뀌지 않게 한다(자동 업데이트를 끄거나 한 번에 끝낸다). 판이 바뀌었으면 새 폴더에서 전부 다시 판정한다.
   - 판정 일치도는 `hapax-eval agree` 로 잰다.
+  - 한계: 판정자 `claude` 는 부모 환경을 그대로 받는다. Claude Code 세션 안에서 돌리면 부모 세션의 `CLAUDE_CODE_*` 변수(플러그인 폴더·맥락 한도 등)가 따라 들어간다. `ab-run` 은 이것을 지우고 띄운다. 판정자도 평가셋 풀을 새로 판정할 때 같은 방식으로 바꾼다(지금 바꾸면 공식 판정과 조건이 갈린다).
+- **에이전트 과제 A/B**(결정 009)는 Claude Code 에이전트에게 정보 요구를 주고 맞는 노트를 최대 3개 고르게 한다. A 는 Read·Grep·Glob, B 는 A 에 Bash 로 `vault-search` 한 명령을 더한다.
+  - `notes-export` 는 사본을 파일 트리(`<out>/tree/`)로 풀고, 사본·트리 지문을 트리 밖 `export.json` 에 남긴다. 파일 내용은 사본 본문에서 첫 제목 줄을 뗀 것이다(비밀처럼 보여 버린 줄은 사본처럼 없다).
+  - `vault-search` 는 이 실행 파일의 다른 이름이다. `ab-run` 이 실행 파일을 출력 폴더의 `bin/vault-search` 로 복사해(실험 중 다시 빌드해도 바뀌지 않게) B 의 PATH 맨 앞에 두고, 말뭉치 설정을 환경 변수(`HAPAX_VAULT_CORPUS`)로 알려 준다. 출력은 `notes-query` 와 같다: 순위·경로·점수, 본문에서 질의 단어 종류가 가장 많이 든 줄 2개(줄 번호는 내보낸 파일 기준, 120자).
+  - `ab-run` 은 (과제, 반복, 조건)을 고정 시드로 섞어 `claude -p --restricted --safe-mode --setting-sources "" --effort high --strict-mcp-config --permission-mode dontAsk --output-format stream-json` 을 트리에서 돌린다. 부모의 `CLAUDECODE`·`CLAUDE_*`·`HAPAX_*` 환경을 지우고 자동 업데이트를 끈다. 실행마다 init 줄로 도구·MCP·권한 모드·작업 폴더·CLI 판을 확인해 어긋나면 멈춘다. 트리가 git 작업 트리 안이면 거부한다(Claude Code 가 저장소 상태를 맥락에 넣는다).
+  - 실행마다 `<id>.stream.jsonl`·`<id>.stderr.txt`·`<id>.meta.json`(조건·실제 모델·시간)을 남긴다. 조건 기록이 있는 실행은 건너뛰어 이어 가고, 조건(모델·플래그·프롬프트·CLI 판·트리·검색 도구)이 다르면 멈춘다. 시간 제한을 넘긴 실행은 끝난 것(실패)으로 친다. 결과 줄이 없거나 오류 결과(API 오류·한도)인 실행은 `<id>.failed-<n>.*` 로 옮기고 다시 돌며, 그래도 안 되면 전체를 멈춘다.
+  - `ab-score` 는 마지막 `ANSWER:` 줄의 경로(최대 3)를 트리 경로로 맞춰(트리 절대 경로·`./` 를 떼고, 없으면 `.md` 를 붙여 본다) 등급을 매긴다. 트리에 없는 경로는 0, 판정이 없는 경로는 `unjudged.tsv` 에 적고 지표 파일을 쓰지 않는다(`pool --depth 0 --extra unjudged.tsv` 로 따로 판정해 `--qrels` 로 더한다). 지표: 도달률(첫 경로 ≥ 1), 하나라도 ≥ 1, 첫 경로 = 2, 처리 입력 토큰(입력 + 캐시 생성 + 캐시 읽기, 결과 줄 합계), 출력 토큰, 마지막 턴 맥락, 도구 호출, 턴(API 응답 수), 시간, 명목 비용. 과제별 반복 평균을 `<지표>.<a|b>.tsv` 로 쓴다.
 
 ## 결정성과 색인 지문
 
