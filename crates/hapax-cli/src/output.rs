@@ -61,11 +61,10 @@ impl Response {
                 stale.added,
                 stale.changed,
                 stale.removed,
-                match (stale.config, stale.skipped) {
-                    (true, true) => " · 설정 바뀜 · 건너뛴 폴더·이름 바뀜",
-                    (true, false) => " · 설정 바뀜",
-                    (false, true) => " · 건너뛴 폴더·이름 바뀜",
-                    (false, false) => "",
+                if stale.skipped {
+                    " · 건너뛴 폴더·이름 바뀜"
+                } else {
+                    ""
                 },
                 self.corpus,
                 self.arm
@@ -166,12 +165,14 @@ mod tests {
             added: 1,
             changed: 2,
             removed: 3,
-            config: true,
-            skipped: false,
+            skipped: true,
         });
         let text = r.to_human();
         let lines: Vec<&str> = text.lines().collect();
-        assert!(lines[0].starts_with("⚠ 색인이 낡았다(추가 1 · 변경 2 · 삭제 3 · 설정 바뀜)"));
+        assert!(
+            lines[0]
+                .starts_with("⚠ 색인이 낡았다(추가 1 · 변경 2 · 삭제 3 · 건너뛴 폴더·이름 바뀜)")
+        );
         assert_eq!(lines[1], "1.00  /notes/0.md:1-1  [H1 › H2]");
         assert_eq!(lines[2], "    첫 줄");
         assert_eq!(lines[3], "    둘째 줄");

@@ -291,6 +291,29 @@ impl Filter {
             .any(|d| relative.starts_with(d.as_str()))
     }
 
+    /// 파일 이름(확장자 뺀 것)이나 내용에 제외 문자열이 있는가(ASCII 대소문자 무시). [`Filter::note_text`] 가
+    /// `None` 을 내는 조건과 같다. 바이트로 보므로 UTF-8 이 아닌 내용에도 쓸 수 있다(CLI 가 hit 를 낼 때 지금
+    /// 파일에 다시 건다).
+    pub fn excluded_by_content(&self, file: &Path, bytes: &[u8]) -> bool {
+        if self.needles.is_empty() {
+            return false;
+        }
+        let body = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes);
+        let title = file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut text = Vec::with_capacity(title.len() + 1 + body.len());
+        text.extend_from_slice(title.as_bytes());
+        text.push(b'\n');
+        text.extend_from_slice(body);
+        text.make_ascii_lowercase();
+        self.needles.iter().any(|needle| {
+            let needle = needle.as_bytes();
+            needle.is_empty() || text.windows(needle.len()).any(|w| w == needle)
+        })
+    }
+
     /// 파일 내용(UTF-8)으로 색인되는 글을 만든다. 내용 제외 규칙에 걸리면 `None`, 아니면 (글, 버린 비밀 줄 수).
     pub fn note_text(&self, file: &Path, body: &str) -> Option<(String, usize)> {
         // BOM 은 본문이 아니다. 남기면 첫 낱말에 붙는다.
@@ -677,6 +700,41 @@ mod tests {
         let mut none = Vec::new();
         assert!(walk(&root.join("없는 폴더"), &mut none, &mut Skipped::default()).is_err());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 바이트로 보는 내용 제외가 `note_text` 의 제외와 같다.
+    #[test]
+    fn excluded_by_content_matches_note_text() {
+        let config = CorpusConfig {
+            name: "t".into(),
+            root: "/r".into(),
+            exclude_dirs: Vec::new(),
+            exclude_if_contains: vec!["Acme".into(), "줄\n다음".into()],
+        };
+        let filter = Filter::new(&config);
+        for (file, body) in [
+            ("/r/a.md", "평범한 글"),
+            ("/r/a.md", "ACME 언급"),
+            ("/r/acme-memo.md", "이름으로 빠진다"),
+            ("/r/a.md", "\u{feff}acme 가 BOM 뒤에"),
+            ("/r/a.md", "첫 줄\n다음 줄"),
+            ("/r/줄.md", "다음 줄"),
+            ("/r/a.md", "aCmE"),
+            ("/r/a.md", ""),
+        ] {
+            let path = Path::new(file);
+            assert_eq!(
+                filter.excluded_by_content(path, body.as_bytes()),
+                filter.note_text(path, body).is_none(),
+                "{file} {body:?}"
+            );
+        }
+        assert!(filter.excluded_by_content(Path::new("/r/a.md"), &[0xFF, b'a', b'c', b'm', b'e']));
+        let none = Filter::new(&CorpusConfig {
+            exclude_if_contains: Vec::new(),
+            ..config
+        });
+        assert!(!none.excluded_by_content(Path::new("/r/acme.md"), b"acme"));
     }
 
     #[test]

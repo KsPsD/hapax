@@ -1,10 +1,11 @@
-//! 검색 한 번: 질의 분석 → TAAT BM25 → hit 마다 지금 파일로 신선도 확인·snippet·헤딩 경로(·explain).
+//! 검색 한 번: 질의 분석 → TAAT BM25 → hit 마다 지금 파일로 신선도 확인·제외 규칙 다시 걸기·snippet·헤딩 경로
+//! (·explain).
 
 use std::fs;
 
 use anyhow::{Context, Result, ensure};
 use hapax_core::analysis::{Analyzer, hex};
-use hapax_core::corpus::docid;
+use hapax_core::corpus::{Filter, docid};
 use hapax_core::index::Index;
 use hapax_core::search::{Bm25, Searcher, group_terms};
 use serde::Serialize;
@@ -141,9 +142,14 @@ pub struct Request<'q> {
 }
 
 /// 검색해 hit 를 만든다. `index` 와 `manifest` 는 짝이 맞아야 한다(문서 번호 ↔ 파일).
+///
+/// `filter` 는 **지금** 설정의 제외 규칙이다. hit 마다 다시 건다: 상대 경로가 제외 폴더 아래이거나, 지금 파일
+/// 바이트(또는 파일 이름)에 제외 문자열이 있으면 그 hit 는 내지 않는다. 색인 뒤에 파일에 제외 문자열을 넣은 경우를
+/// 막는다. 그래서 hit 가 k 개보다 적을 수 있다.
 pub fn search(
     index: &Index,
     manifest: &Manifest,
+    filter: &Filter,
     analyzer: &Analyzer,
     request: Request<'_>,
     timings: &mut Timings,
@@ -178,8 +184,17 @@ pub fn search(
             "색인의 문서 {} id {id} 가 manifest 의 경로와 맞지 않는다",
             hit.doc
         );
+        if filter.excluded_by_dir(&entry.path) {
+            continue;
+        }
         let path = manifest.root.join(&entry.path);
         let bytes = fs::read(&path).ok();
+        if bytes
+            .as_deref()
+            .is_some_and(|b| filter.excluded_by_content(std::path::Path::new(&entry.path), b))
+        {
+            continue;
+        }
         let stale = match (&bytes, &entry.sha256) {
             (Some(bytes), Some(expected)) => hex(&Sha256::digest(bytes)) != *expected,
             _ => true,

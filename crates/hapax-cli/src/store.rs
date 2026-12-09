@@ -6,14 +6,18 @@
 //! fingerprint·읽기 규칙 판이 다르거나, 파일이 더해지거나·바뀌거나·지워졌거나, 색인과 manifest 의 짝이 깨졌으면 낡은 것이다.
 //!
 //! - `auto`: 낡았으면 배타 잠금을 잡고 다시 확인한 뒤(그사이 다른 프로세스가 고쳤을 수 있다) 재색인한다.
-//! - `never`: 옛 색인으로 검색하되 낡은 정도(추가·변경·삭제·설정)를 응답에 싣는다. 옛 색인을 쓸 수 없으면
-//!   (없다, 짝이 깨졌다, 분석이나 읽기 규칙 판이 바뀌었다) 오류다 — 그 색인의 hit 는 지금 파일과 대응할 수 없기 때문이다.
+//! - `never`: 옛 색인으로 검색하되 낡은 정도(추가·변경·삭제, 건너뛴 폴더·이름 수 변화)를 응답에 싣는다. 옛 색인을
+//!   쓸 수 없으면 오류다: 없다, 짝이 깨졌다, 분석이나 읽기 규칙 판이 바뀌었다, 설정이 바뀌었다. 앞의 넷은 그 색인의
+//!   hit 를 지금 파일과 대응할 수 없어서고, 설정은 지금 제외 규칙이 옛 색인에 효력이 없어서다.
+//!
+//! hit 를 낼 때는 지금 설정의 제외 규칙(폴더, 지금 바이트의 내용)을 다시 건다([`crate::query`]). 색인 뒤 파일에
+//! 제외 문자열을 넣었으면 그 hit 는 나오지 않는다.
 //!
 //! # 잠금
 //!
 //! `<캐시>/corpora/<이름>/.lock` 에 `File::lock`(배타)·`File::lock_shared`(공유)를 건다. 재색인은 배타 잠금 아래서만
-//! 한다. 읽는 쪽은 manifest·색인 헤더·색인을 읽는 동안 공유 잠금을 쥔다 — 그래서 쓰는 쪽의 두 rename(색인 → manifest)
-//! 사이를 읽지 않는다. 잠금은 같은 캐시를 쓰는 프로세스 사이의 약속이다(파일 시스템이 강제하지 않는다).
+//! 한다. 읽는 쪽은 공유 잠금을 먼저 잡고 폴더를 걸은 뒤 manifest·색인 헤더·색인을 읽는다 — 그래서 쓰는 쪽의 두
+//! rename(색인 → manifest) 사이를 읽지 않고, 걷기와 manifest 사이에 재색인이 끼지 않는다. 잠금은 같은 캐시를 쓰는 프로세스 사이의 약속이다(파일 시스템이 강제하지 않는다).
 
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
@@ -62,12 +66,16 @@ pub struct Check {
 
 impl Check {
     pub fn fresh(&self) -> bool {
-        self.usable() && !self.config_changed && !self.skipped_changed && self.files.is_empty()
+        self.usable() && !self.skipped_changed && self.files.is_empty()
     }
 
-    /// 옛 색인으로 검색할 수 있는가: 있고, 짝이 맞고, 분석과 읽기 규칙 판이 같다.
+    /// `never` 가 옛 색인으로 검색할 수 있는가: 있고, 짝이 맞고, 분석·읽기 규칙 판·설정이 같다.
     pub fn usable(&self) -> bool {
-        self.missing.is_none() && !self.pair_broken && !self.analysis_changed && !self.rules_changed
+        self.missing.is_none()
+            && !self.pair_broken
+            && !self.analysis_changed
+            && !self.rules_changed
+            && !self.config_changed
     }
 
     /// 사람이 읽는 요약.
@@ -111,8 +119,6 @@ pub struct StaleReport {
     pub added: usize,
     pub changed: usize,
     pub removed: usize,
-    /// 설정 파일이 바뀌었다(제외 규칙·루트가 다를 수 있다).
-    pub config: bool,
     /// 걷기에서 건너뛴 폴더·이름(읽을 수 없는 폴더, UTF-8 아닌 이름) 수가 바뀌었다.
     pub skipped: bool,
 }
@@ -225,10 +231,11 @@ pub fn prepare(
     timings: &mut Timings,
 ) -> Result<Prepared> {
     let arm = analyzer.arm();
-    let current = scan(corpus.root())?;
-    timings.mark("walk");
     let lock = open_lock(corpus)?;
     lock.lock_shared().context("공유 잠금을 잡지 못했다")?;
+    timings.mark("lock");
+    let current = scan(corpus.root())?;
+    timings.mark("walk");
     let (mut check, loaded) = inspect(corpus, arm, analysis, &current);
     timings.mark("compare");
     if check.fresh()
@@ -273,7 +280,6 @@ pub fn prepare(
                     added: check.files.added,
                     changed: check.files.changed,
                     removed: check.files.removed,
-                    config: check.config_changed,
                     skipped: check.skipped_changed,
                 }),
             })

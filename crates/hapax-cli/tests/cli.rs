@@ -304,7 +304,7 @@ fn stale_files_and_config_under_never_and_auto() {
     let r = f.search("rust", &["--refresh", "never"]);
     assert_eq!(
         stale(&r),
-        serde_json::json!({"added": 0, "changed": 1, "removed": 0, "config": false, "skipped": false})
+        serde_json::json!({"added": 0, "changed": 1, "removed": 0, "skipped": false})
     );
     assert_eq!(r["refreshed"], false);
     // 사람용 출력의 맨 위는 경고 줄이다.
@@ -353,24 +353,81 @@ fn stale_files_and_config_under_never_and_auto() {
     assert_eq!(gone["line_range"], Value::Null);
     assert_eq!(f.search("rust", &[])["refreshed"], true);
 
-    // 설정 변경(제외 폴더를 더한다).
+    // 설정 변경(제외 폴더를 더한다): never 는 옛 색인을 쓰지 않는다(지금 제외 규칙이 효력이 없으므로).
     f.config(&["a/"], &[]);
-    let r = f.search("형태소", &["--refresh", "never"]);
-    assert_eq!(
-        stale(&r),
-        serde_json::json!({"added": 0, "changed": 0, "removed": 0, "config": true, "skipped": false})
-    );
-    assert_eq!(
-        r["hits"].as_array().unwrap().len(),
-        1,
-        "옛 색인에는 아직 있다"
-    );
+    let out = f.run(&[
+        "search",
+        "형태소",
+        "--corpus",
+        "t",
+        "--json",
+        "--refresh",
+        "never",
+    ]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("설정이 바뀌었다"));
     let r = f.search("형태소", &[]);
     assert_eq!(r["refreshed"], true);
     assert!(
         r["hits"].as_array().unwrap().is_empty(),
         "새 설정으로 빠졌다"
     );
+}
+
+/// 리뷰 반례 1: 색인 뒤 설정에 제외 폴더를 더하고 never 로 검색하면, 그 폴더의 본문이 나오지 않는다.
+#[test]
+fn never_does_not_serve_a_folder_excluded_after_indexing() {
+    let f = Fixture::new();
+    f.write("private/two.md", "zebraword 비공개 본문\n");
+    f.write("open.md", "zebraword 공개 본문\n");
+    f.index("ws");
+    f.config(&["private/"], &[]);
+    let out = f.run(&[
+        "search",
+        "zebraword",
+        "--corpus",
+        "t",
+        "--json",
+        "--refresh",
+        "never",
+    ]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("비공개 본문"));
+    let r = f.search("zebraword", &[]);
+    assert_eq!(paths(&r).len(), 1);
+    assert!(paths(&r)[0].ends_with("/open.md"));
+}
+
+/// 리뷰 반례 2: 색인 뒤 파일에 제외 문자열을 넣으면, never 에서도(크기가 바뀐 수정) auto 에서도(크기·mtime 을
+/// 되돌린 수정) 그 hit 는 나오지 않는다. 지금 바이트로 제외 규칙을 다시 걸기 때문이다.
+#[test]
+fn hits_are_refiltered_with_the_current_content() {
+    let f = Fixture::new();
+    f.config(&[], &["acmecorp"]);
+    f.write("a/three.md", "zebraword 셋째 노트\n");
+    f.write("a/four.md", "zebraword 넷째 노트 abcdefgh\n");
+    f.index("ws");
+    f.write("a/three.md", "zebraword 셋째 노트\nAcmeCorp 와의 일\n");
+    let r = f.search("zebraword", &["--refresh", "never"]);
+    assert_eq!(r["stale"]["changed"], 1);
+    assert_eq!(paths(&r).len(), 1, "{r}");
+    assert!(paths(&r)[0].ends_with("/four.md"));
+    assert!(!r.to_string().to_lowercase().contains("acmecorp"));
+
+    // 크기·mtime 이 그대로인 수정: 말뭉치는 최신으로 보이지만(재색인 없음) hit 는 걸러진다.
+    f.index("ws");
+    let four = f.root.join("a/four.md");
+    let mtime = fs::metadata(&four).unwrap().modified().unwrap();
+    f.write("a/four.md", "zebraword 넷째 노트 acmecorp\n");
+    set_mtime(&four, mtime);
+    for refresh in ["auto", "never"] {
+        let r = f.search("zebraword", &["--refresh", refresh]);
+        assert_eq!(r["refreshed"], false, "{refresh}");
+        assert_eq!(r["stale"], Value::Null, "{refresh}");
+        assert!(r["hits"].as_array().unwrap().is_empty(), "{refresh}: {r}");
+    }
 }
 
 #[test]

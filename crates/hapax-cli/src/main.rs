@@ -18,6 +18,7 @@ use hapax_cli::query::{self, MAX_K};
 use hapax_cli::store::{self, Refresh};
 use hapax_cli::timing::Timings;
 use hapax_core::analysis::{Analyzer, Arm, hex};
+use hapax_core::corpus::Filter;
 use hapax_core::search::Bm25;
 
 #[derive(Parser)]
@@ -137,6 +138,7 @@ fn run() -> Result<()> {
             let hits = query::search(
                 &prepared.index,
                 &prepared.manifest.manifest,
+                &Filter::new(&corpus.config),
                 &analyzer,
                 query::Request {
                     query: &query,
