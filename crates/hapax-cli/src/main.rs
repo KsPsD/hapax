@@ -147,7 +147,9 @@ fn run() -> Result<()> {
                     arm.name(),
                     match refresh {
                         Refresh::Auto => "manifest 만 고쳤다(재색인 없음)",
-                        Refresh::Never => "최신으로 본다",
+                        Refresh::Never => {
+                            "최신으로 본다. never 는 manifest 를 고치지 않아 이 파일들을 질의마다 다시 읽는다 — `--refresh auto` 질의나 `hapax index` 한 번이면 정리된다"
+                        }
                     }
                 );
             }
