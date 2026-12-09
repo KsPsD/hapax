@@ -10,7 +10,7 @@
 
 <sub><i>hapax legomenon</i> — 말뭉치에 딱 한 번 나오는 단어. 드문 단어일수록 정보량이 크다(IDF 의 직관).</sub>
 
-[결과](#결과) · [빠른 시작](#빠른-시작) · [평가 방법](#평가-방법) · [구성](#구성) · [로드맵](#로드맵) · [개발](#개발) · [License](#license)
+[결과](#결과) · [빠른 시작](#빠른-시작) · [CLI](#cli-hapax-search) · [평가 방법](#평가-방법) · [구성](#구성) · [로드맵](#로드맵) · [개발](#개발) · [License](#license)
 
 </div>
 
@@ -72,6 +72,27 @@ $B/hapax-eval compare --qrels $Q --base $R/miracl-ko-dev-ws.run --run $R/miracl-
 
 데이터·색인·run 은 저장소 밖 캐시(기본 `~/.cache/hapax`)에 쌓인다. 위치는 `--cache` 나 `HAPAX_CACHE` 로 바꾼다.
 
+## CLI: `hapax search`
+
+에이전트가 셸에서 부르는 검색 명령이다. 데몬 없이 바이너리 하나와 말뭉치별 색인 파일로 돈다. 말뭉치를 이름으로 고르고, 질의마다 폴더를 stat 해 색인이 낡았으면 다시 만든 뒤 답한다. **조용히 낡은 결과는 주지 않는다.**
+
+```sh
+mkdir -p ~/.config/hapax/corpora
+cat > ~/.config/hapax/corpora/notes.json <<'JSON'
+{"name": "notes", "root": "/path/to/notes", "exclude_dirs": [], "exclude_if_contains": []}
+JSON
+
+$B/hapax search "검색할 말" --corpus notes            # 사람용: 점수  경로:시작줄-끝줄  [H1 › H2] + snippet
+$B/hapax search "검색할 말" --corpus notes --json -k 5 # 한 줄 JSON(64 KiB 이하)
+$B/hapax status --corpus notes                        # arm 마다 색인 유무·낡은 정도
+```
+
+- hit 마다 절대 경로, 줄 범위, 헤딩 경로, 320자 이하 snippet 이 붙는다. 에이전트는 그 줄만 열어 보면 된다.
+- 기본값은 ws 분석, BM25 (k1 0.9, b 0.4), k 20, `--refresh auto` 다. `--refresh never` 는 옛 색인으로 답하고 낡은 정도(추가·변경·삭제 수)를 응답에 싣는다.
+- hit 마다 원본 파일의 sha256 을 색인 때와 견줘, 색인 뒤 바뀐 파일이면 `"stale": true` 를 단다.
+- 노트 말뭉치 셋(178–8,166 파일)에서 질의마다 새 프로세스로 띄운 1회 왕복 p95 는 ws 13–113 ms, M 131–558 ms 다. 파일이 바뀐 뒤 첫 질의는 전체 재색인을 하므로 가장 큰 말뭉치에서 ws 4.6 s 가 걸린다. 수치는 [results/w2-cli.md](results/w2-cli.md) 에 있다.
+- 응답 형식·신선도 규칙·snippet 고르는 법·캐시 배치는 [crates/hapax-cli/README.md](crates/hapax-cli/README.md) 에 있다.
+
 ## 평가 방법
 
 |  | 공개 평가 | 비공개 평가 |
@@ -104,8 +125,12 @@ flowchart LR
         C["compare<br/>Δ · CI · Holm p"]
     end
     V{{"승격 판정"}}
+    N[("노트 폴더")]
+    H["hapax search<br/>신선도 확인 · snippet"]
     D --> F
     K --> I
+    K --> H
+    N --> H
     S -- "TREC run" --> E
     S -- "TREC run" --> C
     C --> V
@@ -114,8 +139,9 @@ flowchart LR
 | 경로 | 내용 |
 |---|---|
 | [`crates/hapax-eval`](crates/hapax-eval) | 평가기: TREC qrels·run, nDCG·Recall·MRR, paired bootstrap·randomization test·Holm, 승격 판정 |
-| [`crates/hapax-core`](crates/hapax-core) | 엔진: 분석(ws·M), 단일 파일 역색인(fst 사전·VByte 포스팅·위치), TAAT BM25, 대조용 oracle |
-| [`crates/hapax-bench`](crates/hapax-bench) | 벤치: MIRACL-ko 받기·검증, tantivy BM25 베이스라인(ws·M), hapax 엔진 색인·검색·oracle 대조 |
+| [`crates/hapax-core`](crates/hapax-core) | 엔진: 분석(ws·M), 단일 파일 역색인(fst 사전·VByte 포스팅·위치), TAAT BM25, 대조용 oracle, 노트 말뭉치 읽기(`corpus`) |
+| [`crates/hapax-cli`](crates/hapax-cli) | 검색 CLI `hapax`: 이름으로 고른 말뭉치를 신선도 확인 뒤 검색, hit 마다 경로·줄 범위·헤딩·snippet |
+| [`crates/hapax-bench`](crates/hapax-bench) | 벤치: MIRACL-ko 받기·검증, tantivy BM25 베이스라인(ws·M), hapax 엔진 색인·검색·oracle 대조, CLI 지연 측정 |
 | [`datasets/`](datasets) | 공개 데이터 매니페스트(URL·크기·sha256). 데이터 자체는 저장소에 넣지 않는다 |
 | [`results/`](results) | 측정 기록: 수치, 해석, 재현 절차 |
 | `proofs/` | Lean 4 + Mathlib 증명(3주 차부터) |
@@ -130,7 +156,7 @@ flowchart LR
 | 4 | BM25F(+ BM25+), 에이전트 A/B 최종, held-out 평가셋 최종 비교 | 최종 후보 vs 베이스라인 Δ·CI, A/B Δ |
 
 1주 차: 평가기 ✅ · MIRACL-ko 베이스라인 ✅ · 노트 평가 파일럿 ✅
-2주 차: 에이전트 A/B 파일럿 ✅ · 역색인 + BM25 + oracle ✅ · `hapax search` CLI ⏳
+2주 차: 에이전트 A/B 파일럿 ✅ · 역색인 + BM25 + oracle ✅ · `hapax search` CLI ✅
 
 ### 증명
 
