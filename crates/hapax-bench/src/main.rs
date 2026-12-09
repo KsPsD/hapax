@@ -740,6 +740,8 @@ fn main() -> Result<()> {
             } else {
                 None
             };
+            // 여기부터 Ctrl-C·창 닫기는 도는 claude 를 그룹째 끝내고 멈춘다(자식은 따로 프로세스 그룹이다).
+            ab::install_stop_signals()?;
             let summary = ab::run(&ab::RunOptions {
                 tree: &export.join(notes::EXPORT_TREE),
                 tree_fingerprint: &meta.tree,
@@ -755,6 +757,7 @@ fn main() -> Result<()> {
                 out: &out,
                 search: search.as_ref(),
                 env_pass: &env_pass,
+                signal: Some(&ab::STOP_SIGNAL),
             })?;
             println!("{}", serde_json::to_string(&summary)?);
         }

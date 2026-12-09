@@ -9,8 +9,14 @@
 //!     로 옮겨 다시 돌고, 그래도 안 되면 전체를 멈춘다.
 //! - 자식 `claude` 는 환경을 비우고 허용 목록([`ENV_PASS`]·`LC_*`)만 넘겨 띄운다(부모 세션의 `CLAUDE_*`, 비밀 토큰,
 //!   다른 에이전트로 가는 소켓이 새지 않게). 자동 업데이트를 끄고, 실행 파일은 판 파일 경로로 못 박는다.
-//!   실행마다 init 줄로 도구·MCP·권한 모드·작업 폴더·CLI 판·플러그인을 확인하고, 어긋나면 멈춘다. 실행이 끝날 때마다
-//!   작업 폴더 지문을 다시 잰다.
+//!   - 허용 목록은 `claude` 프로세스까지만 막는다. Bash 도구는 `$SHELL -c` 로 명령을 돌리고, zsh 는 어떻게 떠도
+//!     `$ZDOTDIR/.zshenv`(없으면 `~/.zshenv`)를 읽는다. 홈의 시작 파일이 비밀 변수를 싣는 장비에서는 그 변수가 B 의
+//!     셸 명령에 다시 들어온다(W2 파일럿 뒤 진짜 `claude` 로 잼: 비밀 꼴 이름 11개). 그래서 `ZDOTDIR` 을 출력 폴더의
+//!     빈 폴더([`EMPTY_ZDOTDIR`])로 준다(같은 측정에서 0개).
+//!   - 실행마다 init 줄로 도구·MCP·권한 모드·작업 폴더·CLI 판·플러그인을 확인하고, 어긋나면 멈춘다. 실행이 끝날 때마다
+//!     작업 폴더 지문을 다시 잰다.
+//!   - 멈춤 신호(SIGINT·SIGTERM·SIGHUP, [`install_stop_signals`])를 받으면 도는 실행을 프로세스 그룹째 끝내고 멈춘다.
+//!     Linux 에서는 `ab-run` 이 어떻게 끝나든(`kill -9` 포함) 자식 `claude` 도 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`).
 //! - B 의 Bash 는 `vault-search` 하나로 묶이지 않는다. Claude Code 는 허용 규칙과 따로 작업 폴더 안의 읽기 전용
 //!   명령(`ls`, 파이프 뒤 `grep` 등)을 통과시킨다(W2 파일럿 실측). [`score`] 가 그런 명령 조각을 `other_bash` 로 센다.
 //! - [`score`]: 실행 기록에서 실행별 지표(`runs.tsv`)와 과제별 반복 평균(`<지표>.<a|b>.tsv`, `hapax-eval paired`
@@ -208,6 +214,10 @@ pub struct RunLog {
     /// 부모 환경에서 넘긴 변수 이름(이 밖은 다 지웠다).
     #[serde(default)]
     pub env_passed: Vec<String>,
+    /// 셸 시작 파일을 어떻게 다뤘나. 빈 칸 = 홈의 시작 파일을 그대로 읽었다(W2 파일럿),
+    /// [`EMPTY_ZDOTDIR`] = 빈 `ZDOTDIR` 을 줬다.
+    #[serde(default)]
+    pub shell_startup: String,
     /// 실행 하나의 제한 시간(초). 첫 파일럿 기록에는 없다(0).
     #[serde(default)]
     pub timeout_secs: u64,
@@ -232,26 +242,22 @@ pub struct RunLog {
 }
 
 impl RunLog {
-    fn same_condition(&self, other: &Self) -> bool {
-        (
-            &self.model,
-            &self.flags,
-            &self.prompt,
-            &self.cli_version,
-            &self.tree,
-            &self.search,
-            &self.env_passed,
-            self.timeout_secs,
-        ) == (
-            &other.model,
-            &other.flags,
-            &other.prompt,
-            &other.cli_version,
-            &other.tree,
-            &other.search,
-            &other.env_passed,
-            other.timeout_secs,
-        )
+    /// 조건 칸 가운데 `other` 와 다른 것의 이름(같으면 빈 목록).
+    fn condition_differences(&self, other: &Self) -> Vec<&'static str> {
+        [
+            ("모델", self.model == other.model),
+            ("플래그", self.flags == other.flags),
+            ("프롬프트", self.prompt == other.prompt),
+            ("CLI 판", self.cli_version == other.cli_version),
+            ("트리", self.tree == other.tree),
+            ("검색 도구", self.search == other.search),
+            ("넘긴 환경", self.env_passed == other.env_passed),
+            ("셸 시작 파일", self.shell_startup == other.shell_startup),
+            ("제한 시간", self.timeout_secs == other.timeout_secs),
+        ]
+        .into_iter()
+        .filter_map(|(name, same)| (!same).then_some(name))
+        .collect()
     }
 }
 
@@ -320,7 +326,10 @@ pub fn prepare_search(
 }
 
 /// 자식 `claude` 에 부모 환경에서 그대로 넘기는 변수. 이 밖(과 `LC_*` 밖)은 모두 지운다 — 부모 세션의 `CLAUDE_*`
-/// (플러그인 폴더·맥락 한도·세션 연결), 셸의 비밀 토큰, 다른 에이전트로 가는 소켓이 자식과 그 셸 명령에 닿지 않게.
+/// (플러그인 폴더·맥락 한도·세션 연결), 셸의 비밀 토큰, 다른 에이전트로 가는 소켓이 `claude` 프로세스에 닿지 않게.
+/// 셸 시작 파일이 셸 명령에 다시 싣는 변수는 [`EMPTY_ZDOTDIR`] 로 막는다(zsh. bash 는 `-c` 로 뜰 때 시작 파일을
+/// 읽지 않고, `BASH_ENV` 는 넘기지 않는다). 인증은 `HOME` 아래 구독 로그인을 쓴다 — `ANTHROPIC_API_KEY`·
+/// `CLAUDE_CONFIG_DIR`·프록시·사설 인증서 변수는 넘기지 않으므로, 그것에 기대는 환경에서는 실행이 "응답 없음"으로 멈춘다.
 pub const ENV_PASS: [&str; 10] = [
     "HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", "TMPDIR", "TZ",
 ];
@@ -339,18 +348,31 @@ pub fn inherited_env_to_pass() -> Vec<(String, String)> {
     vars
 }
 
-/// 자식 환경을 비우고 넘길 변수만 넣는다. 자동 업데이트는 끈다. B 는 PATH 맨 앞에 검색 도구 폴더를 두고
-/// 검색 환경을 더한다.
+/// 출력 폴더 안의 시작 파일 없는 폴더. 자식의 `ZDOTDIR` 로 줘서 zsh 가 홈의 시작 파일(`.zshenv`·`.zshrc` 등)을
+/// 읽지 않게 한다. 시스템 시작 파일(`/etc/zsh/*`)은 그대로 읽는다 — Ubuntu 의 `/etc/zsh/zshrc` 는 Claude Code 가
+/// 셸 스냅숏을 뜰 때 `compinit` 을 돌려 이 폴더에 `.zcompdump` 를 쓴다(실측). 이름이 곧 조건 기록의
+/// [`RunLog::shell_startup`] 값이다.
+pub const EMPTY_ZDOTDIR: &str = "empty-zdotdir";
+
+/// zsh 가 `ZDOTDIR` 에서 읽는 시작 파일. [`EMPTY_ZDOTDIR`] 에 있으면 안 된다.
+const ZSH_STARTUP_FILES: [&str; 5] = [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout"];
+
+/// 자식 환경을 비우고 넘길 변수만 넣는다. 자동 업데이트는 끈다. `zdotdir` 가 있으면 `ZDOTDIR` 로 준다.
+/// B 는 PATH 맨 앞에 검색 도구 폴더를 두고 검색 환경을 더한다.
 fn set_child_env(
     command: &mut Command,
     pass: &[(String, String)],
     search: Option<&SearchSetup>,
+    zdotdir: Option<&Path>,
 ) -> Result<()> {
     command.env_clear();
     for (name, value) in pass {
         command.env(name, value);
     }
     command.env("DISABLE_AUTOUPDATER", "1");
+    if let Some(dir) = zdotdir {
+        command.env("ZDOTDIR", dir);
+    }
     if let Some(search) = search {
         let path = pass
             .iter()
@@ -375,7 +397,7 @@ pub fn preflight_search(
 ) -> Result<String> {
     let mut command = Command::new(search.bin_dir.join(crate::query::VAULT_SEARCH));
     command.arg(query);
-    set_child_env(&mut command, env_pass, Some(search))?;
+    set_child_env(&mut command, env_pass, Some(search), None)?;
     let output = command
         .output()
         .context("vault-search 를 실행하지 못했다")?;
@@ -508,6 +530,49 @@ pub struct RunOptions<'a> {
     pub search: Option<&'a SearchSetup>,
     /// 자식에 넘길 부모 환경(보통 [`inherited_env_to_pass`]). 이 밖은 지운다.
     pub env_pass: &'a [(String, String)],
+    /// 멈춤 신호를 받았는지(보통 [`STOP_SIGNAL`]). 서면 도는 실행을 그룹째 끝내고 새 실행을 띄우지 않는다.
+    pub signal: Option<&'a AtomicBool>,
+}
+
+impl RunOptions<'_> {
+    fn signalled(&self) -> bool {
+        self.signal.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+}
+
+/// `ab-run` 이 멈춤 신호(SIGINT·SIGTERM·SIGHUP)를 받았는지. [`install_stop_signals`] 의 처리기가 세운다.
+pub static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+/// SIGINT·SIGTERM·SIGHUP 에 [`STOP_SIGNAL`] 만 세우는 처리기를 건다. 대기 루프가 그것을 보고 도는 실행을 그룹째
+/// 끝낸 뒤 멈추므로, 터미널 Ctrl-C 나 창 닫기에 자식 `claude` 가 고아로 남지 않는다(자식은 시간 초과 때 그룹째
+/// 끝내려고 따로 프로세스 그룹에 띄워서 터미널 신호를 직접 받지 않는다). 두 번째 같은 신호는 기본 동작(바로 끝남)이다.
+#[cfg(unix)]
+pub fn install_stop_signals() -> Result<()> {
+    extern "C" fn on_signal(_: libc::c_int) {
+        STOP_SIGNAL.store(true, Ordering::SeqCst);
+    }
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: 처리기는 원자 변수 하나만 바꾼다(신호 처리기 안에서 해도 되는 일). 구조체는 0 으로 채운 뒤 필요한
+        // 칸만 넣는다.
+        let rc = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESETHAND;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut())
+        };
+        ensure!(
+            rc == 0,
+            "신호 처리기를 걸지 못했다: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn install_stop_signals() -> Result<()> {
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -882,9 +947,29 @@ fn execute(
         .stderr(Stdio::from(fs::File::create(&stderr_path)?));
     #[cfg(unix)]
     {
-        // 시간 초과 때 자식이 띄운 프로세스까지 그룹째 끝내려고 새 프로세스 그룹으로 띄운다.
+        // 시간 초과·멈춤 신호 때 자식이 띄운 프로세스까지 그룹째 끝내려고 새 프로세스 그룹으로 띄운다.
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // ab-run 이 처리기 없이 끝나도(`kill -9` 등) 자식이 고아로 남지 않게 한다. 이 신호는 자식을 띄운 스레드가
+        // 끝날 때 오는데, 그 스레드는 자식을 기다리므로 자식보다 먼저 끝나지 않는다.
+        use std::os::unix::process::CommandExt as _;
+        let parent = libc::pid_t::try_from(std::process::id())?;
+        // SAFETY: fork 뒤 exec 전에 신호 안전한 시스템 호출(prctl·getppid)만 부르고 메모리를 잡지 않는다.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // prctl 전에 부모가 이미 끝났으면 신호가 오지 않으므로 띄우지 않는다.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
     }
     let search = match planned.tools {
         Tools::A => None,
@@ -894,7 +979,12 @@ fn execute(
                 .context("B 조건에는 검색 도구 준비가 필요하다")?,
         ),
     };
-    set_child_env(&mut command, options.env_pass, search)?;
+    set_child_env(
+        &mut command,
+        options.env_pass,
+        search,
+        Some(&options.out.join(EMPTY_ZDOTDIR)),
+    )?;
     let started_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let start = Instant::now();
     let mut child = command
@@ -908,6 +998,12 @@ fn execute(
     let (status, timed_out) = loop {
         if let Some(status) = child.try_wait()? {
             break (Some(status), false);
+        }
+        if options.signalled() {
+            // 조건 기록 없이 남은 출력은 이어 갈 때 "끊긴 실행"으로 옮겨진다.
+            kill_group(&mut child);
+            let _ = child.wait();
+            bail!("{id}: 멈춤 신호를 받아 실행을 끝냈다");
         }
         if Instant::now() >= deadline {
             kill_group(&mut child);
@@ -972,6 +1068,15 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
     );
     fs::create_dir_all(options.out)?;
     let _lock = OutLock::acquire(options.out)?;
+    let zdotdir = options.out.join(EMPTY_ZDOTDIR);
+    fs::create_dir_all(&zdotdir)?;
+    for name in ZSH_STARTUP_FILES {
+        ensure!(
+            !zdotdir.join(name).exists(),
+            "{} 에 {name} 가 있다 — 셸 시작 파일을 막으려는 폴더다",
+            zdotdir.display()
+        );
+    }
     let claude = pin_claude(options.claude)?;
     let cli_version = crate::judge::claude_version(&claude);
     ensure!(
@@ -1033,6 +1138,7 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
             },
             env_removed: Vec::new(),
             env_passed: env_passed.clone(),
+            shell_startup: EMPTY_ZDOTDIR.to_owned(),
             timeout_secs: options.timeout.as_secs(),
             claude_path: claude.to_string_lossy().into_owned(),
             actual_model: String::new(),
@@ -1047,9 +1153,19 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
         let meta = meta_path(options.out, &id);
         if meta.exists() {
             let log = read_log(&meta)?;
-            if !log.same_condition(&expected) {
+            let differences = log.condition_differences(&expected);
+            if !differences.is_empty() {
+                let hint = if differences.contains(&"CLI 판") {
+                    format!(
+                        " 이 폴더는 {} 로 돌았다 — 같은 판으로 이으려면 --claude 로 그 파일을 준다",
+                        log.claude_path
+                    )
+                } else {
+                    String::new()
+                };
                 bail!(
-                    "{id} 가 다른 조건으로 이미 돌았다(모델·플래그·프롬프트·CLI 판·트리·검색 도구·넘긴 환경·제한 시간 중 하나가 다르다) — 다른 --out 을 써라"
+                    "{id} 가 다른 조건으로 이미 돌았다(다른 칸: {}) — 다른 --out 을 써라.{hint}",
+                    differences.join("·")
                 );
             }
             skipped += 1;
@@ -1077,7 +1193,7 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
         for _ in 0..options.jobs.min(total.max(1)) {
             scope.spawn(|| {
                 loop {
-                    if shared.stop.load(Ordering::SeqCst) {
+                    if shared.stop.load(Ordering::SeqCst) || options.signalled() {
                         break;
                     }
                     let Some((item, expected)) = shared.queue.lock().expect("잠금").pop_front()
@@ -1125,6 +1241,12 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
     });
     let errors = shared.errors.into_inner().expect("잠금");
     let (ran, timed_out, failed_attempts) = shared.done.into_inner().expect("잠금");
+    if options.signalled() {
+        bail!(
+            "멈춤 신호를 받아 멈췄다({ran}개 끝남, {}개 남음) — 같은 명령으로 이어 간다. 끊긴 실행의 출력은 그때 <id>.failed-<n>.* 로 옮겨진다",
+            total - ran
+        );
+    }
     if let Some(first) = errors.into_iter().next() {
         return Err(first.context(format!(
             "실행을 멈췄다({ran}개 끝남, {}개 남음) — 원인을 고친 뒤 같은 명령으로 이어 간다",
@@ -1296,44 +1418,129 @@ fn resolve_answer_v1(raw: &str, tree: &str, files: &TreeFiles) -> Option<String>
     files.exact.contains(&with_ext).then_some(with_ext)
 }
 
-/// Bash 명령을 따옴표 밖의 `|`·`;`·`&`·줄바꿈으로 나눈 조각(앞뒤 공백을 떼고, 빈 조각은 뺀다).
-fn command_segments(command: &str) -> Vec<String> {
+/// Bash 명령의 한 조각: 원문과, 따옴표로 묶인 부분·백슬래시로 막은 글자를 `_` 하나로 바꾼 꼴(`bare`).
+/// 연산자·리다이렉트는 `bare` 에서 본다(따옴표 안의 `>` 는 리다이렉트가 아니다).
+#[derive(Debug, PartialEq)]
+struct Segment {
+    text: String,
+    bare: String,
+}
+
+/// Bash 명령을 따옴표 밖의 `|`·`;`·`&&`·`&`·줄바꿈으로 나눈 조각(앞뒤 공백을 떼고, 빈 조각은 뺀다).
+/// - 백슬래시 뒤 글자는 작은따옴표 밖에서 한 글자로 본다(`foo\'s` 는 따옴표를 열지 않는다).
+/// - 리다이렉트 속 `&`(`2>&1`·`>&2`·`&>`)에서는 나누지 않는다.
+fn command_segments(command: &str) -> Vec<Segment> {
+    let chars: Vec<char> = command.chars().collect();
     let mut segments = Vec::new();
-    let mut current = String::new();
+    let (mut text, mut bare) = (String::new(), String::new());
     let mut quote: Option<char> = None;
-    for c in command.chars() {
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
         match quote {
             Some(q) => {
-                if c == q {
+                text.push(c);
+                if c == '\\' && q == '"' && i + 1 < chars.len() {
+                    text.push(chars[i + 1]);
+                    i += 1;
+                } else if c == q {
                     quote = None;
+                    bare.push('_');
                 }
-                current.push(c);
             }
-            None if c == '\'' || c == '"' => {
-                quote = Some(c);
-                current.push(c);
-            }
-            None if matches!(c, '|' | ';' | '&' | '\n') => {
-                segments.push(std::mem::take(&mut current))
-            }
-            None => current.push(c),
+            None => match c {
+                '\\' => {
+                    text.push(c);
+                    bare.push('_');
+                    if let Some(&next) = chars.get(i + 1) {
+                        text.push(next);
+                        i += 1;
+                    }
+                }
+                '\'' | '"' => {
+                    quote = Some(c);
+                    text.push(c);
+                }
+                '&' if bare.ends_with(['>', '<']) || chars.get(i + 1) == Some(&'>') => {
+                    text.push(c);
+                    bare.push(c);
+                }
+                '|' | ';' | '&' | '\n' => {
+                    segments.push(Segment {
+                        text: std::mem::take(&mut text),
+                        bare: std::mem::take(&mut bare),
+                    });
+                }
+                _ => {
+                    text.push(c);
+                    bare.push(c);
+                }
+            },
         }
+        i += 1;
     }
-    segments.push(current);
+    segments.push(Segment { text, bare });
     segments
         .into_iter()
-        .map(|segment| segment.trim().to_owned())
-        .filter(|segment| !segment.is_empty())
+        .map(|s| Segment {
+            text: s.text.trim().to_owned(),
+            bare: s.bare.trim().to_owned(),
+        })
+        .filter(|s| !s.text.is_empty())
         .collect()
 }
 
-/// `vault-search` 검색 조각인가: 첫 낱말이 `vault-search`(경로가 붙어도 된다)이고 리다이렉트·명령 치환이 없다.
-fn is_search_segment(segment: &str) -> bool {
-    let first = segment.split_whitespace().next().unwrap_or("");
+/// 리다이렉트 낱말에서 앞의 fd 번호나 `&>` 의 `&` 를 뗀 나머지(`2>&1` → `>&1`, `&>x` → `>x`).
+fn after_fd(word: &str) -> &str {
+    word.strip_prefix('&')
+        .filter(|rest| rest.starts_with('>'))
+        .unwrap_or_else(|| word.trim_start_matches(|c: char| c.is_ascii_digit()))
+}
+
+/// 출력을 버리거나 합치기만 하는 리다이렉트 낱말: `2>&1`·`>&2`·`2>&-`·`2>/dev/null`·`&>/dev/null`·`2>>/dev/null`.
+fn is_harmless_redirect(word: &str) -> bool {
+    let rest = after_fd(word);
+    if let Some(target) = rest.strip_prefix(">&") {
+        return !word.starts_with('&')
+            && (target == "-"
+                || (!target.is_empty() && target.bytes().all(|b| b.is_ascii_digit())));
+    }
+    matches!(
+        rest.strip_prefix(">>").or_else(|| rest.strip_prefix('>')),
+        Some("/dev/null")
+    )
+}
+
+/// 대상이 다음 낱말로 오는 리다이렉트 연산자(`>`·`2>`·`&>`·`>>`).
+fn is_redirect_operator(word: &str) -> bool {
+    matches!(after_fd(word), ">" | ">>")
+}
+
+/// `vault-search` 검색 조각인가: 첫 낱말이 `vault-search`(경로가 붙어도 된다)이고, 명령 치환(큰따옴표 안 포함)이
+/// 없고, 리다이렉트는 출력을 버리거나 합치는 것(`2>&1`·`2>/dev/null`)뿐이다.
+fn is_search_segment(segment: &Segment) -> bool {
+    let mut words = segment.bare.split_whitespace();
+    let first = words.next().unwrap_or("");
     let name = first.rsplit('/').next().unwrap_or(first);
-    name == crate::query::VAULT_SEARCH
-        && !segment.contains(['>', '<', '`'])
-        && !segment.contains("$(")
+    if name != crate::query::VAULT_SEARCH
+        || segment.text.contains('`')
+        || segment.text.contains("$(")
+    {
+        return false;
+    }
+    let rest: Vec<&str> = words.collect();
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i].contains(['<', '>']) {
+            if is_redirect_operator(rest[i]) && rest.get(i + 1) == Some(&"/dev/null") {
+                i += 1;
+            } else if !is_harmless_redirect(rest[i]) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
 /// 실행 하나의 지표.
@@ -1687,6 +1894,7 @@ fn check_single_condition(logs: &[RunLog]) -> Result<()> {
             ("트리".to_owned(), log.tree.clone()),
             ("넘긴 환경".to_owned(), log.env_passed.join(",")),
             ("지운 환경".to_owned(), log.env_removed.join(",")),
+            ("셸 시작 파일".to_owned(), log.shell_startup.clone()),
             ("제한 시간".to_owned(), log.timeout_secs.to_string()),
             (format!("{arm} 플래그"), log.flags.clone()),
             (format!("{arm} 검색 도구"), log.search.clone()),
@@ -2087,8 +2295,8 @@ mod tests {
         );
     }
 
-    /// 가짜 claude: `mode` 파일대로 정상·응답 없음·일하다 시간 초과·오류 결과·출력 없음·init 어긋남을 흉내 내고,
-    /// 받은 환경을 `env.log` 에 적는다.
+    /// 가짜 claude: `mode` 파일대로 정상·응답 없음·일하다 시간 초과·오류 결과·출력 없음·init 어긋남·오래 머묾(`sleep`,
+    /// 자기와 자식의 pid 를 `pids` 에 적는다)을 흉내 내고, 받은 환경을 `env.log` 에 적는다.
     const FAKE_CLAUDE: &str = r##"#!/bin/sh
 d=$(dirname "$0")
 [ "$1" = "--version" ] && { cat "$d/version"; exit 0; }
@@ -2103,9 +2311,11 @@ done
 input=$(cat)
 mode=$(cat "$d/mode")
 if command -v vault-search >/dev/null 2>&1; then onpath=onpath; else onpath=offpath; fi
-echo "$tools ${HOME:-unset} ${HAPAX_VAULT_CORPUS:-unset} ${DISABLE_AUTOUPDATER:-unset} $onpath $(printf '%s\n' "$input" | grep -c vault-search)" >> "$d/env.log"
+if [ -d "${ZDOTDIR:-/nonexistent}" ]; then zdot=zdot; else zdot=nozdot; fi
+echo "$tools ${HOME:-unset} ${HAPAX_VAULT_CORPUS:-unset} ${DISABLE_AUTOUPDATER:-unset} $onpath $(printf '%s\n' "$input" | grep -c vault-search) $zdot" >> "$d/env.log"
 [ "$mode" = crash ] && exit 1
 [ "$mode" = hang ] && { sleep 5; exit 0; }
+[ "$mode" = sleep ] && { sleep 30 & echo "$$ $!" > "$d/pids"; wait; exit 0; }
 [ "$mode" = badtools ] && tools="Read,Write"
 plugins='[]'
 [ "$mode" = plugin ] && plugins='[{"name":"x","source":"x@local"}]'
@@ -2178,6 +2388,7 @@ echo "$result"
             out: &out,
             search: Some(&search),
             env_pass: &env_pass,
+            signal: None,
         };
         let first = run(&base).unwrap();
         assert_eq!((first.ran, first.skipped, first.timed_out), (4, 0, 0));
@@ -2193,10 +2404,10 @@ echo "$result"
         assert_eq!(
             seen,
             [
-                "Read,Grep,Glob unset unset 1 offpath 0",
-                "Read,Grep,Glob unset unset 1 offpath 0",
-                "Read,Grep,Glob,Bash unset /c.json 1 onpath 1",
-                "Read,Grep,Glob,Bash unset /c.json 1 onpath 1",
+                "Read,Grep,Glob unset unset 1 offpath 0 zdot",
+                "Read,Grep,Glob unset unset 1 offpath 0 zdot",
+                "Read,Grep,Glob,Bash unset /c.json 1 onpath 1 zdot",
+                "Read,Grep,Glob,Bash unset /c.json 1 onpath 1 zdot",
             ]
         );
         let log = read_log(&out.join("p1.r1.b.meta.json")).unwrap();
@@ -2208,6 +2419,8 @@ echo "$result"
             ),
             ("s1", &["PATH".to_owned()][..], 30)
         );
+        assert_eq!(log.shell_startup, EMPTY_ZDOTDIR);
+        assert!(out.join(EMPTY_ZDOTDIR).is_dir());
         assert_eq!(
             log.claude_path,
             fs::canonicalize(&script).unwrap().to_string_lossy()
@@ -2217,19 +2430,47 @@ echo "$result"
         // 다시 돌리면 부르지 않고 건너뛴다.
         let again = run(&base).unwrap();
         assert_eq!((again.ran, again.skipped, calls()), (0, 4, 4));
+        // ZDOTDIR 폴더에 셸 시작 파일이 생겼으면 돌지 않는다(시작 파일이 아닌 `.zcompdump` 는 괜찮다).
+        fs::write(out.join(EMPTY_ZDOTDIR).join(".zcompdump"), "").unwrap();
+        assert_eq!(run(&base).unwrap().skipped, 4);
+        fs::write(out.join(EMPTY_ZDOTDIR).join(".zshenv"), "").unwrap();
+        let error = run(&base).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(".zshenv 가 있다"),
+            "{error:#}"
+        );
+        fs::remove_file(out.join(EMPTY_ZDOTDIR).join(".zshenv")).unwrap();
         // 조건(모델·제한 시간)이 바뀌면 멈춘다.
         let error = run(&RunOptions {
             model: "other",
             ..base
         })
         .unwrap_err();
-        assert!(format!("{error:#}").contains("다른 조건"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("다른 조건으로 이미 돌았다(다른 칸: 모델)"),
+            "{error:#}"
+        );
         let error = run(&RunOptions {
             timeout: Duration::from_secs(31),
             ..base
         })
         .unwrap_err();
-        assert!(format!("{error:#}").contains("다른 조건"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("다른 칸: 제한 시간"),
+            "{error:#}"
+        );
+        // 셸 시작 파일을 막기 전(W2 파일럿)의 기록에는 이어 붙이지 않는다.
+        let meta = out.join("p1.r1.a.meta.json");
+        let mut old = read_log(&meta).unwrap();
+        old.shell_startup.clear();
+        write_json_atomic(&meta, &old).unwrap();
+        let error = run(&base).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("다른 칸: 셸 시작 파일"),
+            "{error:#}"
+        );
+        old.shell_startup = EMPTY_ZDOTDIR.to_owned();
+        write_json_atomic(&meta, &old).unwrap();
         // 실제 모델이 바뀌면 새 실행을 기록하지 않고 멈춘다.
         fs::write(dir.join("model"), "claude-other").unwrap();
         let error = run(&RunOptions { reps: 2, ..base }).unwrap_err();
@@ -2348,6 +2589,73 @@ echo "$result"
                 .problem
                 .contains("끊긴 실행")
         );
+
+        // 멈춤 신호를 받으면 도는 실행을 그룹째(가짜 claude 와 그 자식) 끝내고 새 실행 없이 멈춘다. 잠금은 풀린다.
+        // 이어 가면 끊긴 실행의 출력을 실패 기록으로 옮기고 다시 돈다.
+        mode("sleep");
+        let signal = AtomicBool::new(false);
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !dir.join("pids").exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                signal.store(true, Ordering::SeqCst);
+            });
+            run(&RunOptions {
+                signal: Some(&signal),
+                tasks: &tasks,
+                jobs: 1,
+                ..one("sig")
+            })
+            .unwrap_err()
+        });
+        assert!(format!("{error:#}").contains("멈춤 신호"), "{error:#}");
+        let pids: Vec<i32> = fs::read_to_string(dir.join("pids"))
+            .unwrap()
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2);
+        // 손자는 init 이 거둘 때까지 잠깐 좀비로 남을 수 있다.
+        let gone = |pid: i32| match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('Z')),
+            Err(_) => !process_alive(pid),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pids.iter().all(|&pid| gone(pid)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(pids.iter().all(|&pid| gone(pid)), "{pids:?}");
+        let sig = dir.join("sig");
+        assert!(!sig.join("ab-run.lock").exists());
+        let started: Vec<String> = fs::read_dir(&sig)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                name.ends_with(".stream.jsonl").then_some(name)
+            })
+            .collect();
+        // 신호 뒤에는 새 실행을 띄우지 않았다(과제 둘 가운데 하나만 시작했다).
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert!(!fs::read_dir(&sig).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".meta.json")
+        }));
+        mode("ok");
+        let resumed = run(&RunOptions {
+            tasks: &tasks,
+            ..one("sig")
+        })
+        .unwrap();
+        assert_eq!((resumed.ran, resumed.failed_attempts), (2, 1));
 
         // init 이 조건과 다르거나(도구·플러그인) 없으면 멈춘다.
         for (m, out, expected) in [
@@ -2592,15 +2900,62 @@ echo "$result"
 
     #[test]
     fn bash_commands_are_split_outside_quotes() {
+        let texts = |command: &str| -> Vec<String> {
+            command_segments(command)
+                .into_iter()
+                .map(|s| s.text)
+                .collect()
+        };
         assert_eq!(
-            command_segments("vault-search 'a|b' -k 20 | grep -i \"x;y\" && ls\nwc"),
+            texts("vault-search 'a|b' -k 20 | grep -i \"x;y\" && ls\nwc"),
             ["vault-search 'a|b' -k 20", "grep -i \"x;y\"", "ls", "wc"]
         );
-        assert!(is_search_segment("vault-search 회의 메모"));
-        assert!(is_search_segment("/x/bin/vault-search -k 20 회의"));
-        assert!(!is_search_segment("vault-search x > out.md"));
-        assert!(!is_search_segment("vault-search $(cat a.md)"));
-        assert!(!is_search_segment("ls"));
+        // 리다이렉트 속 `&` 에서는 나누지 않고, 뒤에 붙는 `&`(백그라운드)에서는 나눈다.
+        assert_eq!(
+            texts("vault-search 회의 메모 2>&1 | head -5"),
+            ["vault-search 회의 메모 2>&1", "head -5"]
+        );
+        assert_eq!(
+            texts("vault-search a &>/dev/null & ls"),
+            ["vault-search a &>/dev/null", "ls"]
+        );
+        // 백슬래시 뒤 따옴표는 따옴표를 열거나 닫지 않는다.
+        assert_eq!(
+            texts("vault-search foo\\'s bar | wc -l"),
+            ["vault-search foo\\'s bar", "wc -l"]
+        );
+        assert_eq!(
+            texts("vault-search \"a \\\" | b\" | wc"),
+            ["vault-search \"a \\\" | b\"", "wc"]
+        );
+        let searches = |command: &str| -> Vec<bool> {
+            command_segments(command)
+                .iter()
+                .map(is_search_segment)
+                .collect()
+        };
+        assert_eq!(searches("vault-search 회의 메모"), [true]);
+        assert_eq!(searches("/x/bin/vault-search -k 20 회의"), [true]);
+        assert_eq!(
+            searches("vault-search \"a > b\" 2>&1 | head -5"),
+            [true, false]
+        );
+        assert_eq!(searches("vault-search q 2>/dev/null"), [true]);
+        assert_eq!(
+            searches(
+                "vault-search q 2> /dev/null; vault-search r >&2 && vault-search s &>/dev/null"
+            ),
+            [true, true, true]
+        );
+        assert_eq!(searches("vault-search x > out.md"), [false]);
+        assert_eq!(searches("vault-search x 2>err.txt"), [false]);
+        assert_eq!(searches("vault-search x >> /tmp/a"), [false]);
+        assert_eq!(searches("vault-search A -> B"), [false]);
+        assert_eq!(searches("vault-search < q.txt"), [false]);
+        assert_eq!(searches("vault-search $(cat a.md)"), [false]);
+        assert_eq!(searches("vault-search \"$(cat a.md)\""), [false]);
+        assert_eq!(searches("vault-search `cat a.md`"), [false]);
+        assert_eq!(searches("ls"), [false]);
     }
 
     fn stream(with_result: bool) -> String {
@@ -2635,6 +2990,7 @@ echo "$result"
             search: String::new(),
             env_removed: Vec::new(),
             env_passed: vec!["PATH".into()],
+            shell_startup: EMPTY_ZDOTDIR.into(),
             timeout_secs: 600,
             claude_path: "/x/claude".into(),
             actual_model: "claude-x".into(),
