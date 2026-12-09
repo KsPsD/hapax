@@ -339,7 +339,8 @@ mod tests {
             excluded_by_content: 0,
             redacted_lines: 0,
             skipped_non_utf8: 0,
-            skipped_links: 0,
+            skipped_unreadable: 0,
+            skipped: Default::default(),
         };
         let first = write_snapshot(&dir, &notes("b\n첫 줄\t탭과 \"따옴표\"")).unwrap();
         let read = read_snapshot(&dir).unwrap();
@@ -369,7 +370,7 @@ mod tests {
         let notes = read(&config).unwrap();
         assert_eq!(notes.passages.len(), 1);
         assert_eq!(notes.passages[0].text, "bom\n첫 줄\n둘째 줄");
-        assert_eq!((notes.skipped_non_utf8, notes.skipped_links), (1, 1));
+        assert_eq!((notes.skipped_non_utf8, notes.skipped.links), (1, 1));
         fs::remove_dir_all(&root).unwrap();
     }
 

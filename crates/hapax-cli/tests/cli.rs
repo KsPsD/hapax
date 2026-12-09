@@ -304,7 +304,7 @@ fn stale_files_and_config_under_never_and_auto() {
     let r = f.search("rust", &["--refresh", "never"]);
     assert_eq!(
         stale(&r),
-        serde_json::json!({"added": 0, "changed": 1, "removed": 0, "config": false})
+        serde_json::json!({"added": 0, "changed": 1, "removed": 0, "config": false, "skipped": false})
     );
     assert_eq!(r["refreshed"], false);
     // 사람용 출력의 맨 위는 경고 줄이다.
@@ -358,7 +358,7 @@ fn stale_files_and_config_under_never_and_auto() {
     let r = f.search("형태소", &["--refresh", "never"]);
     assert_eq!(
         stale(&r),
-        serde_json::json!({"added": 0, "changed": 0, "removed": 0, "config": true})
+        serde_json::json!({"added": 0, "changed": 0, "removed": 0, "config": true, "skipped": false})
     );
     assert_eq!(
         r["hits"].as_array().unwrap().len(),
@@ -716,6 +716,44 @@ fn non_utf8_files_and_symlinks_are_skipped() {
     let counts = &f.manifest("ws")["counts"];
     assert_eq!(counts["skipped_non_utf8"], 1);
     assert_eq!(counts["skipped_links"], 2);
+}
+
+/// 읽을 수 없는 하위 폴더와 UTF-8 이 아닌 이름은 말뭉치 전체를 멈추지 않는다. 건너뛰고 세며, 그 수가 바뀌면
+/// 낡은 것으로 본다.
+#[cfg(unix)]
+#[test]
+fn unreadable_dirs_and_non_utf8_names_are_skipped_and_counted() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    basic(&f);
+    fs::write(f.root.join(OsStr::from_bytes(b"\xff.md")), "rust 하나\n").unwrap();
+    fs::write(f.root.join(OsStr::from_bytes(b"\xfe.md")), "rust 둘\n").unwrap();
+    f.write("locked/hidden.md", "rust 잠김\n");
+    let locked = f.root.join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&locked).is_ok() {
+        // root 로 돌면 권한이 막지 않는다. 이름 쪽만 본다.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let blocked = fs::read_dir(&locked).is_err();
+    let r = f.search("rust", &[]);
+    assert_eq!(paths(&r).len(), 1, "{:?}", paths(&r));
+    let counts = f.manifest("ws")["counts"].clone();
+    assert_eq!(counts["skipped_non_utf8_names"], 2);
+    assert_eq!(counts["skipped_unreadable_dirs"], usize::from(blocked));
+    // never 도 걷기에서 멈추지 않는다.
+    let r = f.search("rust", &["--refresh", "never"]);
+    assert_eq!(r["stale"], Value::Null);
+    if blocked {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let r = f.search("rust", &["--refresh", "never"]);
+        assert_eq!(r["stale"]["skipped"], true, "{r}");
+        let r = f.search("rust", &[]);
+        assert_eq!(r["refreshed"], true);
+        assert_eq!(paths(&r).len(), 2);
+    }
 }
 
 /// 여러 프로세스가 동시에 재색인해도 색인·manifest 짝이 맞는다.

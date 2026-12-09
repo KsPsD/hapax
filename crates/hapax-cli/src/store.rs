@@ -52,12 +52,14 @@ pub struct Check {
     pub analysis_changed: bool,
     /// 설정 파일 sha256 이 다르다.
     pub config_changed: bool,
+    /// 걷기에서 건너뛴 폴더·이름 수가 다르다(읽을 수 없던 폴더를 읽을 수 있게 됐다 등).
+    pub skipped_changed: bool,
     pub files: FileDiff,
 }
 
 impl Check {
     pub fn fresh(&self) -> bool {
-        self.usable() && !self.config_changed && self.files.is_empty()
+        self.usable() && !self.config_changed && !self.skipped_changed && self.files.is_empty()
     }
 
     /// 옛 색인으로 검색할 수 있는가: 있고, 짝이 맞고, 분석이 같다.
@@ -79,6 +81,9 @@ impl Check {
         }
         if self.config_changed {
             parts.push("설정이 바뀌었다".to_owned());
+        }
+        if self.skipped_changed {
+            parts.push("건너뛴 폴더·이름 수가 바뀌었다".to_owned());
         }
         if !self.files.is_empty() {
             parts.push(format!(
@@ -102,6 +107,8 @@ pub struct StaleReport {
     pub removed: usize,
     /// 설정 파일이 바뀌었다(제외 규칙·루트가 다를 수 있다).
     pub config: bool,
+    /// 걷기에서 건너뛴 폴더·이름(읽을 수 없는 폴더, UTF-8 아닌 이름) 수가 바뀌었다.
+    pub skipped: bool,
 }
 
 /// 재색인 결과.
@@ -185,6 +192,7 @@ fn inspect(corpus: &Corpus, arm: Arm, analysis: &str, scan: &Scan) -> (Check, Op
         }
     }
     check.config_changed = manifest.config_sha256 != corpus.config_sha256;
+    check.skipped_changed = scan.skipped_changed(manifest);
     check.files = diff(scan, manifest);
     (check, Some(loaded))
 }
@@ -259,6 +267,7 @@ pub fn prepare(
                     changed: check.files.changed,
                     removed: check.files.removed,
                     config: check.config_changed,
+                    skipped: check.skipped_changed,
                 }),
             })
         }
@@ -326,7 +335,9 @@ pub fn collect(corpus: &Corpus, scan: &Scan) -> Result<Collected> {
         docs: Vec::new(),
         files: Vec::with_capacity(scan.files.len()),
         counts: Counts {
-            skipped_links: scan.links,
+            skipped_links: scan.skipped.links,
+            skipped_unreadable_dirs: scan.skipped.unreadable_dirs,
+            skipped_non_utf8_names: scan.skipped.non_utf8_names,
             ..Counts::default()
         },
     };
@@ -340,25 +351,31 @@ pub fn collect(corpus: &Corpus, scan: &Scan) -> Result<Collected> {
         };
         if filter.excluded_by_dir(&file.relative) {
             out.counts.excluded_by_dir += 1;
-        } else if let Some(bytes) = fs::read(&file.path)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-        {
-            match filter.note_text(&file.path, &bytes) {
-                Some((text, redacted)) => {
-                    out.counts.redacted_lines += redacted;
-                    entry.doc = Some(u32::try_from(out.docs.len()).context("문서가 너무 많다")?);
-                    entry.sha256 = Some(hex(&Sha256::digest(bytes.as_bytes())));
-                    out.docs.push((docid(&file.relative), text));
-                }
-                None => out.counts.excluded_by_content += 1,
-            }
         } else {
-            out.counts.skipped_non_utf8 += 1;
+            match fs::read(&file.path).map(String::from_utf8) {
+                Err(_) => out.counts.skipped_unreadable += 1,
+                Ok(Err(_)) => out.counts.skipped_non_utf8 += 1,
+                Ok(Ok(body)) => match filter.note_text(&file.path, &body) {
+                    Some((text, redacted)) => {
+                        out.counts.redacted_lines += redacted;
+                        entry.doc =
+                            Some(u32::try_from(out.docs.len()).context("문서가 너무 많다")?);
+                        entry.sha256 = Some(hex(&Sha256::digest(body.as_bytes())));
+                        out.docs.push((docid(&file.relative), text));
+                    }
+                    None => out.counts.excluded_by_content += 1,
+                },
+            }
         }
         out.files.push(entry);
     }
-    ensure_unique_docids(out.docs.iter().map(|(id, _)| id.as_str()))?;
+    ensure_unique_docids(
+        out.files
+            .iter()
+            .filter(|f| f.doc.is_some())
+            .zip(&out.docs)
+            .map(|(f, (id, _))| (id.as_str(), f.path.as_str())),
+    )?;
     Ok(out)
 }
 
@@ -455,6 +472,7 @@ pub struct StatusStale {
     pub changed: usize,
     pub removed: usize,
     pub config: bool,
+    pub skipped: bool,
     pub analysis: bool,
     pub pair_broken: bool,
 }
@@ -481,6 +499,7 @@ pub fn status(corpus: &Corpus, arm: Arm, analysis: &str, current: &Scan) -> Resu
             changed: check.files.changed,
             removed: check.files.removed,
             config: check.config_changed,
+            skipped: check.skipped_changed,
             analysis: check.analysis_changed,
             pair_broken: check.pair_broken,
         }),
@@ -544,7 +563,10 @@ mod tests {
                 excluded_by_content: notes.excluded_by_content,
                 redacted_lines: notes.redacted_lines,
                 skipped_non_utf8: notes.skipped_non_utf8,
-                skipped_links: notes.skipped_links,
+                skipped_unreadable: notes.skipped_unreadable,
+                skipped_links: notes.skipped.links,
+                skipped_unreadable_dirs: notes.skipped.unreadable_dirs,
+                skipped_non_utf8_names: notes.skipped.non_utf8_names,
             }
         );
         // 모든 후보(제외 포함)가 남고, 색인된 것만 문서 번호와 sha256 이 있다.

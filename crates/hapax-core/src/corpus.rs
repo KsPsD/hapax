@@ -2,19 +2,31 @@
 //!
 //! - 무엇을 뺄지는 저장소 밖 설정 파일(JSON, [`CorpusConfig`])이 정한다 — 목록 자체가 사적 정보라서다.
 //! - 걷기([`walk`]): 숨김(`.` 으로 시작) 항목은 건너뛰고, 심볼릭 링크는 따라가지 않고 센다. `.md` 정규 파일만 후보다.
+//!   읽을 수 없는 하위 폴더와 이름이 UTF-8 이 아닌 폴더·`.md` 파일도 건너뛰고 센다([`Skipped`]). 루트를 읽을 수 없으면 오류다.
 //! - 읽기([`read`]): 후보를 경로순(`PathBuf` 순서)으로 읽는다. 폴더 접두로 빼고, UTF-8 이 아니면 건너뛰고,
 //!   본문(파일 이름 포함)에 제외 문자열이 있으면 뺀다. 색인되는 글은 파일 이름(확장자 뺀 것) 한 줄 + 본문이고
 //!   BOM 은 떼고, 비밀처럼 보이는 줄([`looks_secret`])은 뺀다.
 //! - docid([`docid`])는 노트 상대 경로의 FNV-1a 64 해시(`n` + 16진수 16자리)다.
 //!
 //! 이 규칙이 바뀌면 노트 사본·색인의 지문이 바뀐다. 테스트가 합성 폴더의 (docid, 글) 열 sha256 을 고정한다.
+//! 규칙의 판은 [`READ_RULES_REVISION`] 이다.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+
+/// 읽기 규칙의 판. 색인되는 글이나 후보 목록을 바꾸는 규칙 변경(걷기·제외·BOM·제목 줄·비밀 줄 판정)이 있으면
+/// 올린다. `hapax` CLI 는 이 값을 manifest 에 적고, 지금 값과 다르면 색인이 낡았다고 본다(`auto` 는 재색인,
+/// `never` 는 오류).
+///
+/// - 결과가 같은 최적화(판정 순서·자료 구조만 바꾼 것)는 올리지 않는다.
+/// - 고정 해시 테스트(`read_is_pinned_on_a_synthetic_folder`)가 깨지면 이 판도 올린다.
+///
+/// 판: 1 — 첫 판. 읽을 수 없는 하위 폴더와 이름이 UTF-8 이 아닌 폴더·`.md` 는 건너뛰고 센다.
+pub const READ_RULES_REVISION: u32 = 1;
 
 /// 말뭉치 설정. 예: `{"name": "notes", "root": "/path/to/notes", "exclude_dirs": ["Archive/"], "exclude_if_contains": ["회사명"]}`
 #[derive(Debug, Deserialize)]
@@ -137,10 +149,23 @@ pub struct Notes {
     pub excluded_by_content: usize,
     /// 비밀처럼 보여 버린 줄 수.
     pub redacted_lines: usize,
-    /// UTF-8 이 아니어서(또는 읽다가 실패해서) 읽지 못한 `.md` 파일 수.
+    /// 내용이 UTF-8 이 아니어서 건너뛴 `.md` 파일 수.
     pub skipped_non_utf8: usize,
-    /// 따라가지 않은 심볼릭 링크(파일·폴더) 수.
-    pub skipped_links: usize,
+    /// 읽다가 실패해(권한 등) 건너뛴 `.md` 파일 수.
+    pub skipped_unreadable: usize,
+    /// 걷다가 건너뛴 것(링크·읽을 수 없는 폴더·UTF-8 아닌 이름).
+    pub skipped: Skipped,
+}
+
+/// 걷다가 건너뛰고 센 것.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Skipped {
+    /// 따라가지 않은 심볼릭 링크(파일·폴더).
+    pub links: usize,
+    /// 읽을 수 없는(권한 등) 하위 폴더. 그 아래는 걷지 않는다.
+    pub unreadable_dirs: usize,
+    /// 이름이 UTF-8 이 아닌 폴더·`.md` 파일. 상대 경로를 손실 없이 적을 수 없어 뺀다.
+    pub non_utf8_names: usize,
 }
 
 /// FNV-1a 64비트(`hapax-eval` 의 `stats::fnv1a64` 와 같은 함수).
@@ -159,13 +184,24 @@ pub fn docid(relative: &str) -> String {
 }
 
 /// 숨김 항목·심볼릭 링크·`.md` 가 아닌 파일을 거르고, 남은 `.md` 정규 파일마다 `visit` 를 부른다.
+/// `top` 이 아닌 폴더를 읽지 못하면 건너뛰고 센다(루트를 읽지 못하면 오류다).
 fn visit(
     dir: &Path,
-    links: &mut usize,
+    top: bool,
+    skipped: &mut Skipped,
     visit_file: &mut dyn FnMut(&fs::DirEntry, PathBuf) -> Result<()>,
 ) -> Result<()> {
-    for entry in fs::read_dir(dir).with_context(|| format!("{} 를 읽지 못했다", dir.display()))?
-    {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) if !top => {
+            skipped.unreadable_dirs += 1;
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!("{} 를 읽지 못했다", dir.display())));
+        }
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
@@ -173,21 +209,30 @@ fn visit(
         }
         let path = entry.path();
         let kind = entry.file_type()?;
+        let utf8 = name.to_str().is_some();
         if kind.is_symlink() {
-            *links += 1;
+            skipped.links += 1;
         } else if kind.is_dir() {
-            visit(&path, links, visit_file)?;
+            if utf8 {
+                visit(&path, false, skipped, visit_file)?;
+            } else {
+                skipped.non_utf8_names += 1;
+            }
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "md") {
-            visit_file(&entry, path)?;
+            if utf8 {
+                visit_file(&entry, path)?;
+            } else {
+                skipped.non_utf8_names += 1;
+            }
         }
     }
     Ok(())
 }
 
-/// `.md` 후보 파일을 모은다. 숨김(`.` 으로 시작) 항목은 건너뛰고, 심볼릭 링크는 따라가지 않고 센다.
-/// 순서는 정하지 않는다(부르는 쪽이 정렬한다).
-pub fn walk(dir: &Path, out: &mut Vec<PathBuf>, links: &mut usize) -> Result<()> {
-    visit(dir, links, &mut |_, path| {
+/// `.md` 후보 파일을 모은다. 숨김(`.` 으로 시작) 항목은 건너뛰고, 심볼릭 링크·읽을 수 없는 하위 폴더·UTF-8 이
+/// 아닌 이름은 건너뛰고 센다. 순서는 정하지 않는다(부르는 쪽이 정렬한다).
+pub fn walk(dir: &Path, out: &mut Vec<PathBuf>, skipped: &mut Skipped) -> Result<()> {
+    visit(dir, true, skipped, &mut |_, path| {
         out.push(path);
         Ok(())
     })
@@ -198,9 +243,9 @@ pub fn walk(dir: &Path, out: &mut Vec<PathBuf>, links: &mut usize) -> Result<()>
 pub fn walk_stat(
     dir: &Path,
     out: &mut Vec<(PathBuf, fs::Metadata)>,
-    links: &mut usize,
+    skipped: &mut Skipped,
 ) -> Result<()> {
-    visit(dir, links, &mut |entry, path| {
+    visit(dir, true, skipped, &mut |entry, path| {
         match entry.metadata() {
             Ok(meta) => out.push((path, meta)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -213,7 +258,7 @@ pub fn walk_stat(
     })
 }
 
-/// 루트 기준 상대 경로(UTF-8 이 아닌 이름은 손실 변환).
+/// 루트 기준 상대 경로. 걷기가 UTF-8 이 아닌 이름을 빼므로 손실 변환은 일어나지 않는다.
 pub fn relative_path(root: &Path, file: &Path) -> String {
     file.strip_prefix(root)
         .expect("walk 는 root 아래만 돈다")
@@ -278,20 +323,30 @@ impl Filter {
     }
 }
 
-/// docid 가 겹치지 않는지 본다(FNV-1a 64 해시 충돌).
-pub fn ensure_unique_docids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
-    let mut ids: Vec<&str> = ids.into_iter().collect();
-    ids.sort_unstable();
-    let before = ids.len();
-    ids.dedup();
-    ensure!(ids.len() == before, "docid 해시 충돌이 있다");
+/// (docid, 상대 경로) 가운데 겹치는 것이 없는지 본다. 같은 상대 경로가 둘이면 그렇다고, 경로가 다른데 docid 가
+/// 같으면 FNV-1a 64 해시 충돌이라고 알린다.
+pub fn ensure_unique_docids<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    let mut entries: Vec<(&str, &str)> = entries.into_iter().collect();
+    entries.sort_unstable();
+    for pair in entries.windows(2) {
+        let ((id, path), (other_id, other_path)) = (pair[0], pair[1]);
+        if id == other_id {
+            ensure!(
+                path != other_path,
+                "같은 상대 경로 {path:?} 가 두 번 나왔다"
+            );
+            bail!("docid 해시 충돌이 있다: {path:?} 와 {other_path:?} 가 같은 {id}");
+        }
+    }
     Ok(())
 }
 
 pub fn read(config: &CorpusConfig) -> Result<Notes> {
     let mut files = Vec::new();
-    let mut skipped_links = 0usize;
-    walk(&config.root, &mut files, &mut skipped_links)?;
+    let mut skipped = Skipped::default();
+    walk(&config.root, &mut files, &mut skipped)?;
     files.sort();
     let filter = Filter::new(config);
     let mut notes = Notes {
@@ -301,7 +356,8 @@ pub fn read(config: &CorpusConfig) -> Result<Notes> {
         excluded_by_content: 0,
         redacted_lines: 0,
         skipped_non_utf8: 0,
-        skipped_links,
+        skipped_unreadable: 0,
+        skipped,
     };
     for file in files {
         let relative = relative_path(&config.root, &file);
@@ -309,7 +365,11 @@ pub fn read(config: &CorpusConfig) -> Result<Notes> {
             notes.excluded_by_dir += 1;
             continue;
         }
-        let Ok(body) = fs::read_to_string(&file) else {
+        let Ok(bytes) = fs::read(&file) else {
+            notes.skipped_unreadable += 1;
+            continue;
+        };
+        let Ok(body) = String::from_utf8(bytes) else {
             notes.skipped_non_utf8 += 1;
             continue;
         };
@@ -322,7 +382,7 @@ pub fn read(config: &CorpusConfig) -> Result<Notes> {
         notes.paths.push((id.clone(), relative));
         notes.passages.push(Passage { docid: id, text });
     }
-    ensure_unique_docids(notes.paths.iter().map(|(id, _)| id.as_str()))?;
+    ensure_unique_docids(notes.paths.iter().map(|(id, p)| (id.as_str(), p.as_str())))?;
     Ok(notes)
 }
 
@@ -540,10 +600,11 @@ mod tests {
                 notes.excluded_by_content,
                 notes.redacted_lines,
                 notes.skipped_non_utf8,
-                notes.skipped_links
+                notes.skipped.links
             ),
             (1, 2, 1, 1, 2)
         );
+        // 이 값이 바뀌면 READ_RULES_REVISION 도 올린다.
         assert_eq!(sequence_sha256(&notes), PINNED_SEQUENCE_SHA256);
         fs::remove_dir_all(&root).unwrap();
     }
@@ -556,9 +617,9 @@ mod tests {
     fn walk_stat_finds_what_walk_finds() {
         let root = std::env::temp_dir().join(format!("hapax-corpus-stat-{}", std::process::id()));
         let config = synthetic(&root);
-        let (mut plain, mut plain_links) = (Vec::new(), 0);
+        let (mut plain, mut plain_links) = (Vec::new(), Skipped::default());
         walk(&config.root, &mut plain, &mut plain_links).unwrap();
-        let (mut stat, mut stat_links) = (Vec::new(), 0);
+        let (mut stat, mut stat_links) = (Vec::new(), Skipped::default());
         walk_stat(&config.root, &mut stat, &mut stat_links).unwrap();
         plain.sort();
         stat.sort_by(|a, b| a.0.cmp(&b.0));
@@ -571,5 +632,59 @@ mod tests {
             assert_eq!(meta.len(), fs::metadata(path).unwrap().len());
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 읽을 수 없는 하위 폴더와 UTF-8 이 아닌 이름은 건너뛰고 센다. 루트를 읽을 수 없으면 오류다.
+    #[cfg(unix)]
+    #[test]
+    fn walk_skips_unreadable_dirs_and_non_utf8_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("hapax-corpus-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("ok")).unwrap();
+        fs::create_dir_all(root.join("locked")).unwrap();
+        fs::write(root.join("ok/a.md"), "a").unwrap();
+        fs::write(root.join("locked/b.md"), "b").unwrap();
+        fs::write(root.join(OsStr::from_bytes(b"\xff.md")), "c").unwrap();
+        fs::write(root.join(OsStr::from_bytes(b"\xfe.md")), "d").unwrap();
+        fs::create_dir_all(root.join(OsStr::from_bytes(b"\xfd")).join("x")).unwrap();
+        fs::write(root.join(OsStr::from_bytes(b"\xfc.txt")), "e").unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let locked_readable = fs::read_dir(root.join("locked")).is_ok(); // root 로 돌면 권한이 막지 않는다
+        let (mut files, mut skipped) = (Vec::new(), Skipped::default());
+        walk(&root, &mut files, &mut skipped).unwrap();
+        files.sort();
+        let config = CorpusConfig {
+            name: "t".into(),
+            root: root.clone(),
+            exclude_dirs: Vec::new(),
+            exclude_if_contains: Vec::new(),
+        };
+        let notes = read(&config).unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(skipped.non_utf8_names, 3, "\\xff.md, \\xfe.md, \\xfd/");
+        assert_eq!(skipped.links, 0);
+        if locked_readable {
+            assert_eq!(skipped.unreadable_dirs, 0);
+        } else {
+            assert_eq!(skipped.unreadable_dirs, 1);
+            assert_eq!(files, [root.join("ok/a.md")]);
+            assert_eq!(notes.paths.len(), 1);
+        }
+        assert_eq!(notes.skipped, skipped);
+        let mut none = Vec::new();
+        assert!(walk(&root.join("없는 폴더"), &mut none, &mut Skipped::default()).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn duplicate_paths_and_hash_collisions_are_told_apart() {
+        assert!(ensure_unique_docids([("n1", "a.md"), ("n2", "b.md")]).is_ok());
+        let same = ensure_unique_docids([("n1", "a.md"), ("n1", "a.md")]).unwrap_err();
+        assert!(same.to_string().contains("같은 상대 경로"), "{same}");
+        let collision = ensure_unique_docids([("n1", "a.md"), ("n1", "b.md")]).unwrap_err();
+        assert!(collision.to_string().contains("해시 충돌"), "{collision}");
     }
 }

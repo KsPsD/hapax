@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use hapax_core::analysis::hex;
-use hapax_core::corpus::{relative_path, walk_stat};
+use hapax_core::corpus::{Skipped, relative_path, walk_stat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -44,8 +44,19 @@ pub struct Counts {
     pub excluded_by_dir: usize,
     pub excluded_by_content: usize,
     pub redacted_lines: usize,
+    /// 내용이 UTF-8 이 아닌 `.md`.
     pub skipped_non_utf8: usize,
+    /// 읽다가 실패한(권한 등) `.md`.
+    #[serde(default)]
+    pub skipped_unreadable: usize,
+    /// 걷기에서 따라가지 않은 심볼릭 링크.
     pub skipped_links: usize,
+    /// 걷기에서 읽지 못한 하위 폴더. 신선도 대조에 쓴다.
+    #[serde(default)]
+    pub skipped_unreadable_dirs: usize,
+    /// 걷기에서 이름이 UTF-8 이 아니어서 뺀 폴더·`.md`. 신선도 대조에 쓴다.
+    #[serde(default)]
+    pub skipped_non_utf8_names: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -176,7 +187,17 @@ pub struct Current {
 #[derive(Debug, Clone)]
 pub struct Scan {
     pub files: Vec<Current>,
-    pub links: usize,
+    /// 걷다가 건너뛴 것(링크·읽을 수 없는 폴더·UTF-8 아닌 이름).
+    pub skipped: Skipped,
+}
+
+impl Scan {
+    /// 건너뛴 폴더·이름 수가 manifest 를 만들 때와 다른가. 읽을 수 없던 폴더를 읽을 수 있게 되면(또는 반대)
+    /// 후보 목록이 바뀔 수 있으므로 낡은 것으로 본다. 링크 수는 후보와 무관해 보지 않는다.
+    pub fn skipped_changed(&self, manifest: &Manifest) -> bool {
+        manifest.counts.skipped_unreadable_dirs != self.skipped.unreadable_dirs
+            || manifest.counts.skipped_non_utf8_names != self.skipped.non_utf8_names
+    }
 }
 
 /// 메타데이터의 mtime(유닉스 시각, ns).
@@ -203,8 +224,8 @@ pub fn mtime_ns(meta: &fs::Metadata) -> i64 {
 /// 루트를 걸어 `.md` 후보마다 (경로, 크기, mtime)를 잰다.
 pub fn scan(root: &Path) -> Result<Scan> {
     let mut found = Vec::new();
-    let mut links = 0usize;
-    walk_stat(root, &mut found, &mut links)
+    let mut skipped = Skipped::default();
+    walk_stat(root, &mut found, &mut skipped)
         .with_context(|| format!("말뭉치 루트 {} 를 걷지 못했다", root.display()))?;
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let files = found
@@ -216,7 +237,7 @@ pub fn scan(root: &Path) -> Result<Scan> {
             path,
         })
         .collect();
-    Ok(Scan { files, links })
+    Ok(Scan { files, skipped })
 }
 
 /// 지금 폴더와 manifest 의 후보 차이.
@@ -253,7 +274,8 @@ pub fn diff(scan: &Scan, manifest: &Manifest) -> FileDiff {
             }
         }
     }
-    out.removed = known.len() - seen;
+    // 같은 상대 경로가 두 번 걸리면(있어서는 안 된다) seen 이 known 보다 클 수 있다.
+    out.removed = known.len().saturating_sub(seen);
     out
 }
 
@@ -340,7 +362,7 @@ mod tests {
                 current("b.md", 2, 21),
                 current("d.md", 4, 40),
             ],
-            links: 0,
+            skipped: Skipped::default(),
         };
         assert_eq!(
             diff(&scan, &manifest),

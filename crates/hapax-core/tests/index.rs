@@ -138,6 +138,12 @@ fn file_write_is_atomic_and_matches_bytes() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(names, ["x.idx"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "색인은 만든 사람만 읽는다");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

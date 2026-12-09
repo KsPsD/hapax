@@ -749,7 +749,10 @@ fn main() -> Result<()> {
                     "excluded_by_content": notes.excluded_by_content,
                     "redacted_lines": notes.redacted_lines,
                     "skipped_non_utf8": notes.skipped_non_utf8,
-                    "skipped_links": notes.skipped_links,
+                    "skipped_unreadable": notes.skipped_unreadable,
+                    "skipped_links": notes.skipped.links,
+                    "skipped_unreadable_dirs": notes.skipped.unreadable_dirs,
+                    "skipped_non_utf8_names": notes.skipped.non_utf8_names,
                     "snapshot": fingerprint,
                 })
             );

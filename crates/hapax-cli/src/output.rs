@@ -61,10 +61,11 @@ impl Response {
                 stale.added,
                 stale.changed,
                 stale.removed,
-                if stale.config {
-                    " · 설정 바뀜"
-                } else {
-                    ""
+                match (stale.config, stale.skipped) {
+                    (true, true) => " · 설정 바뀜 · 건너뛴 폴더·이름 바뀜",
+                    (true, false) => " · 설정 바뀜",
+                    (false, true) => " · 건너뛴 폴더·이름 바뀜",
+                    (false, false) => "",
                 },
                 self.corpus,
                 self.arm
@@ -166,6 +167,7 @@ mod tests {
             changed: 2,
             removed: 3,
             config: true,
+            skipped: false,
         });
         let text = r.to_human();
         let lines: Vec<&str> = text.lines().collect();

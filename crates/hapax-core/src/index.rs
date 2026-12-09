@@ -438,7 +438,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// 파일로 쓴다: 같은 폴더의 임시 파일에 쓰고 fsync 한 뒤 `path` 로 rename 한다(폴더도 fsync).
+    /// 파일로 쓴다: 같은 폴더의 임시 파일(유닉스에서 0600)에 쓰고 fsync 한 뒤 `path` 로 rename 한다(폴더도 fsync).
     ///
     /// rename 이 실패하면 임시 파일을 지운다. rename 뒤 폴더 fsync 가 실패하면 오류를 내지만, 그때 `path` 는
     /// 이미 새 색인으로 바뀌어 있다(정전에도 교체가 남는다는 보장만 없다). 오류 문맥이 그 상태를 밝힌다.
@@ -456,7 +456,12 @@ impl<'a> Builder<'a> {
             .into_owned();
         let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
         let written = (|| -> Result<BuildStats> {
-            let file = File::create(&tmp)?;
+            // 색인에는 노트의 모든 낱말이 들어 있다. 유닉스에서는 만든 사람만 읽게 0600 으로 만든다.
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let file = options.open(&tmp)?;
             let mut writer = BufWriter::with_capacity(1 << 20, file);
             let stats = self.write_to(&mut writer)?;
             let file = writer.into_inner().map_err(|e| e.into_error())?;

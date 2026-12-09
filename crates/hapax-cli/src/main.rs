@@ -233,6 +233,7 @@ fn run() -> Result<()> {
                         )];
                         for (flag, name) in [
                             (st.config, "설정 바뀜"),
+                            (st.skipped, "건너뛴 폴더·이름 바뀜"),
                             (st.analysis, "분석기 바뀜"),
                             (st.pair_broken, "짝 깨짐"),
                         ] {
