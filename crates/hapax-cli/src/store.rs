@@ -1,0 +1,551 @@
+//! 말뭉치 캐시: 색인과 manifest 의 짝, 신선도 판정, 잠금 아래 재색인.
+//!
+//! # 불변조건: 조용히 낡은 결과는 없다
+//!
+//! 질의마다 루트를 다시 걸어 (경로, 크기, mtime)을 manifest 와 맞춘다(stat 만 한다). 설정 sha256·분석
+//! fingerprint 가 다르거나, 파일이 더해지거나·바뀌거나·지워졌거나, 색인과 manifest 의 짝이 깨졌으면 낡은 것이다.
+//!
+//! - `auto`: 낡았으면 배타 잠금을 잡고 다시 확인한 뒤(그사이 다른 프로세스가 고쳤을 수 있다) 재색인한다.
+//! - `never`: 옛 색인으로 검색하되 낡은 정도(추가·변경·삭제·설정)를 응답에 싣는다. 옛 색인을 쓸 수 없으면
+//!   (없다, 짝이 깨졌다, 분석이 바뀌었다) 오류다 — 그 색인의 hit 는 지금 파일과 대응할 수 없기 때문이다.
+//!
+//! # 잠금
+//!
+//! `<캐시>/corpora/<이름>/.lock` 에 `File::lock`(배타)·`File::lock_shared`(공유)를 건다. 재색인은 배타 잠금 아래서만
+//! 한다. 읽는 쪽은 manifest·색인 헤더·색인을 읽는 동안 공유 잠금을 쥔다 — 그래서 쓰는 쪽의 두 rename(색인 → manifest)
+//! 사이를 읽지 않는다. 잠금은 같은 캐시를 쓰는 프로세스 사이의 약속이다(파일 시스템이 강제하지 않는다).
+
+use std::fs::{self, File, OpenOptions};
+use std::path::Path;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use hapax_core::analysis::{Analyzer, Arm, hex};
+use hapax_core::corpus::{Filter, docid, ensure_unique_docids};
+use hapax_core::index::{self, Builder, Index};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::manifest::{
+    Counts, FileDiff, FileEntry, Loaded, MANIFEST_FORMAT, Manifest, Scan, diff, now_rfc3339, scan,
+};
+use crate::paths::Corpus;
+use crate::timing::Timings;
+
+/// 낡은 색인을 어떻게 다룰지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Refresh {
+    /// 낡았으면 다시 만든 뒤 검색한다. 없으면 만든다.
+    Auto,
+    /// 옛 색인으로 검색하고 낡은 정도를 알린다. 없으면 오류다.
+    Never,
+}
+
+/// 신선도 판정 결과.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Check {
+    /// 색인이나 manifest 를 쓸 수 없는 이유(없다, 읽지 못했다, 깨졌다).
+    pub missing: Option<String>,
+    /// manifest 의 `index_checksum` 이 색인 헤더와 다르다.
+    pub pair_broken: bool,
+    /// 분석 fingerprint 가 지금 분석기와 다르다.
+    pub analysis_changed: bool,
+    /// 설정 파일 sha256 이 다르다.
+    pub config_changed: bool,
+    pub files: FileDiff,
+}
+
+impl Check {
+    pub fn fresh(&self) -> bool {
+        self.usable() && !self.config_changed && self.files.is_empty()
+    }
+
+    /// 옛 색인으로 검색할 수 있는가: 있고, 짝이 맞고, 분석이 같다.
+    pub fn usable(&self) -> bool {
+        self.missing.is_none() && !self.pair_broken && !self.analysis_changed
+    }
+
+    /// 사람이 읽는 요약.
+    pub fn describe(&self) -> String {
+        if let Some(reason) = &self.missing {
+            return reason.clone();
+        }
+        let mut parts = Vec::new();
+        if self.pair_broken {
+            parts.push("색인과 manifest 의 짝이 깨졌다".to_owned());
+        }
+        if self.analysis_changed {
+            parts.push("분석기가 바뀌었다".to_owned());
+        }
+        if self.config_changed {
+            parts.push("설정이 바뀌었다".to_owned());
+        }
+        if !self.files.is_empty() {
+            parts.push(format!(
+                "추가 {} · 변경 {} · 삭제 {}",
+                self.files.added, self.files.changed, self.files.removed
+            ));
+        }
+        if parts.is_empty() {
+            "최신".to_owned()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+/// `never` 로 낡은 색인을 쓸 때 응답에 싣는 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StaleReport {
+    pub added: usize,
+    pub changed: usize,
+    pub removed: usize,
+    /// 설정 파일이 바뀌었다(제외 규칙·루트가 다를 수 있다).
+    pub config: bool,
+}
+
+/// 재색인 결과.
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildReport {
+    pub corpus: String,
+    pub arm: &'static str,
+    pub docs: u32,
+    /// 걸어 본 `.md` 후보 수(제외된 것 포함).
+    pub files: usize,
+    pub counts: Counts,
+    pub index_bytes: u64,
+    pub manifest_bytes: u64,
+    pub threads: usize,
+    pub walk_ms: f64,
+    pub read_ms: f64,
+    /// 분석·누적(`threads` 스레드 분석과 한 스레드 누적이 겹친다)
+    pub analyze_ms: f64,
+    /// 색인 정렬·사전·쓰기·fsync 와 manifest 쓰기
+    pub write_ms: f64,
+    pub total_ms: f64,
+    pub snapshot: String,
+}
+
+/// 검색할 준비가 된 색인.
+pub struct Prepared {
+    pub index: Index,
+    pub manifest: Loaded,
+    /// 이번 호출에서 재색인했으면 그 전 판정과 결과.
+    pub refreshed: Option<(Check, BuildReport)>,
+    /// `never` 로 낡은 색인을 쓰면 낡은 정도.
+    pub stale: Option<StaleReport>,
+}
+
+fn open_lock(corpus: &Corpus) -> Result<File> {
+    fs::create_dir_all(&corpus.dir)
+        .with_context(|| format!("캐시 폴더 {} 를 만들지 못했다", corpus.dir.display()))?;
+    let path = corpus.lock_path();
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("잠금 파일 {} 를 열지 못했다", path.display()))
+}
+
+/// manifest·색인 헤더를 읽어 지금 폴더와 견준다. 색인 본문은 열지 않는다.
+fn inspect(corpus: &Corpus, arm: Arm, analysis: &str, scan: &Scan) -> (Check, Option<Loaded>) {
+    let mut check = Check::default();
+    let loaded = match Manifest::load(&corpus.manifest_path(arm)) {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => {
+            check.missing = Some("색인이 없다".to_owned());
+            return (check, None);
+        }
+        Err(e) => {
+            check.missing = Some(format!("manifest 를 쓸 수 없다: {e:#}"));
+            return (check, None);
+        }
+    };
+    let manifest = &loaded.manifest;
+    if manifest.corpus != corpus.name || manifest.arm != arm.name() {
+        check.missing = Some(format!(
+            "manifest 가 다른 말뭉치·arm({} {})의 것이다",
+            manifest.corpus, manifest.arm
+        ));
+        return (check, Some(loaded));
+    }
+    match index::read_header(&corpus.index_path(arm)) {
+        Ok(header) => {
+            check.pair_broken = hex(&header.checksum) != manifest.index_checksum
+                || header.arm != arm
+                || header.docs != manifest.docs;
+            check.analysis_changed =
+                hex(&header.analysis) != analysis || manifest.analysis_fingerprint != analysis;
+        }
+        Err(e) => {
+            check.missing = Some(format!("색인을 읽지 못했다: {e:#}"));
+            return (check, Some(loaded));
+        }
+    }
+    check.config_changed = manifest.config_sha256 != corpus.config_sha256;
+    check.files = diff(scan, manifest);
+    (check, Some(loaded))
+}
+
+/// 짝이 맞는 색인을 연다(체크섬 전체 확인). 실패하면 판정을 "쓸 수 없음"으로 바꾼다.
+fn try_open(corpus: &Corpus, arm: Arm, check: &mut Check) -> Option<Index> {
+    match Index::open(&corpus.index_path(arm)) {
+        Ok(index) => Some(index),
+        Err(e) => {
+            check.missing = Some(format!("색인 파일이 깨졌다: {e:#}"));
+            None
+        }
+    }
+}
+
+/// 신선도를 확인하고, `refresh` 에 따라 재색인하거나 낡은 정도를 붙여 색인을 연다.
+pub fn prepare(
+    corpus: &Corpus,
+    analyzer: &Analyzer,
+    analysis: &str,
+    refresh: Refresh,
+    threads: usize,
+    timings: &mut Timings,
+) -> Result<Prepared> {
+    let arm = analyzer.arm();
+    let current = scan(corpus.root())?;
+    timings.mark("walk");
+    let lock = open_lock(corpus)?;
+    lock.lock_shared().context("공유 잠금을 잡지 못했다")?;
+    let (mut check, loaded) = inspect(corpus, arm, analysis, &current);
+    timings.mark("compare");
+    if check.fresh()
+        && let Some(index) = try_open(corpus, arm, &mut check)
+    {
+        timings.mark("open");
+        lock.unlock()?;
+        return Ok(Prepared {
+            index,
+            manifest: loaded.expect("최신이면 manifest 가 있다"),
+            refreshed: None,
+            stale: None,
+        });
+    }
+    match refresh {
+        Refresh::Never => {
+            if !check.usable() {
+                bail!(
+                    "말뭉치 {} 의 {} 색인을 쓸 수 없다: {} — `hapax index --corpus {} --arm {}` 로 만들거나 --refresh auto 로 검색한다",
+                    corpus.name,
+                    arm.name(),
+                    check.describe(),
+                    corpus.name,
+                    arm.name()
+                );
+            }
+            let Some(index) = try_open(corpus, arm, &mut check) else {
+                bail!(
+                    "말뭉치 {} 의 {} 색인을 쓸 수 없다: {}",
+                    corpus.name,
+                    arm.name(),
+                    check.describe()
+                );
+            };
+            timings.mark("open");
+            lock.unlock()?;
+            Ok(Prepared {
+                index,
+                manifest: loaded.expect("쓸 수 있으면 manifest 가 있다"),
+                refreshed: None,
+                stale: Some(StaleReport {
+                    added: check.files.added,
+                    changed: check.files.changed,
+                    removed: check.files.removed,
+                    config: check.config_changed,
+                }),
+            })
+        }
+        Refresh::Auto => {
+            lock.unlock()?;
+            lock.lock().context("배타 잠금을 잡지 못했다")?;
+            // 기다리는 사이 다른 프로세스가 다시 만들었을 수 있다.
+            let current = scan(corpus.root())?;
+            let (mut check, loaded) = inspect(corpus, arm, analysis, &current);
+            if check.fresh()
+                && let Some(index) = try_open(corpus, arm, &mut check)
+            {
+                timings.mark("refresh");
+                lock.unlock()?;
+                return Ok(Prepared {
+                    index,
+                    manifest: loaded.expect("최신이면 manifest 가 있다"),
+                    refreshed: None,
+                    stale: None,
+                });
+            }
+            let (report, manifest) = rebuild(corpus, analyzer, analysis, threads, Some(current))?;
+            timings.mark("refresh");
+            let index = Index::open(&corpus.index_path(arm))?;
+            timings.mark("open");
+            lock.unlock()?;
+            Ok(Prepared {
+                index,
+                manifest,
+                refreshed: Some((check, report)),
+                stale: None,
+            })
+        }
+    }
+}
+
+/// 명시적 재색인: 배타 잠금을 잡고 무조건 다시 만든다.
+pub fn index(
+    corpus: &Corpus,
+    analyzer: &Analyzer,
+    analysis: &str,
+    threads: usize,
+) -> Result<BuildReport> {
+    let lock = open_lock(corpus)?;
+    lock.lock().context("배타 잠금을 잡지 못했다")?;
+    let result = rebuild(corpus, analyzer, analysis, threads, None);
+    lock.unlock()?;
+    Ok(result?.0)
+}
+
+/// 색인할 글과 manifest 의 후보 목록.
+pub struct Collected {
+    /// (docid, 색인되는 글), 문서 번호 순서.
+    pub docs: Vec<(String, String)>,
+    pub files: Vec<FileEntry>,
+    pub counts: Counts,
+}
+
+/// 걸은 후보를 [`hapax_core::corpus::read`] 와 같은 규칙·순서로 읽는다. 다른 점은 둘이다: 파일을 바이트로 읽어
+/// 색인된 문서의 sha256 을 남기고, 걷기 때 잰 (크기, mtime)을 후보마다 남긴다(읽기 전에 잰 값이라, 읽는 사이
+/// 파일이 바뀌면 다음 질의가 낡았다고 본다).
+pub fn collect(corpus: &Corpus, scan: &Scan) -> Result<Collected> {
+    let filter = Filter::new(&corpus.config);
+    let mut out = Collected {
+        docs: Vec::new(),
+        files: Vec::with_capacity(scan.files.len()),
+        counts: Counts {
+            skipped_links: scan.links,
+            ..Counts::default()
+        },
+    };
+    for file in &scan.files {
+        let mut entry = FileEntry {
+            path: file.relative.clone(),
+            size: file.size,
+            mtime_ns: file.mtime_ns,
+            doc: None,
+            sha256: None,
+        };
+        if filter.excluded_by_dir(&file.relative) {
+            out.counts.excluded_by_dir += 1;
+        } else if let Some(bytes) = fs::read(&file.path)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+        {
+            match filter.note_text(&file.path, &bytes) {
+                Some((text, redacted)) => {
+                    out.counts.redacted_lines += redacted;
+                    entry.doc = Some(u32::try_from(out.docs.len()).context("문서가 너무 많다")?);
+                    entry.sha256 = Some(hex(&Sha256::digest(bytes.as_bytes())));
+                    out.docs.push((docid(&file.relative), text));
+                }
+                None => out.counts.excluded_by_content += 1,
+            }
+        } else {
+            out.counts.skipped_non_utf8 += 1;
+        }
+        out.files.push(entry);
+    }
+    ensure_unique_docids(out.docs.iter().map(|(id, _)| id.as_str()))?;
+    Ok(out)
+}
+
+/// 다시 만든다. 부르는 쪽이 배타 잠금을 쥐고 있어야 한다. 색인을 먼저 쓰고 manifest 를 나중에 쓴다
+/// (둘 사이에 끊기면 짝이 깨진 것으로 보여 다음 질의가 다시 만든다).
+fn rebuild(
+    corpus: &Corpus,
+    analyzer: &Analyzer,
+    analysis: &str,
+    threads: usize,
+    scanned: Option<Scan>,
+) -> Result<(BuildReport, Loaded)> {
+    let arm = analyzer.arm();
+    let start = Instant::now();
+    let current = match scanned {
+        Some(current) => current,
+        None => scan(corpus.root())?,
+    };
+    let walk_ms = start.elapsed().as_secs_f64() * 1e3;
+    let read_start = Instant::now();
+    let collected = collect(corpus, &current)?;
+    let read_ms = read_start.elapsed().as_secs_f64() * 1e3;
+
+    let index_path = corpus.index_path(arm);
+    let mut builder = Builder::new(analyzer, threads)?;
+    builder.add(&collected.docs)?;
+    let stats = builder.write(&index_path)?;
+    let manifest_start = Instant::now();
+    let manifest = Manifest {
+        format: MANIFEST_FORMAT,
+        corpus: corpus.name.clone(),
+        arm: arm.name().to_owned(),
+        root: corpus.root().to_path_buf(),
+        config_sha256: corpus.config_sha256.clone(),
+        analysis_fingerprint: analysis.to_owned(),
+        index_checksum: stats.checksum.clone(),
+        created_at: now_rfc3339(),
+        docs: stats.docs,
+        counts: collected.counts.clone(),
+        files: collected.files,
+    };
+    let manifest_path = corpus.manifest_path(arm);
+    manifest.write(&manifest_path)?;
+    let manifest_ms = manifest_start.elapsed().as_secs_f64() * 1e3;
+    let loaded = Manifest::load(&manifest_path)?.context("방금 쓴 manifest 가 없다")?;
+    let report = BuildReport {
+        corpus: corpus.name.clone(),
+        arm: arm.name(),
+        docs: stats.docs,
+        files: loaded.manifest.files.len(),
+        counts: collected.counts,
+        index_bytes: stats.bytes.total,
+        manifest_bytes: file_len(&manifest_path),
+        threads: stats.threads,
+        walk_ms,
+        read_ms,
+        analyze_ms: stats.times.build_secs * 1e3,
+        write_ms: stats.times.write_secs * 1e3 + manifest_ms,
+        total_ms: start.elapsed().as_secs_f64() * 1e3,
+        snapshot: loaded.snapshot().to_owned(),
+    };
+    Ok((report, loaded))
+}
+
+fn file_len(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// arm 하나의 상태.
+#[derive(Debug, Clone, Serialize)]
+pub struct ArmStatus {
+    pub arm: &'static str,
+    pub index: bool,
+    pub fresh: bool,
+    pub docs: Option<u32>,
+    pub files: Option<usize>,
+    pub index_bytes: Option<u64>,
+    pub created_at: Option<String>,
+    pub snapshot: Option<String>,
+    pub stale: Option<StatusStale>,
+    /// 색인을 쓸 수 없는 이유.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct StatusStale {
+    pub added: usize,
+    pub changed: usize,
+    pub removed: usize,
+    pub config: bool,
+    pub analysis: bool,
+    pub pair_broken: bool,
+}
+
+/// 상태를 본다(다시 만들지 않는다). 색인 본문은 열지 않는다(헤더와 manifest 만).
+pub fn status(corpus: &Corpus, arm: Arm, analysis: &str, current: &Scan) -> Result<ArmStatus> {
+    let lock = open_lock(corpus)?;
+    lock.lock_shared().context("공유 잠금을 잡지 못했다")?;
+    let (check, loaded) = inspect(corpus, arm, analysis, current);
+    let index_bytes = fs::metadata(corpus.index_path(arm)).ok().map(|m| m.len());
+    lock.unlock()?;
+    let manifest = loaded.as_ref().map(|l| &l.manifest);
+    Ok(ArmStatus {
+        arm: arm.name(),
+        index: index_bytes.is_some() && manifest.is_some(),
+        fresh: check.fresh(),
+        docs: manifest.map(|m| m.docs),
+        files: manifest.map(|m| m.files.len()),
+        index_bytes,
+        created_at: manifest.map(|m| m.created_at.clone()),
+        snapshot: loaded.as_ref().map(|l| l.snapshot().to_owned()),
+        stale: (check.missing.is_none() && !check.fresh()).then_some(StatusStale {
+            added: check.files.added,
+            changed: check.files.changed,
+            removed: check.files.removed,
+            config: check.config_changed,
+            analysis: check.analysis_changed,
+            pair_broken: check.pair_broken,
+        }),
+        problem: check.missing,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hapax_core::corpus::read;
+
+    /// CLI 가 색인하는 (docid, 글) 열이 `hapax_core::corpus::read` 와 같다(합성 폴더).
+    #[cfg(unix)]
+    #[test]
+    fn collect_matches_corpus_read() {
+        let root = std::env::temp_dir().join(format!("hapax-cli-collect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (path, bytes) in [
+            ("a/bom.md", "\u{feff}첫 줄\r\n둘째 줄\r\n".as_bytes()),
+            (
+                "a/secret.md",
+                "앞 줄\npassword: Xy7pQ2rT9vW4zK8mN3bL\n뒷 줄".as_bytes(),
+            ),
+            ("a/latin1.md", &[0xC0, 0xFF, b'\n']),
+            ("Archive/old.md", "보관".as_bytes()),
+            ("b/mention.md", "ACME 언급".as_bytes()),
+            ("a-b.md", "순서".as_bytes()),
+            ("z.md", b""),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("a/bom.md"), root.join("link.md")).unwrap();
+        let config = hapax_core::corpus::CorpusConfig {
+            name: "t".into(),
+            root: root.clone(),
+            exclude_dirs: vec!["Archive/".into()],
+            exclude_if_contains: vec!["acme".into()],
+        };
+        let corpus = Corpus {
+            name: "t".into(),
+            config_path: root.join("t.json"),
+            config,
+            config_sha256: String::new(),
+            dir: root.join("cache"),
+        };
+        let collected = collect(&corpus, &scan(&root).unwrap()).unwrap();
+        let notes = read(&corpus.config).unwrap();
+        let expected: Vec<(String, String)> = notes
+            .passages
+            .iter()
+            .map(|p| (p.docid.clone(), p.text.clone()))
+            .collect();
+        assert_eq!(collected.docs, expected);
+        assert_eq!(
+            collected.counts,
+            Counts {
+                excluded_by_dir: notes.excluded_by_dir,
+                excluded_by_content: notes.excluded_by_content,
+                redacted_lines: notes.redacted_lines,
+                skipped_non_utf8: notes.skipped_non_utf8,
+                skipped_links: notes.skipped_links,
+            }
+        );
+        // 모든 후보(제외 포함)가 남고, 색인된 것만 문서 번호와 sha256 이 있다.
+        assert_eq!(collected.files.len(), 7);
+        let indexed: Vec<&FileEntry> = collected.files.iter().filter(|f| f.doc.is_some()).collect();
+        assert_eq!(indexed.len(), expected.len());
+        assert!(indexed.iter().all(|f| f.sha256.is_some()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

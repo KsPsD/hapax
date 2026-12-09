@@ -855,6 +855,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hapax-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hapax-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "hapax-core"
 version = "0.1.0"
 dependencies = [

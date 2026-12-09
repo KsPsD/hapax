@@ -1,0 +1,24 @@
+[package]
+name = "hapax-cli"
+version = "0.1.0"
+description = "hapax 검색 CLI: 말뭉치를 이름으로 골라 신선도를 확인하고 검색한다(hit 에 경로·줄 범위·헤딩 경로·snippet)"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "hapax"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hapax-core = { path = "../hapax-core", features = ["clap"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+proptest = "1"

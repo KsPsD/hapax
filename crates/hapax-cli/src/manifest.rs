@@ -1,0 +1,354 @@
+//! manifest: 색인 하나가 무엇으로 만들어졌는지의 기록. 질의마다 지금 폴더와 견줘 신선도를 판정한다.
+//!
+//! `manifest-<arm>.json` 에 다음을 적는다.
+//!
+//! - 걸어 본 모든 `.md` 후보(제외된 것 포함)의 (상대 경로, 크기, mtime ns). 순서는 걷기 순서(`PathBuf` 정렬)다.
+//! - 색인된 후보에는 문서 번호(`doc`, 색인 안 docid 순번)와 원본 파일 바이트의 sha256.
+//! - 설정 파일의 sha256, 분석 fingerprint, 색인 헤더 체크섬, 만든 시각.
+//!
+//! 짝 확인: `index_checksum` 이 색인 헤더의 체크섬과 다르면 둘은 짝이 아니다(어느 한쪽만 바뀌었다).
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, ensure};
+use hapax_core::analysis::hex;
+use hapax_core::corpus::{relative_path, walk_stat};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// manifest 형식 판. 다르면 없는 것으로 본다(다시 만든다).
+pub const MANIFEST_FORMAT: u32 = 1;
+
+/// 걸어 본 `.md` 후보 하나.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// 루트 기준 상대 경로.
+    pub path: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+    /// 색인 안 문서 번호. 제외·건너뛴 후보는 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<u32>,
+    /// 색인된 원본 파일 바이트의 sha256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// 읽으며 뺀 개수(`hapax_core::corpus::Notes` 와 같은 뜻).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counts {
+    pub excluded_by_dir: usize,
+    pub excluded_by_content: usize,
+    pub redacted_lines: usize,
+    pub skipped_non_utf8: usize,
+    pub skipped_links: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub format: u32,
+    pub corpus: String,
+    pub arm: String,
+    /// 색인한 루트(절대 경로). hit 의 `path` 는 이 루트 아래다.
+    pub root: PathBuf,
+    pub config_sha256: String,
+    pub analysis_fingerprint: String,
+    pub index_checksum: String,
+    /// 만든 시각(UTC, RFC 3339).
+    pub created_at: String,
+    pub docs: u32,
+    pub counts: Counts,
+    pub files: Vec<FileEntry>,
+}
+
+/// 읽은 manifest 와 그 바이트의 sha256.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub manifest: Manifest,
+    pub sha256: String,
+}
+
+impl Loaded {
+    /// 응답의 `snapshot`: manifest sha256 앞 16자.
+    pub fn snapshot(&self) -> &str {
+        &self.sha256[..16]
+    }
+}
+
+impl Manifest {
+    /// 파일을 읽는다. 없으면 `Ok(None)`. 형식 판이 다르거나 해석하지 못하면 오류다.
+    pub fn load(path: &Path) -> Result<Option<Loaded>> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(
+                    anyhow::Error::new(e).context(format!("{} 를 읽지 못했다", path.display()))
+                );
+            }
+        };
+        let manifest: Manifest = serde_json::from_slice(&bytes)
+            .with_context(|| format!("{} 를 해석하지 못했다", path.display()))?;
+        ensure!(
+            manifest.format == MANIFEST_FORMAT,
+            "{} 의 형식 판 {} 은 읽을 수 없다(이 코드는 {MANIFEST_FORMAT})",
+            path.display(),
+            manifest.format
+        );
+        Ok(Some(Loaded {
+            manifest,
+            sha256: hex(&Sha256::digest(&bytes)),
+        }))
+    }
+
+    /// 한 줄 JSON 으로 쓴다: 같은 폴더의 임시 파일 → fsync → rename → 폴더 fsync. 쓴 바이트의 sha256 을 돌려준다.
+    pub fn write(&self, path: &Path) -> Result<String> {
+        let bytes = serde_json::to_vec(self)?;
+        write_atomic(path, &bytes)?;
+        Ok(hex(&Sha256::digest(&bytes)))
+    }
+
+    /// 문서 번호 → `files` 안 위치. 문서 번호가 0..docs 를 빈틈없이 한 번씩 덮지 않으면 오류다.
+    pub fn doc_files(&self) -> Result<Vec<usize>> {
+        let mut out = vec![usize::MAX; self.docs as usize];
+        for (i, entry) in self.files.iter().enumerate() {
+            if let Some(doc) = entry.doc {
+                let slot = out
+                    .get_mut(doc as usize)
+                    .with_context(|| format!("manifest 의 문서 번호 {doc} 가 docs 를 넘는다"))?;
+                ensure!(*slot == usize::MAX, "manifest 의 문서 번호 {doc} 가 겹친다");
+                ensure!(
+                    entry.sha256.is_some(),
+                    "manifest 의 문서 {doc} 에 sha256 이 없다"
+                );
+                *slot = i;
+            }
+        }
+        ensure!(
+            out.iter().all(|&i| i != usize::MAX),
+            "manifest 의 문서 번호에 빈칸이 있다"
+        );
+        Ok(out)
+    }
+}
+
+/// 같은 폴더의 임시 파일에 쓰고 fsync 한 뒤 rename 하고 폴더를 fsync 한다. 실패하면 임시 파일을 지운다.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("경로에 폴더가 없다")?;
+    fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .context("경로에 파일 이름이 없다")?
+        .to_string_lossy()
+        .into_owned();
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let written = (|| -> Result<()> {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = written.and_then(|()| Ok(fs::rename(&tmp, path)?)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.context(format!("{} 를 쓰지 못했다", path.display())));
+    }
+    #[cfg(unix)]
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("{} 의 fsync 가 실패했다", dir.display()))?;
+    Ok(())
+}
+
+/// 지금 폴더의 `.md` 후보 하나(stat 만, 내용은 읽지 않는다).
+#[derive(Debug, Clone)]
+pub struct Current {
+    pub path: PathBuf,
+    pub relative: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+/// 지금 폴더를 걸은 결과. 후보는 `PathBuf` 순서다([`hapax_core::corpus::read`] 와 같은 순서).
+#[derive(Debug, Clone)]
+pub struct Scan {
+    pub files: Vec<Current>,
+    pub links: usize,
+}
+
+/// 메타데이터의 mtime(유닉스 시각, ns).
+pub fn mtime_ns(meta: &fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        match meta.modified() {
+            Ok(t) => match t.duration_since(UNIX_EPOCH) {
+                Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+                Err(e) => -i64::try_from(e.duration().as_nanos()).unwrap_or(i64::MAX),
+            },
+            Err(_) => 0,
+        }
+    }
+}
+
+/// 루트를 걸어 `.md` 후보마다 (경로, 크기, mtime)를 잰다.
+pub fn scan(root: &Path) -> Result<Scan> {
+    let mut found = Vec::new();
+    let mut links = 0usize;
+    walk_stat(root, &mut found, &mut links)
+        .with_context(|| format!("말뭉치 루트 {} 를 걷지 못했다", root.display()))?;
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let files = found
+        .into_iter()
+        .map(|(path, meta)| Current {
+            relative: relative_path(root, &path),
+            size: meta.len(),
+            mtime_ns: mtime_ns(&meta),
+            path,
+        })
+        .collect();
+    Ok(Scan { files, links })
+}
+
+/// 지금 폴더와 manifest 의 후보 차이.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct FileDiff {
+    pub added: usize,
+    pub changed: usize,
+    pub removed: usize,
+}
+
+impl FileDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added == 0 && self.changed == 0 && self.removed == 0
+    }
+}
+
+/// (상대 경로, 크기, mtime)로 견준다. 크기나 mtime 이 다르면 바뀐 것이다(내용은 읽지 않는다).
+pub fn diff(scan: &Scan, manifest: &Manifest) -> FileDiff {
+    let known: HashMap<&str, (u64, i64)> = manifest
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), (f.size, f.mtime_ns)))
+        .collect();
+    let mut out = FileDiff::default();
+    let mut seen = 0usize;
+    for file in &scan.files {
+        match known.get(file.relative.as_str()) {
+            None => out.added += 1,
+            Some(&(size, mtime)) => {
+                seen += 1;
+                if size != file.size || mtime != file.mtime_ns {
+                    out.changed += 1;
+                }
+            }
+        }
+    }
+    out.removed = known.len() - seen;
+    out
+}
+
+/// 지금 시각(UTC)을 RFC 3339(초 단위)로.
+pub fn now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    rfc3339(secs)
+}
+
+/// 유닉스 초 → `YYYY-MM-DDTHH:MM:SSZ`(그레고리력, Howard Hinnant 의 civil_from_days).
+pub fn rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_known_values() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339(1_796_800_000), "2026-12-09T07:06:40Z");
+        assert_eq!(rfc3339(4_107_542_399), "2100-02-28T23:59:59Z");
+    }
+
+    fn entry(path: &str, size: u64, mtime_ns: i64) -> FileEntry {
+        FileEntry {
+            path: path.to_owned(),
+            size,
+            mtime_ns,
+            doc: None,
+            sha256: None,
+        }
+    }
+
+    #[test]
+    fn diff_counts_added_changed_removed() {
+        let manifest = Manifest {
+            format: MANIFEST_FORMAT,
+            corpus: "t".into(),
+            arm: "ws".into(),
+            root: "/r".into(),
+            config_sha256: String::new(),
+            analysis_fingerprint: String::new(),
+            index_checksum: String::new(),
+            created_at: String::new(),
+            docs: 0,
+            counts: Counts::default(),
+            files: vec![
+                entry("a.md", 1, 10),
+                entry("b.md", 2, 20),
+                entry("c.md", 3, 30),
+            ],
+        };
+        let current = |path: &str, size, mtime_ns| Current {
+            path: PathBuf::from("/r").join(path),
+            relative: path.to_owned(),
+            size,
+            mtime_ns,
+        };
+        let scan = Scan {
+            files: vec![
+                current("a.md", 1, 10),
+                current("b.md", 2, 21),
+                current("d.md", 4, 40),
+            ],
+            links: 0,
+        };
+        assert_eq!(
+            diff(&scan, &manifest),
+            FileDiff {
+                added: 1,
+                changed: 1,
+                removed: 1
+            }
+        );
+    }
+}

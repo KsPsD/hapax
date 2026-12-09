@@ -1,0 +1,793 @@
+//! `hapax` 바이너리를 합성 말뭉치로 돌린다. 설정·캐시는 임시 폴더로 돌린다(`HAPAX_CONFIG_DIR`·`XDG_CACHE_HOME`).
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
+
+use hapax_core::analysis::{Analyzer, Arm, hex};
+use hapax_core::corpus::{CorpusConfig, read};
+use hapax_core::index::{self, Index};
+use hapax_core::oracle::Oracle;
+use hapax_core::search::Bm25;
+use serde_json::Value;
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Fixture {
+    dir: PathBuf,
+    root: PathBuf,
+    name: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("hapax-cli-test-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("notes");
+        fs::create_dir_all(&root).unwrap();
+        let fixture = Self {
+            dir,
+            root,
+            name: "t".to_owned(),
+        };
+        fixture.config(&[], &[]);
+        fixture
+    }
+
+    fn config(&self, exclude_dirs: &[&str], exclude_if_contains: &[&str]) {
+        let path = self.config_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let json = serde_json::json!({
+            "name": self.name,
+            "root": self.root,
+            "exclude_dirs": exclude_dirs,
+            "exclude_if_contains": exclude_if_contains,
+        });
+        fs::write(path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.dir
+            .join("config/corpora")
+            .join(format!("{}.json", self.name))
+    }
+
+    fn corpus_config(&self) -> CorpusConfig {
+        CorpusConfig::from_path(&self.config_path()).unwrap()
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.dir.join("cache/hapax/corpora").join(&self.name)
+    }
+
+    fn write(&self, relative: &str, bytes: impl AsRef<[u8]>) {
+        let path = self.root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_hapax"))
+            .args(args)
+            .env("HAPAX_CONFIG_DIR", self.dir.join("config"))
+            .env("XDG_CACHE_HOME", self.dir.join("cache"))
+            .env_remove("HAPAX_CACHE")
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> Output {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    /// `search <query> --corpus t --json` + 덧붙인 인자.
+    fn search(&self, query: &str, extra: &[&str]) -> Value {
+        let mut args = vec!["search", query, "--corpus", &self.name, "--json"];
+        args.extend_from_slice(extra);
+        let out = self.ok(&args);
+        assert!(out.stdout.len() <= 64 * 1024);
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn index(&self, arm: &str) {
+        self.ok(&["index", "--corpus", &self.name, "--arm", arm]);
+    }
+
+    fn manifest(&self, arm: &str) -> Value {
+        serde_json::from_slice(
+            &fs::read(self.cache().join(format!("manifest-{arm}.json"))).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn index_bytes(&self, arm: &str) -> Vec<u8> {
+        fs::read(self.cache().join(format!("index-{arm}.idx"))).unwrap()
+    }
+
+    /// manifest 의 `index_checksum` 이 색인 헤더와 같은가.
+    fn pair_matches(&self, arm: &str) -> bool {
+        let header = index::read_header(&self.cache().join(format!("index-{arm}.idx"))).unwrap();
+        self.manifest(arm)["index_checksum"] == hex(&header.checksum)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn paths(response: &Value) -> Vec<String> {
+    response["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn basic(f: &Fixture) {
+    f.write(
+        "rust.md",
+        "# Rust\n\nRust 로 만든 검색 엔진이다.\nBM25 를 쓴다.\n",
+    );
+    f.write("a/korean.md", "형태소 분석기는 검색을 돕는다\n");
+    f.write(
+        "a/b/deep.md",
+        "## 깊은 곳\n여기는 tantivy 와 hapax 를 견준다\n",
+    );
+    f.write("empty.md", "");
+}
+
+fn set_mtime(path: &Path, time: SystemTime) {
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+#[test]
+fn index_then_search_finds_the_expected_hit() {
+    let f = Fixture::new();
+    basic(&f);
+    let first = f.search("tantivy", &[]);
+    // 색인이 없었으므로 만들고 검색했다.
+    assert_eq!(first["refreshed"], true);
+    assert_eq!(first["stale"], Value::Null);
+    assert_eq!(first["corpus"], "t");
+    assert_eq!(first["arm"], "ws");
+    assert_eq!(
+        (first["k1"].as_f64(), first["b"].as_f64()),
+        (Some(0.9), Some(0.4))
+    );
+    assert_eq!(first["snapshot"].as_str().unwrap().len(), 16);
+    let hits = first["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    let path = hit["path"].as_str().unwrap();
+    assert!(Path::new(path).is_absolute());
+    assert_eq!(path, f.root.join("a/b/deep.md").to_str().unwrap());
+    assert_eq!(hit["heading_path"], serde_json::json!(["깊은 곳"]));
+    assert_eq!(hit["line_range"], serde_json::json!([2, 2]));
+    assert_eq!(hit["snippet"], "여기는 tantivy 와 hapax 를 견준다");
+    assert_eq!(hit["stale"], false);
+    assert_eq!(hit["explain"], Value::Null);
+    // 두 번째는 다시 만들지 않는다.
+    let second = f.search("tantivy", &[]);
+    assert_eq!(second["refreshed"], false);
+    assert_eq!(second["snapshot"], first["snapshot"]);
+    // 사람용 출력.
+    let out = f.ok(&["search", "tantivy", "--corpus", "t"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut lines = text.lines();
+    let head = lines.next().unwrap();
+    assert!(head.ends_with(&format!("{path}:2-2  [깊은 곳]")), "{head}");
+    assert_eq!(lines.next(), Some("    여기는 tantivy 와 hapax 를 견준다"));
+}
+
+#[test]
+fn same_input_gives_the_same_index_bytes() {
+    let f = Fixture::new();
+    basic(&f);
+    for arm in ["ws", "m"] {
+        f.index(arm);
+        let first = f.index_bytes(arm);
+        f.index(arm);
+        assert_eq!(first, f.index_bytes(arm), "{arm}");
+        assert!(f.pair_matches(arm));
+    }
+}
+
+/// CLI 의 top-k 가 같은 글을 oracle 로 채점한 top-k 와 (id, 점수 비트)까지 같다.
+#[test]
+fn results_match_the_oracle() {
+    let f = Fixture::new();
+    for i in 0..40 {
+        let words: Vec<String> = (0..(i % 7 + 3))
+            .map(|j| {
+                ["검색", "엔진", "rust", "색인", "노트", "bm25", "질의"][(i * 3 + j) % 7].to_owned()
+            })
+            .collect();
+        f.write(
+            &format!("d{i:02}.md"),
+            format!("{}\n둘째 줄 {}\n", words.join(" "), i),
+        );
+    }
+    let notes = read(&f.corpus_config()).unwrap();
+    for (arm_name, arm) in [("ws", Arm::Ws), ("m", Arm::M)] {
+        let analyzer = Analyzer::new(arm).unwrap();
+        let tokens: Vec<_> = notes
+            .passages
+            .iter()
+            .map(|p| analyzer.tokens(&p.text).unwrap())
+            .collect();
+        let oracle = Oracle::from_docs(tokens.iter().map(Vec::as_slice));
+        for (query, k1, b) in [
+            ("검색 엔진", "0.9", "0.4"),
+            ("rust 색인 질의 rust", "1.2", "0.75"),
+        ] {
+            let params = Bm25::new(k1.parse().unwrap(), b.parse().unwrap()).unwrap();
+            let expected = oracle
+                .search(&analyzer.terms(query).unwrap(), params, 10)
+                .unwrap();
+            let got = f.search(
+                query,
+                &["--arm", arm_name, "-k", "10", "--k1", k1, "--b", b],
+            );
+            let hits = got["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), expected.len(), "{arm_name} {query}");
+            for (hit, want) in hits.iter().zip(&expected) {
+                assert_eq!(hit["id"], notes.passages[want.doc as usize].docid);
+                assert_eq!(
+                    hit["score"].as_f64().unwrap().to_bits(),
+                    want.score.to_bits(),
+                    "{arm_name} {query}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn explain_contributions_sum_to_the_score() {
+    let f = Fixture::new();
+    basic(&f);
+    f.write("more.md", "Rust rust 검색 검색 검색 엔진 BM25\n");
+    for arm in ["ws", "m"] {
+        let r = f.search("rust 검색 엔진 bm25 없는낱말", &["--arm", arm, "--explain"]);
+        let hits = r["hits"].as_array().unwrap();
+        assert!(!hits.is_empty());
+        for hit in hits {
+            let terms = hit["explain"].as_array().unwrap();
+            let mut sum = 0.0;
+            for t in terms {
+                sum += t["contribution"].as_f64().unwrap();
+                assert!(t["df"].as_u64().is_some() && t["idf"].as_f64().unwrap() > 0.0);
+                if t["tf"] == 0 {
+                    assert_eq!(t["contribution"], 0.0);
+                }
+            }
+            let score = hit["score"].as_f64().unwrap();
+            // 비트 일치는 프로세스 안 테스트(query::tests)가 본다. JSON 을 serde_json 기본 파서로 다시 읽으면
+            // 마지막 비트가 흔들릴 수 있다.
+            assert!((score - sum).abs() <= 1e-9, "{arm}: {score} vs {sum}");
+        }
+    }
+}
+
+#[test]
+fn stale_files_and_config_under_never_and_auto() {
+    let f = Fixture::new();
+    basic(&f);
+    f.index("ws");
+    let stale = |r: &Value| r["stale"].clone();
+    let fresh = f.search("rust", &["--refresh", "never"]);
+    assert_eq!(stale(&fresh), Value::Null);
+    assert_eq!(fresh["refreshed"], false);
+
+    // 수정(크기가 바뀐다).
+    f.write(
+        "rust.md",
+        "# Rust\n\nRust 로 만든 검색 엔진이다. 더 길다.\nBM25 를 쓴다.\n",
+    );
+    let r = f.search("rust", &["--refresh", "never"]);
+    assert_eq!(
+        stale(&r),
+        serde_json::json!({"added": 0, "changed": 1, "removed": 0, "config": false})
+    );
+    assert_eq!(r["refreshed"], false);
+    // 사람용 출력의 맨 위는 경고 줄이다.
+    let text = String::from_utf8(
+        f.ok(&["search", "rust", "--corpus", "t", "--refresh", "never"])
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        text.starts_with("⚠ 색인이 낡았다(추가 0 · 변경 1 · 삭제 0)"),
+        "{text}"
+    );
+    let out = f.ok(&["search", "rust", "--corpus", "t", "--json"]);
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (r["refreshed"].clone(), stale(&r)),
+        (Value::Bool(true), Value::Null)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("다시 만들었다"));
+
+    // 추가.
+    f.write("new.md", "새 노트 rust\n");
+    let r = f.search("rust", &["--refresh", "never"]);
+    assert_eq!(stale(&r)["added"], 1);
+    assert!(
+        !paths(&r).iter().any(|p| p.ends_with("new.md")),
+        "옛 색인에는 없다"
+    );
+    let r = f.search("rust", &[]);
+    assert_eq!(r["refreshed"], true);
+    assert!(paths(&r).iter().any(|p| p.ends_with("new.md")));
+
+    // 삭제.
+    fs::remove_file(f.root.join("new.md")).unwrap();
+    let r = f.search("rust", &["--refresh", "never"]);
+    assert_eq!(stale(&r)["removed"], 1);
+    // 지워진 파일의 hit 는 stale 이고 snippet 이 비어 있다.
+    let gone = r["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["path"].as_str().unwrap().ends_with("new.md"))
+        .unwrap();
+    assert_eq!(gone["stale"], true);
+    assert_eq!(gone["snippet"], "");
+    assert_eq!(gone["line_range"], Value::Null);
+    assert_eq!(f.search("rust", &[])["refreshed"], true);
+
+    // 설정 변경(제외 폴더를 더한다).
+    f.config(&["a/"], &[]);
+    let r = f.search("형태소", &["--refresh", "never"]);
+    assert_eq!(
+        stale(&r),
+        serde_json::json!({"added": 0, "changed": 0, "removed": 0, "config": true})
+    );
+    assert_eq!(
+        r["hits"].as_array().unwrap().len(),
+        1,
+        "옛 색인에는 아직 있다"
+    );
+    let r = f.search("형태소", &[]);
+    assert_eq!(r["refreshed"], true);
+    assert!(
+        r["hits"].as_array().unwrap().is_empty(),
+        "새 설정으로 빠졌다"
+    );
+}
+
+#[test]
+fn mtime_only_change_is_stale() {
+    let f = Fixture::new();
+    basic(&f);
+    f.index("ws");
+    let path = f.root.join("rust.md");
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    set_mtime(&path, before + Duration::from_secs(1));
+    let r = f.search("rust", &["--refresh", "never"]);
+    assert_eq!(r["stale"]["changed"], 1);
+    // 내용은 그대로라 hit 자체는 낡지 않았다.
+    assert_eq!(r["hits"][0]["stale"], false);
+    assert_eq!(f.search("rust", &[])["refreshed"], true);
+}
+
+#[test]
+fn broken_pair_is_stale() {
+    let f = Fixture::new();
+    basic(&f);
+    f.index("ws");
+    // manifest 의 index_checksum 을 바꾼다.
+    let manifest_path = f.cache().join("manifest-ws.json");
+    let mut manifest = f.manifest("ws");
+    manifest["index_checksum"] = Value::String("0".repeat(64));
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let out = f.run(&["search", "rust", "--corpus", "t", "--refresh", "never"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("짝이 깨졌다"));
+    let r = f.search("rust", &[]);
+    assert_eq!(r["refreshed"], true);
+    assert!(f.pair_matches("ws"));
+
+    // 색인만 다른 말뭉치의 것으로 바꾼다(체크섬은 맞는 정상 파일).
+    let other = index::build_bytes(&Analyzer::new(Arm::Ws).unwrap(), &[("x", "rust")], 1).unwrap();
+    fs::write(f.cache().join("index-ws.idx"), other).unwrap();
+    assert!(!f.pair_matches("ws"));
+    assert!(
+        !f.run(&["search", "rust", "--corpus", "t", "--refresh", "never"])
+            .status
+            .success()
+    );
+    assert_eq!(f.search("rust", &[])["refreshed"], true);
+
+    // 색인 파일이 깨졌으면(체크섬 불일치) auto 는 다시 만든다.
+    let mut bytes = f.index_bytes("ws");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+    fs::write(f.cache().join("index-ws.idx"), bytes).unwrap();
+    assert!(
+        !f.run(&["search", "rust", "--corpus", "t", "--refresh", "never"])
+            .status
+            .success()
+    );
+    assert_eq!(f.search("rust", &[])["refreshed"], true);
+}
+
+#[test]
+fn missing_index_under_never_is_an_error() {
+    let f = Fixture::new();
+    basic(&f);
+    let out = f.run(&["search", "rust", "--corpus", "t", "--refresh", "never"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("색인이 없다"));
+}
+
+/// 크기·mtime 은 그대로인데 내용이 바뀌면 말뭉치 수준에서는 최신이지만 그 hit 는 stale 이다.
+#[test]
+fn hit_level_stale_catches_same_size_same_mtime_edits() {
+    let f = Fixture::new();
+    basic(&f);
+    f.write("same.md", "rust alpha\n");
+    f.index("ws");
+    let path = f.root.join("same.md");
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    f.write("same.md", "rust omega\n");
+    set_mtime(&path, mtime);
+    for refresh in ["never", "auto"] {
+        let r = f.search("rust", &["--refresh", refresh]);
+        assert_eq!(r["stale"], Value::Null);
+        assert_eq!(r["refreshed"], false);
+        let hit = r["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["path"].as_str().unwrap().ends_with("same.md"))
+            .unwrap();
+        assert_eq!(hit["stale"], true);
+        // snippet 은 지금 파일에서 낸다.
+        assert_eq!(hit["snippet"], "rust omega");
+    }
+    // 크기가 바뀌는 수정도 never 에서 hit 에 stale 이 붙는다.
+    f.write("rust.md", "Rust 만 남았다\n");
+    let r = f.search("rust", &["--refresh", "never"]);
+    let hit = r["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["path"].as_str().unwrap().ends_with("/rust.md"))
+        .unwrap();
+    assert_eq!(hit["stale"], true);
+    assert_eq!(hit["snippet"], "Rust 만 남았다");
+}
+
+/// snippet = 원본 바이트 [s, e)(잘린 긴 줄은 `…` 를 뺀 부분), line_range 는 그 바이트를 덮는 줄.
+fn check_hit_ranges(hit: &Value) {
+    let path = hit["path"].as_str().unwrap();
+    let bytes = fs::read(path).unwrap();
+    let snippet = hit["snippet"].as_str().unwrap();
+    if hit["byte_range"].is_null() {
+        assert_eq!(snippet, "");
+        assert!(hit["line_range"].is_null());
+        return;
+    }
+    let s = hit["byte_range"][0].as_u64().unwrap() as usize;
+    let e = hit["byte_range"][1].as_u64().unwrap() as usize;
+    let inner = snippet.strip_prefix('…').unwrap_or(snippet);
+    let inner = inner.strip_suffix('…').unwrap_or(inner);
+    assert_eq!(&bytes[s..e], inner.as_bytes(), "{path}");
+    assert!(snippet.chars().count() <= 320);
+    // 1부터 세는 줄: s 가 있는 줄과 e 가 있는 줄.
+    let line_of = |at: usize| bytes[..at].iter().filter(|&&b| b == b'\n').count() + 1;
+    let a = hit["line_range"][0].as_u64().unwrap() as usize;
+    let b = hit["line_range"][1].as_u64().unwrap() as usize;
+    assert_eq!(a, line_of(s), "{path}");
+    assert_eq!(b, line_of(e), "{path}");
+}
+
+#[test]
+fn ranges_slice_the_original_bytes() {
+    let f = Fixture::new();
+    f.write(
+        "crlf.md",
+        "# 제목\r\n\r\n첫 줄\r\n찾는 needle 줄\r\n끝 줄\r\n",
+    );
+    f.write("bom.md", "\u{feff}needle 로 시작\n둘째 줄");
+    f.write("bom-crlf.md", "\u{feff}앞\r\nneedle\r\n");
+    f.write("needle.md", "");
+    f.write("no-newline.md", "첫째\n둘째 needle");
+    f.write(
+        "long.md",
+        format!(
+            "짧은 줄\n{} needle {}\n끝\n",
+            "가나다 ".repeat(120),
+            "라마바 ".repeat(120)
+        ),
+    );
+    f.write("only-title-needle.md", "본문에는 없다\n둘째 줄\n");
+    let r = f.search("needle", &["-k", "50"]);
+    let hits = r["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 7);
+    for hit in hits {
+        check_hit_ranges(hit);
+    }
+    let by = |name: &str| {
+        hits.iter()
+            .find(|h| h["path"].as_str().unwrap().ends_with(&format!("/{name}")))
+            .unwrap()
+    };
+    assert_eq!(by("crlf.md")["snippet"], "찾는 needle 줄\r\n끝 줄");
+    assert_eq!(by("crlf.md")["line_range"], serde_json::json!([4, 5]));
+    assert_eq!(by("crlf.md")["heading_path"], serde_json::json!(["제목"]));
+    assert_eq!(by("bom.md")["byte_range"][0], 3);
+    assert_eq!(by("bom.md")["line_range"], serde_json::json!([1, 2]));
+    assert_eq!(by("bom-crlf.md")["snippet"], "needle");
+    assert_eq!(by("needle.md")["snippet"], "", "빈 파일");
+    assert_eq!(by("no-newline.md")["snippet"], "둘째 needle");
+    let long = by("long.md")["snippet"].as_str().unwrap();
+    assert!(long.starts_with('…') && long.ends_with('…') && long.contains("needle"));
+    assert_eq!(long.chars().count(), 320);
+    // 파일 이름에서만 맞았으면 본문 첫 창이다.
+    assert_eq!(
+        by("only-title-needle.md")["snippet"],
+        "본문에는 없다\n둘째 줄"
+    );
+    assert_eq!(
+        by("only-title-needle.md")["line_range"],
+        serde_json::json!([1, 2])
+    );
+}
+
+#[test]
+fn heading_paths() {
+    let f = Fixture::new();
+    f.write(
+        "nested.md",
+        "# 하나\n## 둘\n### 셋\n본문 target\n## 넷\n다른 줄\n",
+    );
+    f.write(
+        "fence.md",
+        "# 진짜\n```sh\n# 주석은 헤딩이 아니다\ntarget 이 코드 안에\n```\n",
+    );
+    f.write(
+        "front.md",
+        "---\ntitle: x\n# 이것도 아니다\n---\n본문 target\n",
+    );
+    f.write("plain.md", "헤딩 없는 target 파일\n");
+    let r = f.search("target", &[]);
+    let by = |name: &str| {
+        r["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["path"].as_str().unwrap().ends_with(&format!("/{name}")))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        by("nested.md")["heading_path"],
+        serde_json::json!(["하나", "둘", "셋"])
+    );
+    assert_eq!(by("nested.md")["line_range"][0], 4);
+    assert_eq!(by("fence.md")["heading_path"], serde_json::json!(["진짜"]));
+    assert_eq!(by("front.md")["heading_path"], serde_json::json!([]));
+    assert_eq!(by("plain.md")["heading_path"], serde_json::json!([]));
+}
+
+#[test]
+fn secret_lines_never_reach_the_output() {
+    let f = Fixture::new();
+    let secret = "deploy password: Xy7pQ2rT9vW4zK8mN3bL";
+    f.write(
+        "ops.md",
+        format!("# 배포\ndeploy 절차\n{secret}\n다음 deploy 단계\n"),
+    );
+    f.write("short.md", format!("{secret}\n"));
+    for arm in ["ws", "m"] {
+        let out = f.ok(&[
+            "search",
+            "deploy password",
+            "--corpus",
+            "t",
+            "--json",
+            "--arm",
+            arm,
+            "--explain",
+        ]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains("Xy7pQ2rT9vW4zK8mN3bL"), "{arm}: {text}");
+        let human = String::from_utf8(
+            f.ok(&["search", "deploy password", "--corpus", "t", "--arm", arm])
+                .stdout,
+        )
+        .unwrap();
+        assert!(!human.contains("Xy7pQ2rT9vW4zK8mN3bL"), "{arm}");
+    }
+}
+
+#[test]
+fn boundaries() {
+    let f = Fixture::new();
+    basic(&f);
+    for k in ["0", "51", "x"] {
+        assert!(
+            !f.run(&["search", "rust", "--corpus", "t", "-k", k])
+                .status
+                .success(),
+            "{k}"
+        );
+    }
+    assert_eq!(
+        f.search("rust", &["-k", "50"])["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        f.search("사전에없는낱말", &[])["hits"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    for empty in ["", "   "] {
+        let out = f.run(&["search", empty, "--corpus", "t"]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("빈 질의"));
+    }
+    assert!(!f.run(&["search", "!!!", "--corpus", "t"]).status.success());
+    assert!(
+        !f.run(&["search", "rust", "--corpus", "없는말뭉치"])
+            .status
+            .success()
+    );
+    assert!(
+        !f.run(&["search", "rust", "--corpus", "../t"])
+            .status
+            .success()
+    );
+    assert!(
+        !f.run(&["search", "rust", "--corpus", "t", "--b", "1.5"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn responses_over_64_kib_are_truncated() {
+    let f = Fixture::new();
+    // 제어 문자는 JSON 에서 6바이트(\u0001)가 되어 hit 하나가 2 KiB 가까이 된다.
+    let filler = "\u{1}".repeat(400);
+    for i in 0..60 {
+        f.write(&format!("big{i:02}.md"), format!("needle{filler}\n"));
+    }
+    let out = f.ok(&[
+        "search",
+        "needle",
+        "--corpus",
+        "t",
+        "--json",
+        "-k",
+        "50",
+        "--explain",
+    ]);
+    assert!(out.stdout.len() <= 64 * 1024);
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["truncated"], true);
+    let n = r["hits"].as_array().unwrap().len();
+    assert!(n > 0 && n < 50, "{n}");
+    let small = f.search("needle", &["-k", "3"]);
+    assert_eq!(small["truncated"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_files_and_symlinks_are_skipped() {
+    let f = Fixture::new();
+    basic(&f);
+    f.write(
+        "latin1.md",
+        [b'r', b'u', b's', b't', b' ', 0xC0, 0xFF, b'\n'],
+    );
+    std::os::unix::fs::symlink(f.root.join("rust.md"), f.root.join("link.md")).unwrap();
+    let outside = f.dir.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("o.md"), "rust 밖\n").unwrap();
+    std::os::unix::fs::symlink(&outside, f.root.join("linked-dir")).unwrap();
+    let r = f.search("rust", &[]);
+    let found = paths(&r);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].ends_with("/rust.md"));
+    let counts = &f.manifest("ws")["counts"];
+    assert_eq!(counts["skipped_non_utf8"], 1);
+    assert_eq!(counts["skipped_links"], 2);
+}
+
+/// 여러 프로세스가 동시에 재색인해도 색인·manifest 짝이 맞는다.
+#[test]
+fn concurrent_reindex_keeps_the_pair() {
+    let f = Fixture::new();
+    for i in 0..200 {
+        f.write(
+            &format!("n{i:03}.md"),
+            format!("노트 {i} rust 검색 {}\n", "본문 ".repeat(i % 13)),
+        );
+    }
+    for round in 0..3 {
+        f.write("changing.md", format!("바뀌는 노트 {round} rust\n"));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..6)
+                .map(|i| {
+                    let f = &f;
+                    scope.spawn(move || {
+                        if i % 2 == 0 {
+                            f.run(&["index", "--corpus", "t"])
+                        } else {
+                            f.run(&["search", "rust", "--corpus", "t", "--json"])
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                let out = handle.join().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        });
+        assert!(f.pair_matches("ws"), "round {round}");
+        let r = f.search("rust", &["--refresh", "never"]);
+        assert_eq!(r["stale"], Value::Null, "round {round}");
+        let index = Index::open(&f.cache().join("index-ws.idx")).unwrap();
+        assert_eq!(index.num_docs(), 201);
+    }
+    // 남은 임시 파일이 없다.
+    let leftovers: Vec<_> = fs::read_dir(f.cache())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn status_reports_each_arm() {
+    let f = Fixture::new();
+    basic(&f);
+    f.index("ws");
+    let out = f.ok(&["status", "--corpus", "t", "--json"]);
+    let s: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(s["files"], 4);
+    let arms = s["arms"].as_array().unwrap();
+    assert_eq!(arms[0]["arm"], "ws");
+    assert_eq!(arms[0]["index"], true);
+    assert_eq!(arms[0]["fresh"], true);
+    assert_eq!(arms[0]["docs"], 4);
+    assert_eq!(arms[1]["arm"], "m");
+    assert_eq!(arms[1]["index"], false);
+    f.write("new.md", "새 노트\n");
+    let s: Value =
+        serde_json::from_slice(&f.ok(&["status", "--corpus", "t", "--json"]).stdout).unwrap();
+    assert_eq!(s["arms"][0]["fresh"], false);
+    assert_eq!(s["arms"][0]["stale"]["added"], 1);
+    let human = String::from_utf8(f.ok(&["status", "--corpus", "t"]).stdout).unwrap();
+    assert!(human.contains("ws: 낡음: 추가 1"), "{human}");
+    assert!(human.contains("m: 색인 없음"), "{human}");
+}
