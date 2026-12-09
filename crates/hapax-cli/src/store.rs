@@ -43,7 +43,7 @@ use sha2::{Digest, Sha256};
 
 use crate::guard::Root;
 use crate::manifest::{
-    Counts, FileDiff, FileEntry, Loaded, MANIFEST_FORMAT, Manifest, Scan, changed,
+    Counts, Current, FileDiff, FileEntry, Loaded, MANIFEST_FORMAT, Manifest, Scan, changed,
     corpus_fingerprint, diff, now_rfc3339, private_dir, private_file, scan,
 };
 use crate::paths::Corpus;
@@ -467,6 +467,7 @@ pub fn prepare(
                     walk_ms,
                 },
                 base,
+                Reuse::Stat,
             )?;
             timings.mark("refresh");
             let index = Index::open(&corpus.index_path(arm))?;
@@ -516,7 +517,8 @@ pub fn index(
             inspect(corpus, analyzer.arm(), analysis, &walked.scan)
         };
         let base = loaded.as_ref().filter(|_| check.usable());
-        reindex(corpus, analyzer, analysis, threads, walked, base)
+        let reuse = if full { Reuse::Nothing } else { Reuse::Stat };
+        reindex(corpus, analyzer, analysis, threads, walked, base, reuse)
     })();
     lock.unlock()?;
     Ok(result?.0)
@@ -528,8 +530,8 @@ struct Walked {
     walk_ms: f64,
 }
 
-/// 다시 만든다: `base`(쓸 수 있는 이전 manifest)가 있으면 병합하고, 없거나 병합이 실패하면 전체 재색인한다. 부르는
-/// 쪽이 배타 잠금을 쥐고 있어야 한다. 먼저 남은 임시 파일을 지운다.
+/// 다시 만든다: `base`(쓸 수 있는 이전 manifest)가 있고 `reuse` 가 [`Reuse::Nothing`] 이 아니면 병합하고, 아니거나
+/// 병합이 실패하면 전체 재색인한다. 부르는 쪽이 배타 잠금을 쥐고 있어야 한다. 먼저 남은 임시 파일을 지운다.
 fn reindex(
     corpus: &Corpus,
     analyzer: &Analyzer,
@@ -537,12 +539,15 @@ fn reindex(
     threads: usize,
     walked: Walked,
     base: Option<&Loaded>,
+    reuse: Reuse,
 ) -> Result<(BuildReport, Loaded)> {
     let start = Instant::now();
     remove_leftover_tmp(corpus);
     let mut fallback = None;
-    if let Some(base) = base {
-        match merge(corpus, analyzer, analysis, threads, &walked, base, start) {
+    if let Some(base) = base.filter(|_| reuse != Reuse::Nothing) {
+        match merge(
+            corpus, analyzer, analysis, threads, &walked, base, reuse, start,
+        ) {
             Ok(done) => return Ok(done),
             Err(e) => {
                 let reason = format!("{e:#}");
@@ -577,24 +582,8 @@ enum Read {
     Unreadable,
 }
 
-/// 후보 하나를 [`collect`] 와 같은 규칙으로 읽는다. 루트 안의 정규 파일만 연다([`Root::read`]).
-fn read_candidate(root: &mut Root, filter: &Filter, file: &crate::manifest::Current) -> Read {
-    match root.read(&file.relative) {
-        Err(_) => Read::Unreadable,
-        Ok(bytes) => {
-            let sha256 = hex(&Sha256::digest(&bytes));
-            classify(filter, file, bytes, sha256)
-        }
-    }
-}
-
 /// 읽은 바이트(원본 sha256 을 구해 둔 것)에서 색인 글을 만든다.
-fn classify(
-    filter: &Filter,
-    file: &crate::manifest::Current,
-    bytes: Vec<u8>,
-    sha256: String,
-) -> Read {
+fn classify(filter: &Filter, file: &Current, bytes: Vec<u8>, sha256: String) -> Read {
     match String::from_utf8(bytes) {
         Err(_) => Read::NonUtf8,
         Ok(body) => match secret::index_text(filter, &file.path, &body) {
@@ -628,59 +617,155 @@ impl Counts {
     }
 }
 
-/// 색인된 후보의 manifest 항목을 채운다.
-fn indexed_entry(
-    entry: &mut FileEntry,
-    doc: u32,
-    sha256: String,
-    text: &str,
-    read: (usize, usize),
-) {
-    entry.doc = Some(doc);
-    entry.sha256 = Some(sha256);
-    entry.text_sha256 = Some(hex(&Sha256::digest(text.as_bytes())));
-    (entry.redacted, entry.redacted_extra) = read;
+/// 재색인이 이전 색인의 문서를 무엇을 보고 다시 쓰는가.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    /// 전체 재색인: 이전 색인을 쓰지 않는다. 모든 후보를 읽어 분석한다.
+    Nothing,
+    /// 병합: 이전에 색인됐고 (크기, mtime)이 같은 후보는 읽지 않고 이전 문서를 쓴다(신선도 판정과 같은 가정). 그 밖은
+    /// 읽어서 원본 sha256 이 이전과 같으면 이전 문서를 쓴다.
+    Stat,
 }
 
-/// 걸은 후보를 [`hapax_core::corpus::read`] 와 같은 규칙·순서로 읽는다. 다른 점은 셋이다.
+/// 후보 하나의 판정.
+enum Verdict<'m> {
+    /// 제외 폴더 아래다(읽지 않는다).
+    ExcludedByDir,
+    /// 이전 색인의 문서를 그대로 쓴다(이전 manifest 항목).
+    Base(&'m FileEntry),
+    /// 읽었다. 색인하거나 제외 사유로 센다.
+    Read(Read),
+}
+
+/// 후보 하나를 판정한다. **전체 재색인과 병합이 모두 이 함수를 거친다**(읽기 규칙을 바꾸면 여기만 고친다).
+///
+/// 순서는 [`hapax_core::corpus::read`] 와 같다: 제외 폴더 → 읽기(루트 안의 정규 파일만, [`Root::read`]) → UTF-8 →
+/// 비밀 줄·내용 제외. 병합은 읽기 앞뒤에서 이전 문서를 다시 쓸 수 있는지 본다([`Reuse`]).
+///
+/// - `before` 는 이전 manifest 에서 같은 경로의 항목이다. 이전에 색인된 항목만 다시 쓴다. 이전에 색인되지 않았던
+///   후보(내용 제외·UTF-8 아님·읽기 실패)는 그 이유를 manifest 에 적지 않으므로 늘 다시 읽어 판정한다. 그래서 권한이
+///   바뀌어 이제 읽히는 파일도 전체 재색인처럼 들어간다.
+/// - 원본 sha256 이 이전과 같으면 색인 글도 같다(경로·설정·읽기 규칙 판이 같을 때만 병합하므로). 그래서 비밀 줄
+///   판정 없이 이전 문서를 쓴다.
+/// - 읽지 못하면 이전에 색인됐어도 전체 재색인처럼 읽기 실패로 센다. `Stat` 은 stat 이 같은 후보를 읽지 않으므로 이
+///   경우를 모른다.
+fn judge<'m>(
+    root: &mut Root,
+    filter: &Filter,
+    file: &Current,
+    before: Option<&'m FileEntry>,
+    reuse: Reuse,
+) -> Verdict<'m> {
+    if filter.excluded_by_dir(&file.relative) {
+        return Verdict::ExcludedByDir;
+    }
+    let before = before.filter(|b| reuse != Reuse::Nothing && b.doc.is_some());
+    if reuse == Reuse::Stat
+        && let Some(before) = before
+        && (before.size, before.mtime_ns) == (file.size, file.mtime_ns)
+    {
+        return Verdict::Base(before);
+    }
+    // 걷기 뒤 링크로 바뀐 파일·폴더는 읽지 않는다(읽기 실패로 센다).
+    let Ok(bytes) = root.read(&file.relative) else {
+        return Verdict::Read(Read::Unreadable);
+    };
+    let sha256 = hex(&Sha256::digest(&bytes));
+    if let Some(before) = before
+        && before.sha256.as_deref() == Some(sha256.as_str())
+    {
+        return Verdict::Base(before);
+    }
+    Verdict::Read(classify(filter, file, bytes, sha256))
+}
+
+/// 판정([`judge`])을 걷기 순서로 모은 것.
+struct Plan {
+    /// manifest 의 후보 목록(제외된 것 포함, 걷기 순서).
+    files: Vec<FileEntry>,
+    counts: Counts,
+    /// 최종 문서 열: 이전 docid(`Ok`) 또는 `texts` 안 번호(`Err`).
+    order: Vec<Result<u32, usize>>,
+    /// 새로 분석할 (docid, 색인 글), 최종 열 순서.
+    texts: Vec<(String, String)>,
+}
+
+/// 걸은 후보마다 [`judge`] 로 판정해 최종 문서 열·manifest 항목·셈을 만든다. `base` 는 다시 쓸 수 있는 이전
+/// manifest 다(부르는 쪽이 [`Check::usable`] 을 확인했다). `Reuse::Nothing` 이면 보지 않는다.
+///
+/// 이전 문서는 걷기 순서(경로 순서)를 유지하므로 이전 docid 가 늘어나는 순서로 이어진다(`Builder::add_docs` 의 조건).
+fn plan(corpus: &Corpus, scan: &Scan, base: Option<&Manifest>, reuse: Reuse) -> Result<Plan> {
+    let filter = Filter::new(&corpus.config);
+    let mut root = Root::new(corpus.root())
+        .with_context(|| format!("말뭉치 루트 {} 를 열지 못했다", corpus.root().display()))?;
+    let known: HashMap<&str, &FileEntry> = base
+        .filter(|_| reuse != Reuse::Nothing)
+        .map(|m| m.files.iter().map(|f| (f.path.as_str(), f)).collect())
+        .unwrap_or_default();
+    let mut out = Plan {
+        files: Vec::with_capacity(scan.files.len()),
+        counts: Counts::of_scan(scan),
+        order: Vec::new(),
+        texts: Vec::new(),
+    };
+    for file in &scan.files {
+        let mut entry = FileEntry::candidate(&file.relative, file.size, file.mtime_ns);
+        let doc = u32::try_from(out.order.len()).context("문서가 너무 많다")?;
+        let before = known.get(file.relative.as_str()).copied();
+        match judge(&mut root, &filter, file, before, reuse) {
+            Verdict::ExcludedByDir => out.counts.excluded_by_dir += 1,
+            Verdict::Base(before) => {
+                entry.doc = Some(doc);
+                entry.sha256.clone_from(&before.sha256);
+                entry.text_sha256.clone_from(&before.text_sha256);
+                (entry.redacted, entry.redacted_extra) = (before.redacted, before.redacted_extra);
+                out.counts.redacted_lines += before.redacted;
+                out.counts.redacted_lines_extra += before.redacted_extra;
+                let old = before.doc.context("이전에 색인된 항목만 다시 쓴다")?;
+                out.order.push(Ok(old));
+            }
+            Verdict::Read(read) => {
+                out.counts.count(&read);
+                if let Read::Indexed(sha256, text, redacted, extra) = read {
+                    entry.doc = Some(doc);
+                    entry.sha256 = Some(sha256);
+                    entry.text_sha256 = Some(hex(&Sha256::digest(text.as_bytes())));
+                    (entry.redacted, entry.redacted_extra) = (redacted, extra);
+                    out.order.push(Err(out.texts.len()));
+                    out.texts.push((docid(&file.relative), text));
+                }
+            }
+        }
+        out.files.push(entry);
+    }
+    let ids: Vec<(String, &str)> = out
+        .files
+        .iter()
+        .filter(|f| f.doc.is_some())
+        .map(|f| (docid(&f.path), f.path.as_str()))
+        .collect();
+    ensure_unique_docids(ids.iter().map(|(id, path)| (id.as_str(), *path)))?;
+    Ok(out)
+}
+
+/// 걸은 후보를 [`hapax_core::corpus::read`] 와 같은 규칙·순서로 읽는다(전체 재색인의 입력). 다른 점은 넷이다.
 ///
 /// - 파일을 바이트로 읽어 색인된 문서의 sha256 을 남긴다.
 /// - 걷기 때 잰 (크기, mtime)을 후보마다 남긴다. 읽기 전에 잰 값이라, 읽는 사이 파일이 바뀌면 다음 질의가 낡았다고 본다.
 /// - 색인 글에서 CLI 비밀 판정([`crate::secret`])에 걸린 줄을 더 뺀다.
 /// - 루트 안의 정규 파일만 읽는다([`Root::read`]). 걷기 뒤 링크로 바뀐 것은 읽기 실패로 센다.
 pub fn collect(corpus: &Corpus, scan: &Scan) -> Result<Collected> {
-    let filter = Filter::new(&corpus.config);
-    let mut root = Root::new(corpus.root())
-        .with_context(|| format!("말뭉치 루트 {} 를 열지 못했다", corpus.root().display()))?;
-    let mut out = Collected {
-        docs: Vec::new(),
-        files: Vec::with_capacity(scan.files.len()),
-        counts: Counts::of_scan(scan),
-    };
-    for file in &scan.files {
-        let mut entry = FileEntry::candidate(&file.relative, file.size, file.mtime_ns);
-        if filter.excluded_by_dir(&file.relative) {
-            out.counts.excluded_by_dir += 1;
-        } else {
-            // 걷기 뒤 링크로 바뀐 파일·폴더는 읽지 않는다(읽기 실패로 센다).
-            let read = read_candidate(&mut root, &filter, file);
-            out.counts.count(&read);
-            if let Read::Indexed(sha256, text, redacted, extra) = read {
-                let doc = u32::try_from(out.docs.len()).context("문서가 너무 많다")?;
-                indexed_entry(&mut entry, doc, sha256, &text, (redacted, extra));
-                out.docs.push((docid(&file.relative), text));
-            }
-        }
-        out.files.push(entry);
-    }
-    ensure_unique_docids(
-        out.files
-            .iter()
-            .filter(|f| f.doc.is_some())
-            .zip(&out.docs)
-            .map(|(f, (id, _))| (id.as_str(), f.path.as_str())),
-    )?;
-    Ok(out)
+    let Plan {
+        files,
+        counts,
+        texts,
+        ..
+    } = plan(corpus, scan, None, Reuse::Nothing)?;
+    Ok(Collected {
+        docs: texts,
+        files,
+        counts,
+    })
 }
 
 /// 전체 재색인: 모든 후보를 읽어 모든 문서를 분석한다. 색인을 먼저 쓰고 manifest 를 나중에 쓴다(둘 사이에 끊기면
@@ -694,11 +779,12 @@ fn rebuild(
     start: Instant,
 ) -> Result<(BuildReport, Loaded)> {
     let read_start = Instant::now();
-    let Collected {
-        docs,
+    let Plan {
         files,
         counts,
-    } = collect(corpus, &walked.scan)?;
+        texts: docs,
+        ..
+    } = plan(corpus, &walked.scan, None, Reuse::Nothing)?;
     let read_ms = read_start.elapsed().as_secs_f64() * 1e3;
 
     let mut builder =
@@ -726,18 +812,9 @@ fn rebuild(
     )
 }
 
-/// 병합: 바뀐 후보만 읽고 내용이 바뀐 문서만 분석해 이전 색인과 합친다. `base` 는 쓸 수 있는 이전 manifest 다
-/// (부르는 쪽이 [`Check::usable`] 을 확인했다).
-///
-/// 최종 문서 열은 전체 재색인([`collect`])과 같은 규칙·순서로 정한다. 후보마다 다음과 같다.
-///
-/// - 제외 폴더 아래: 읽지 않는다.
-/// - 이전에 색인됐고 (크기, mtime)이 같다: 읽지 않고 이전 문서를 그대로 쓴다(신선도 판정과 같은 가정).
-/// - 그 밖(새 후보, stat 이 바뀐 후보, 이전에 색인되지 않은 후보): 읽는다. 이전에 색인됐고 원본 sha256 이 같으면
-///   색인 글을 만들지 않고 이전 문서를 쓰고(touch), 아니면 새로 분석한다. 이전에 색인되지 않은 후보를 다시 읽는 것은 그 이유(내용 제외·
-///   UTF-8 아님·읽기 실패)를 manifest 에 적지 않아서다. 권한이 바뀌어 이제 읽히는 파일도 전체 재색인처럼 들어간다.
-///
-/// 이전 문서는 걷기 순서(경로 순서)를 유지하므로 이전 docid 가 늘어나는 순서로 이어진다.
+/// 병합: 바뀐 후보만 읽고 내용이 바뀐 문서만 분석해 이전 색인과 합친다. `base` 는 쓸 수 있는 이전 manifest 다(부르는
+/// 쪽이 [`Check::usable`] 을 확인했다). 최종 문서 열은 전체 재색인과 같은 판정([`judge`])·순서로 정한다.
+#[allow(clippy::too_many_arguments)]
 fn merge(
     corpus: &Corpus,
     analyzer: &Analyzer,
@@ -745,82 +822,18 @@ fn merge(
     threads: usize,
     walked: &Walked,
     base: &Loaded,
+    reuse: Reuse,
     start: Instant,
 ) -> Result<(BuildReport, Loaded)> {
     let arm = analyzer.arm();
     let read_start = Instant::now();
     let old = &base.manifest;
-    let filter = Filter::new(&corpus.config);
-    let mut root = Root::new(corpus.root())
-        .with_context(|| format!("말뭉치 루트 {} 를 열지 못했다", corpus.root().display()))?;
-    let known: HashMap<&str, &FileEntry> = old.files.iter().map(|f| (f.path.as_str(), f)).collect();
-    let mut files = Vec::with_capacity(walked.scan.files.len());
-    let mut counts = Counts::of_scan(&walked.scan);
-    // 최종 열: 이전 docid, 또는 `texts` 안 번호.
-    let mut plan: Vec<Result<u32, usize>> = Vec::new();
-    let mut texts: Vec<(String, String)> = Vec::new();
-    for file in &walked.scan.files {
-        let mut entry = FileEntry::candidate(&file.relative, file.size, file.mtime_ns);
-        if filter.excluded_by_dir(&file.relative) {
-            counts.excluded_by_dir += 1;
-            files.push(entry);
-            continue;
-        }
-        let before = known
-            .get(file.relative.as_str())
-            .copied()
-            .filter(|f| f.doc.is_some());
-        let doc = u32::try_from(plan.len()).context("문서가 너무 많다")?;
-        let keep = |entry: &mut FileEntry, before: &FileEntry, counts: &mut Counts| {
-            entry.doc = Some(doc);
-            entry.sha256.clone_from(&before.sha256);
-            entry.text_sha256.clone_from(&before.text_sha256);
-            (entry.redacted, entry.redacted_extra) = (before.redacted, before.redacted_extra);
-            counts.redacted_lines += before.redacted;
-            counts.redacted_lines_extra += before.redacted_extra;
-            before.doc.expect("색인된 후보만 고른다")
-        };
-        match before {
-            Some(before) if before.size == file.size && before.mtime_ns == file.mtime_ns => {
-                plan.push(Ok(keep(&mut entry, before, &mut counts)));
-            }
-            _ => {
-                // stat 만 바뀌고 원본 바이트가 같으면(touch) 색인 글도 같다(경로·설정·규칙 판이 같으므로). 그래서
-                // 원본 sha256 이 같으면 색인 글을 만들지 않고(비밀 줄 판정을 건너뛰고) 이전 문서를 쓴다.
-                let read = match root.read(&file.relative) {
-                    Err(_) => Read::Unreadable,
-                    Ok(bytes) => {
-                        let sha256 = hex(&Sha256::digest(&bytes));
-                        match before {
-                            Some(before) if before.sha256.as_deref() == Some(sha256.as_str()) => {
-                                plan.push(Ok(keep(&mut entry, before, &mut counts)));
-                                files.push(entry);
-                                continue;
-                            }
-                            _ => classify(&filter, file, bytes, sha256),
-                        }
-                    }
-                };
-                counts.count(&read);
-                if let Read::Indexed(sha256, text, redacted, extra) = read {
-                    indexed_entry(&mut entry, doc, sha256, &text, (redacted, extra));
-                    plan.push(Err(texts.len()));
-                    texts.push((docid(&file.relative), text));
-                }
-            }
-        }
-        files.push(entry);
-    }
-    let ids: Vec<String> = files
-        .iter()
-        .filter(|f| f.doc.is_some())
-        .map(|f| docid(&f.path))
-        .collect();
-    ensure_unique_docids(
-        ids.iter()
-            .zip(files.iter().filter(|f| f.doc.is_some()))
-            .map(|(id, f)| (id.as_str(), f.path.as_str())),
-    )?;
+    let Plan {
+        files,
+        counts,
+        order,
+        texts,
+    } = plan(corpus, &walked.scan, Some(old), reuse)?;
     let fingerprint = corpus_fingerprint(&files)?;
     let read_ms = read_start.elapsed().as_secs_f64() * 1e3;
 
@@ -832,7 +845,7 @@ fn merge(
     );
     let open_ms = open_start.elapsed().as_secs_f64() * 1e3;
 
-    let docs: Vec<Doc<&str, &str>> = plan
+    let docs: Vec<Doc<&str, &str>> = order
         .iter()
         .map(|item| match *item {
             Ok(old) => Doc::Base(old),
