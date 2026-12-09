@@ -20,7 +20,11 @@ use crate::miracl::{self, Split};
 
 /// MIRACL 입력 열(매니페스트 순서의 (docid, `제목\n본문`))의 sha256. 매니페스트와 문서 구성 규칙이 정하면 정해지는
 /// 값이라 [`miracl::corpus_fingerprint`] 와 짝으로 고정한다. `core-search` 는 말뭉치를 다시 읽지 않고 이 값으로
-/// 색인이 지금 말뭉치에서 나온 것인지 본다. 문서 구성을 바꾸면 두 값이 같이 바뀐다(`core-index` 가 새 값을 알린다).
+/// 색인이 지금 말뭉치에서 나온 것인지 본다.
+///
+/// 매니페스트나 `compose`(문서 글 만들기)를 바꾸면 첫 값이 바뀌어 거른다(`core-index` 가 새 입력 값을 알린다).
+/// `read_corpus` 의 다른 변경(읽는 JSON 필드, 행 거르기, 정규화 등)은 두 값 어디에도 들어가지 않아 **거르지 못한다**.
+/// 그런 변경 뒤에는 `core-index` 를 다시 돌려야 한다(`core-oracle-check` 의 (N, Σ dl) 대조가 대부분 잡는다).
 const MIRACL_INPUT: (&str, &str) = (
     "b4a6455fac7784d70c48161a36f26fd8b2c4215b8ed5b255ba5e66e86070aacb",
     "2441b4f49608c89e8b66907ea769a52ee97b99cff6a785b4ba2ae68f2c55121b",

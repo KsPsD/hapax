@@ -33,6 +33,18 @@
 //! - `간격 << 1 | tf==1` 은 Lucene 3 `.frq` 의 방식이다. 대부분의 포스팅이 tf 1 이라 tf 바이트를 아낀다.
 //! - 체크섬은 열 때 확인한다. 한 바이트라도 바뀌면 열지 않는다.
 //! - 한계: N < 2^31(간격을 한 비트 밀어 넣으므로), 문서 블록·id 구역 < 4 GiB, 문서 하나의 토큰 < 2^32.
+//!
+//! # 신뢰 범위
+//!
+//! 체크섬(sha256)은 **우발 손상**(잘린 쓰기, 디스크·전송 오류)을 잡는 용도다. 인증이 아니다. 누구나 바이트를 바꾸고
+//! 체크섬을 다시 계산할 수 있으므로, 체크섬이 맞는다고 이 엔진이 쓴 파일이라는 뜻은 아니다. **남이 준 색인 파일은
+//! 신뢰하지 않는다.** 그런 파일은 열리더라도 검색 중에 fst 안에서 panic 할 수 있다(fst 0.4 `Fst::new` 는 구조를
+//! 다 검증하지 않고, 그 주석이 "the program will probably panic" 이라고 적는다). 포스팅이 깨졌으면 검색이 오류를
+//! 내거나 틀린 결과를 낸다.
+//!
+//! 열 때([`Index::from_bytes`]) 확인하는 것은 magic·체크섬·헤더, 구역 경계(이어짐·파일 끝 일치), 문서 길이·id
+//! 오프셋 구역의 크기, id 오프셋(단조·범위·UTF-8 경계), Σ dl = 헤더의 총 토큰 수다. **사전(fst)과 포스팅은 열 때 보지
+//! 않는다.** 그것은 전체를 디코딩하는 [`Index::check_invariants`] 가 본다(MIRACL 에서 M 1.5 s, ws 2.7 s).
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -662,11 +674,14 @@ pub struct Index {
 }
 
 impl Index {
+    /// 파일을 읽어 연다. 확인하는 범위는 [`Index::from_bytes`] 와 같다(모듈 문서의 "신뢰 범위").
     pub fn open(path: &Path) -> Result<Self> {
         let bytes = fs::read(path).with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
         Self::from_bytes(bytes).with_context(|| format!("{} 를 열지 못했다", path.display()))
     }
 
+    /// 바이트에서 연다. 체크섬·헤더·구역 경계·id 오프셋·Σ dl 을 확인한다. 사전·포스팅은 보지 않는다
+    /// ([`Index::check_invariants`] 가 본다). 우발 손상은 거부하지만, 체크섬을 다시 맞춘 조작 파일은 막지 못한다.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         ensure!(
             bytes.len() >= HEADER_LEN && bytes[0..8] == MAGIC,

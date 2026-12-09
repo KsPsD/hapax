@@ -34,10 +34,11 @@ hapax-bench core-oracle-check --arm m --split train --split dev --queries 0 \
 
 - 문서 글과 순서는 베이스라인과 같다(`제목\n본문`, 매니페스트 순서). docid 는 그 순번이다.
 - `core-index` 는 색인을 쓰고(임시 파일 → fsync → rename) 다시 열어 `check_invariants` 를 돈다. 출력 JSON 에 시간(분석·누적·쓰기)과 구역별 크기가 있다.
-  - 색인 헤더의 말뭉치 fingerprint 는 입력 열의 sha256 이다. MIRACL 에서 이 값은 매니페스트와 문서 구성 규칙으로 정해지므로 `engine.rs` 의 `MIRACL_INPUT` 에 말뭉치 fingerprint 와 짝으로 고정했다. `core-search` 는 말뭉치를 다시 읽지 않고 이 값과 분석 fingerprint 로 낡은 색인을 거른다.
+  - 색인 헤더의 말뭉치 fingerprint 는 입력 열의 sha256 이다. MIRACL 에서 이 값은 매니페스트와 `compose`(문서 글 만들기)로 정해지므로 `engine.rs` 의 `MIRACL_INPUT` 에 말뭉치 fingerprint 와 짝으로 고정했다. `core-search` 는 말뭉치를 다시 읽지 않고 이 값과 분석 fingerprint 로 낡은 색인을 거른다. `read_corpus` 의 다른 변경(읽는 필드, 행 거르기 등)은 거르지 못하니 그때는 `core-index` 를 다시 돌린다.
+  - `core-index` 는 입력 열이 고정값과 다르면 쓰기 전에 멈춘다(쓰던 색인은 그대로 남는다).
 - `core-search` 의 지연은 단일 스레드에서 질의 분석·검색·외부 id 회수를 합친 시간이다. 한 바퀴 데운 뒤 두 번째 바퀴를 잰다(베이스라인 `search` 와 같다). 색인 열기(체크섬 확인 포함)는 `open_secs` 로 따로 낸다.
   - `--tantivy-lengths` 는 실험용이다. 채점 길이를 tantivy 의 1바이트 fieldnorm 으로 양자화해, 베이스라인과의 차이 가운데 그 몫만 떼어 잰다.
-- `core-oracle-check` 는 말뭉치를 다시 분석해 질의 단어의 tf·df·dl 을 센 oracle 과, 색인 파일을 읽는 엔진의 top-k 를 (docid, 점수 비트)까지 대조한다. df 와 (N, Σ dl) 도 맞춘다. 다르면 첫 어긋남을 보이고 실패한다. `--queries 0` 은 고른 분할의 질의 전부다.
+- `core-oracle-check` 는 말뭉치를 다시 분석해 질의 단어의 tf·df·dl 을 센 oracle 과, 색인 파일을 읽는 엔진의 top-k 를 (docid, 점수 비트)까지 대조한다. df 와 (N, Σ dl) 도 맞춘다. 다르면 첫 어긋남을 보이고 실패한다. `--queries 0` 은 고른 분할의 질의 전부다. `--k1`·`--b` 는 같은 수만큼 짝지어 주거나 둘 다 뺀다(빼면 (1.2, 0.75)). 하나만 주면 오류다.
 
 ## 캐시
 

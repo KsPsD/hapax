@@ -19,7 +19,7 @@ use hapax_core::search::{Bm25, Searcher};
 
 let analyzer = Analyzer::new(Arm::M)?;
 index::build(&analyzer, &[("d1", "형태소 분석기는 검색을 돕는다")], 4, "x.idx".as_ref())?;
-let index = Index::open("x.idx".as_ref())?;          // 체크섬·구조 확인
+let index = Index::open("x.idx".as_ref())?;          // 체크섬·구역 경계 확인(사전·포스팅은 check_invariants)
 let mut searcher = Searcher::new(&index, Bm25::new(0.9, 0.4)?);
 let hits = searcher.search(&analyzer.terms("검색")?, 10)?;
 ```
@@ -34,6 +34,7 @@ MIRACL-ko 로 돌리는 명령은 [`hapax-bench`](../hapax-bench) 의 `core-inde
   - 소문자는 ASCII 면 ASCII 규칙, 아니면 글자마다 `char::to_lowercase` 다(끝 시그마 특례 없음).
   - `hapax-bench` 테스트가 탐침 문장과 무작위 글 512개로 tantivy 와 대조한다.
 - **M** 은 `Morph`(베이스라인에서 옮겨 왔다)가 낸 글을 ASCII 공백에서 자르고 같은 규칙으로 소문자로 바꾼다. 베이스라인의 tantivy 경로(`WhitespaceTokenizer` + `LowerCaser`)와 같은 열이다. 위치는 단어 순번이다.
+  - 같은 것은 토큰 열까지다. tantivy 는 65,530 B(`MAX_TOKEN_LEN`)를 넘는 토큰을 색인과 fieldnorm(dl)에서 버리고, hapax M 은 버리지 않는다(ws 는 40 B 미만만 남기므로 해당 없다). MIRACL 에서는 영향이 없었다. 긴 미등록어(data URI·base64 등)가 나올 노트 말뭉치에서 다시 본다.
 - **분석 fingerprint**(sha256)는 개정 번호, 규칙 서술, M 의 의존성 판(Cargo.lock 의 lindera·유니코드 범주표), rustc 의 유니코드 판, 탐침 문장의 토큰 열을 해시한다. 색인 헤더에 들어가고 테스트로 고정돼 있다.
 
 ## 색인 파일
@@ -53,7 +54,8 @@ id           외부 id 를 이어 붙인 것
 ```
 
 - 채점은 문서 블록만 읽는다. 위치 블록은 문서 블록 길이로 건너뛴다.
-- 열 때 체크섬·구역 경계·id 오프셋·Σ dl 을 확인한다. `Index::check_invariants` 는 전체를 디코딩해 docid 엄격 증가, 위치 엄격 증가, Σ tf = dl, df ≤ N, 항목들이 포스팅 구역을 빈틈없이 덮는지 본다.
+- 열 때(`Index::open`) 확인하는 것은 체크섬·헤더, 구역 경계, 문서 길이·id 오프셋 구역의 크기, id 오프셋, Σ dl 이다. 사전(fst)과 포스팅은 열 때 보지 않는다. `Index::check_invariants` 가 전체를 디코딩해 docid 엄격 증가, tf ≥ 1, 위치 엄격 증가, Σ tf = dl, df ≤ N, 항목들이 포스팅 구역을 빈틈없이 덮는지 본다(MIRACL 에서 1.5–2.7 s).
+- **신뢰 범위**: 체크섬은 우발 손상(잘린 쓰기, 디스크 오류)을 잡는 용도다. 인증이 아니라서, 바이트를 바꾸고 체크섬을 다시 계산한 파일은 열린다. **남이 준 색인 파일은 신뢰하지 않는다.** 그런 파일은 검색 중에 fst 안에서 panic 할 수 있다(fst 0.4 `Fst::new` 는 구조를 다 검증하지 않는다). 포스팅이 깨졌으면 검색이 오류를 내거나 틀린 결과를 낸다.
 
 ## 점수
 
@@ -61,7 +63,7 @@ id           외부 id 를 이어 붙인 것
 score(d) = Σ_t c_t · ln(1 + (N − df + 0.5)/(df + 0.5)) · tf(k1+1) / (tf + k1(1 − b + b·dl/avgdl))
 ```
 
-- dl 은 정확한 길이다(tantivy 처럼 1바이트로 양자화하지 않는다).
+- dl 은 정확한 길이다(tantivy 처럼 1바이트로 양자화하지 않는다). 파일에도 정확한 길이를 저장하므로, 채점 때 양자화하려면 `Searcher::with_lengths` 로 길이 함수를 바꾸면 된다.
 - `c_t` 는 분석한 질의에서 단어가 나온 횟수다. 베이스라인(단어마다 SHOULD 절, 중복이면 두 번 더함)과 같은 점수다.
 - 동점은 docid(입력 순서) 오름차순이다.
 - 점수는 f64 이고 연산 순서를 `Bm25::{idf, norm, term_score}` 로 고정했다. 문서 점수는 질의 단어가 처음 나온 순서로 더한다. oracle 이 같은 순서로 계산하므로 두 결과는 (docid, 점수 비트)까지 같다.

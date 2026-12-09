@@ -5,6 +5,11 @@
 //! 문서를 순위 순서로 정렬해 앞 k 개를 낸다. 엔진([`crate::search`])과 같은 점수 함수·같은 합산 순서를 쓰므로
 //! 둘의 결과는 (docid, 점수 비트)까지 같아야 한다. 엔진이 따로 하는 일 — VByte·간격 부호화, fst 사전, 파일 배치,
 //! 문서 길이 표, TAAT 누적, 힙 선택 — 은 여기 하나도 없다.
+//!
+//! 공유: 분석([`crate::analysis`]), [`Bm25`], [`group_terms`], [`rank_cmp`]. 이 넷이 틀리면 대조로는 잡히지 않는다.
+//! 그래서 `group_terms`·`rank_cmp` 는 기대값을 박아 둔 단위 시험([`crate::search`])으로 고정했고, 분석은
+//! `hapax-bench` 의 tantivy·베이스라인 토큰 열 대조 시험이, `Bm25` 는 tantivy 길이 실험(MIRACL 네 지표 일치)이
+//! 따로 확인한다.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

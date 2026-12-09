@@ -282,6 +282,9 @@ fn m_tokens(morph: &Morph, text: &str, out: &mut Vec<Token>) -> Result<()> {
 
 /// 분석 코드의 논리를 바꾸면 올린다. 규칙 서술·의존성 판·유니코드 판·탐침 출력은 fingerprint 에 따로 들어가므로
 /// 그것들만 바뀐 경우에는 올리지 않아도 된다. 올리면 이 크레이트로 만든 모든 색인이 낡은 것이 된다.
+///
+/// `Morph` 의 논리를 바꾸면 `hapax-bench::baseline::ANALYSIS_REVISION` 도 올린다. 베이스라인(tantivy) M 색인도 같은
+/// `Morph` 를 쓰지만, 그 fingerprint 는 이 상수를 보지 않는다.
 pub const ANALYSIS_REVISION: u32 = 1;
 
 /// 분석기 탐침. 베이스라인 탐침 5문장에 ws 경계 조건(39·40바이트 토큰, ASCII 아닌 대문자, 끝 시그마)을 더했다.
