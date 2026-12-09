@@ -1479,7 +1479,7 @@ fn assert_same_as_full(f: &Fixture, arm: &str, what: &str) {
     let manifest = manifest_without_time(f, arm);
     let out = f.ok(&["index", "--corpus", "t", "--arm", arm, "--full", "--json"]);
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["kind"], "full", "{what}");
+    assert_eq!(report["refresh_kind"], "full", "{what}");
     assert!(
         merged == f.index_bytes(arm),
         "{arm} {what}: 색인 바이트가 다르다"
@@ -1631,18 +1631,18 @@ fn refresh_kind_and_index_full() {
         serde_json::from_slice(&f.ok(&args).stdout).unwrap()
     };
     let merged = index(&[]);
-    assert_eq!(merged["kind"], "merge");
+    assert_eq!(merged["refresh_kind"], "merge");
     assert_eq!(merged["analyzed"], 0, "바뀐 파일이 없으면 분석하지 않는다");
     assert_eq!(merged["fallback"], Value::Null);
     f.write("new.md", "새 파일\n");
     let merged = index(&[]);
     assert_eq!(
-        (merged["kind"].clone(), merged["analyzed"].clone()),
+        (merged["refresh_kind"].clone(), merged["analyzed"].clone()),
         ("merge".into(), 1.into())
     );
     let full = index(&["--full"]);
     assert_eq!(
-        (full["kind"].clone(), full["analyzed"].clone()),
+        (full["refresh_kind"].clone(), full["analyzed"].clone()),
         ("full".into(), 5.into())
     );
     assert_eq!(full["snapshot"].as_str().unwrap().len(), 16);
@@ -1700,7 +1700,7 @@ fn broken_base_falls_back_to_a_full_rebuild() {
     fs::write(f.cache().join("index-ws.idx"), bytes).unwrap();
     let out = f.ok(&["index", "--corpus", "t", "--json"]);
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["kind"], "full");
+    assert_eq!(report["refresh_kind"], "full");
     assert!(report["fallback"].as_str().unwrap().contains("체크섬"));
 }
 
@@ -1759,7 +1759,7 @@ fn index_merges_by_content_even_when_stat_hides_the_change() {
 
         let out = f.ok(&["index", "--corpus", "t", "--arm", arm, "--json"]);
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(report["kind"], "merge", "{arm}");
+        assert_eq!(report["refresh_kind"], "merge", "{arm}");
         assert_eq!(
             report["analyzed"], 1,
             "{arm}: 내용이 바뀐 same.md 만 분석한다"
@@ -1785,7 +1785,7 @@ fn index_merges_by_content_even_when_stat_hides_the_change() {
     let out = f.ok(&["index", "--corpus", "t", "--json"]);
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
-        (report["kind"].clone(), report["analyzed"].clone()),
+        (report["refresh_kind"].clone(), report["analyzed"].clone()),
         ("merge".into(), 0.into())
     );
     assert_same_as_full(&f, "ws", "바뀐 것 없음");

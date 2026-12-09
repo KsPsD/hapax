@@ -158,8 +158,8 @@ pub enum RefreshKind {
 pub struct BuildReport {
     pub corpus: String,
     pub arm: &'static str,
-    /// `full` 또는 `merge`.
-    pub kind: RefreshKind,
+    /// `full` 또는 `merge`(검색 응답의 `refresh_kind` 와 같은 값).
+    pub refresh_kind: RefreshKind,
     /// 병합하려다 실패해 전체 재색인으로 넘어갔으면 그 이유.
     pub fallback: Option<String>,
     pub docs: u32,
@@ -484,7 +484,7 @@ pub fn prepare(
             Ok(Prepared {
                 index,
                 manifest,
-                refresh_kind: Some(report.kind),
+                refresh_kind: Some(report.refresh_kind),
                 refreshed: Some((check, report)),
                 stale: None,
                 touched: None,
@@ -958,7 +958,7 @@ fn finish(
     let report = BuildReport {
         corpus: corpus.name.clone(),
         arm: arm.name(),
-        kind,
+        refresh_kind: kind,
         fallback: None,
         docs: stats.docs,
         analyzed,

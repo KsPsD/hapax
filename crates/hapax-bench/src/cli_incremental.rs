@@ -344,7 +344,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                 let full_run = index(arm, true)?;
                 let full_report: Value = serde_json::from_slice(&full_run.stdout)?;
                 ensure!(
-                    full_report["kind"] == "full",
+                    full_report["refresh_kind"] == "full",
                     "--full 이 전체 재색인을 하지 않았다"
                 );
                 stages.insert(
@@ -399,7 +399,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             let merged = index(arm, false)?;
             let report: Value = serde_json::from_slice(&merged.stdout)?;
             entry.merge_mb.push(merged.max_rss_mb);
-            entry.merge_kind.push(report["kind"].clone());
+            entry.merge_kind.push(report["refresh_kind"].clone());
             entry.full_mb.push(index(arm, true)?.max_rss_mb);
         }
         rss.push(entry);

@@ -135,7 +135,7 @@ fn run() -> Result<()> {
                 &mut timings,
             )?;
             if let Some((before, report)) = &prepared.refreshed {
-                let how = match report.kind {
+                let how = match report.refresh_kind {
                     store::RefreshKind::Merge => format!("병합, 분석 {}", report.analyzed),
                     _ => "전체".to_owned(),
                 };
@@ -228,7 +228,7 @@ fn run() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string(&report)?);
             } else {
-                let how = match report.kind {
+                let how = match report.refresh_kind {
                     store::RefreshKind::Merge => format!(
                         "병합(분석 {}) · {:.0} ms (걷기 {:.0} · 읽기 {:.0} · 열기 {:.0} · 분석 {:.0} · 병합 {:.0} · 쓰기 {:.0})",
                         report.analyzed,

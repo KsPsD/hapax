@@ -209,6 +209,31 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
 - 헤딩 글 하나는 200자, 경로 전체는 1 KiB(UTF-8)로 자르고 자른 끝에 `…` 를 붙인다. 아주 긴 헤딩 하나가 64 KiB 응답에서 hit 를 모두 밀어내지 않게 하려는 것이다.
 - 비밀 줄인 헤딩은 경로에 넣지 않는다.
 
+## `hapax index --json`
+
+재색인 보고서 한 줄 JSON 이다. 칸 이름은 검색 응답과 맞춘다(`refresh_kind`). `hapax search --timings`(측정용, 숨김)가 stderr 에 내는 줄에도 그 호출에서 재색인했으면 같은 보고서가 `refresh` 로 실린다.
+
+| 칸 | 뜻 |
+|---|---|
+| `corpus`, `arm` | 말뭉치 이름, arm |
+| `refresh_kind` | `"merge"`(내용 기준 병합) 또는 `"full"`(모두 다시 분석: `--full`, 이전 색인을 쓸 수 없을 때, 병합이 실패했을 때) |
+| `fallback` | 병합하려다 실패해 전체 재색인으로 넘어갔으면 그 까닭, 아니면 `null` |
+| `docs` | 색인된 문서 수 |
+| `analyzed` | 이번에 분석한 문서 수. 전체면 `docs`, 병합이면 내용이 바뀌었거나 새로 생긴 문서 |
+| `files` | 걸어 본 `.md` 후보 수(제외된 것 포함) |
+| `read_files` | 읽은 후보 수. `hapax index` 는 병합이든 전체든 제외 폴더 밖의 모든 후보다(`auto` 병합은 크기·mtime 이 바뀌었거나 새로 생겼거나 이전에 색인되지 않았던 후보) |
+| `counts` | manifest 의 `counts` 와 같다: 제외(`excluded_by_dir`·`excluded_by_content`), 뺀 비밀 줄(`redacted_lines`·`redacted_lines_extra`), 건너뛴 것(`skipped_*`) |
+| `index_bytes`, `manifest_bytes` | 쓴 색인·manifest 크기 |
+| `threads` | 분석 스레드 수 |
+| `walk_ms` | 배타 잠금 아래 걷기 |
+| `read_ms` | 읽기·원본 sha256·비밀 줄 판정(원본 sha256 이 이전과 같은 후보는 판정하지 않는다) |
+| `open_ms` | 이전 색인 열기(체크섬 확인 포함). 병합만, 아니면 0 |
+| `analyze_ms` | 분석·누적(분석 스레드와 누적 한 스레드가 겹친다) |
+| `merge_ms` | 이전 포스팅과 새 포스팅을 단어마다 합쳐 다시 부호화하고 사전을 만든 시간. 병합만, 아니면 0 |
+| `write_ms` | 색인 정렬·사전·쓰기·fsync 와 manifest 쓰기(`merge_ms` 는 뺀다) |
+| `total_ms` | 걷기부터 manifest 쓰기까지 |
+| `snapshot` | 새 manifest sha256 앞 16자(검색 응답의 `snapshot` 과 같다) |
+
 ## 한계
 
 - 신선도는 (크기, mtime)으로 본다. 크기와 mtime 을 그대로 둔 수정과 읽기 권한만 바꾼 것은 말뭉치 수준에서 놓친다.
