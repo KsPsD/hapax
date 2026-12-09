@@ -1173,28 +1173,33 @@ fn main() -> Result<()> {
                 qids: &qids,
                 env_pass: &env_pass,
             })?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "model": summary.model,
-                    "rubric": summary.rubric,
-                    "env": summary.env,
-                    "excerpt": summary.excerpt,
-                    "max_packet_chars": summary.max_packet_chars,
-                    "cli_versions": summary.cli_versions,
-                    "models": summary.models,
-                    "judged_now": summary.judged_now,
-                    "skipped": summary.skipped,
-                    "judged": summary.judged,
-                    "pending": summary.pending,
-                    "pairs": summary.pairs,
-                    "wall_secs": summary.wall_secs,
-                    "cost_usd": summary.cost_usd,
-                    "thinking_tokens": summary.thinking_tokens,
-                    "failed_attempts": summary.failed_attempts,
-                    "failed_cost_usd": summary.failed_cost_usd,
-                })
-            );
+            let mut line = serde_json::json!({
+                "model": summary.model,
+                "rubric": summary.rubric,
+                "env": summary.env,
+                "excerpt": summary.excerpt,
+                "max_packet_chars": summary.max_packet_chars,
+                "cli_versions": summary.cli_versions,
+                "models": summary.models,
+                "judged_now": summary.judged_now,
+                "skipped": summary.skipped,
+                "judged": summary.judged,
+                "pending": summary.pending,
+                "pairs": summary.pairs,
+                "wall_secs": summary.wall_secs,
+                "cost_usd": summary.cost_usd,
+                "thinking_tokens": summary.thinking_tokens,
+                "failed_attempts": summary.failed_attempts,
+                "failed_cost_usd": summary.failed_cost_usd,
+            });
+            // 나눈 묶음에서만: 끝나지 않은 나뉜 질의에 이미 쓴 조각 비용(`cost_usd` 밖).
+            if let (Some(parts), Some(cost)) =
+                (summary.pending_parts, summary.pending_parts_cost_usd)
+            {
+                line["pending_parts"] = parts.into();
+                line["pending_parts_cost_usd"] = cost.into();
+            }
+            println!("{line}");
         }
         Command::Pool {
             corpus,
