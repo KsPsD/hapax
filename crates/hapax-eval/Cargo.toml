@@ -5,6 +5,7 @@ description = "검색 평가기: TREC qrels·run, nDCG·Recall·MRR, 쌍대 boot
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

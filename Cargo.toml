@@ -6,6 +6,7 @@ members = ["crates/hapax-eval", "crates/hapax-bench"]
 edition = "2024"
 rust-version = "1.89"
 repository = "https://github.com/KsPsD/hapax"
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
