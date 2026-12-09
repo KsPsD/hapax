@@ -1,7 +1,7 @@
 [package]
 name = "hapax-core"
 version = "0.1.0"
-description = "hapax 검색 엔진 핵심: 분석(ws·M), VByte, 단일 파일 역색인(fst 사전), TAAT BM25, oracle"
+description = "hapax 검색 엔진 핵심: 노트 말뭉치 읽기, 분석(ws·M), VByte, 단일 파일 역색인(fst 사전), TAAT BM25, oracle"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -16,9 +16,10 @@ clap = ["dep:clap"]
 anyhow.workspace = true
 clap = { workspace = true, optional = true }
 serde.workspace = true
+serde_json.workspace = true
 fst = "0.4"
 lindera = { version = "7.3", features = ["embed-ko-dic"] }
-sha2 = "0.10"
+sha2 = "0.11"
 unicode-general-category = "1.1"
 
 [dev-dependencies]

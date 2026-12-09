@@ -69,8 +69,10 @@ const CHECKSUM: std::ops::Range<usize> = 8..40;
 /// 간격을 한 비트 밀어 넣으므로 docid 는 2^31 미만이어야 한다.
 pub const MAX_DOCS: u32 = 1 << 31;
 const SECTIONS: usize = 5;
-/// 한 번에 분석하는 문서 수(분석과 누적이 이 단위로 겹친다).
-const BATCH: usize = 16_384;
+/// 한 번에 분석하는 글 바이트 예산(분석과 누적이 이 단위로 겹친다). 배치는 문서를 이 예산이 찰 때까지 모으고
+/// 적어도 한 문서를 담는다. 토큰 열은 배치마다 만들고 버리므로, 살아 있는 토큰은 배치 셋(분석 중·채널 한 칸·누적 중)
+/// 몫으로 묶인다. 배치 경계는 문서 순서를 바꾸지 않으므로 색인 바이트와 무관하다.
+pub const BATCH_BYTES: usize = 4 << 20;
 
 /// 파일 구역.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,6 +239,8 @@ pub struct Builder<'a> {
     order: Vec<u32>,
     /// 더하기가 오류(또는 panic)로 끝나 상태가 반쯤 바뀌었다. 그러면 쓰지 않는다.
     poisoned: bool,
+    /// 분석 배치의 글 바이트 예산([`BATCH_BYTES`]).
+    batch_bytes: usize,
 }
 
 impl<'a> Builder<'a> {
@@ -257,7 +261,15 @@ impl<'a> Builder<'a> {
             threads: threads.max(1),
             order: Vec::new(),
             poisoned: false,
+            batch_bytes: BATCH_BYTES,
         })
+    }
+
+    /// 분석 배치의 글 바이트 예산을 바꾼다(기본 [`BATCH_BYTES`], 0 이면 1). 색인 바이트에는 영향이 없고
+    /// 최대 메모리와 겹침만 바뀐다.
+    pub fn with_batch_bytes(mut self, bytes: usize) -> Self {
+        self.batch_bytes = bytes.max(1);
+        self
     }
 
     /// 지금까지 더한 입력 열의 말뭉치 fingerprint(헤더에 들어갈 값). 쓰기 전에 입력을 대조할 때 쓴다.
@@ -274,7 +286,7 @@ impl<'a> Builder<'a> {
     }
 
     /// 문서를 순서대로 더한다. docid 는 지금까지 더한 문서 수부터 이어 매긴다.
-    /// 분석(`threads` 스레드)과 누적(이 스레드)을 [`BATCH`] 문서 단위로 겹쳐 돈다.
+    /// 분석(`threads` 스레드)과 누적(이 스레드)을 글 [`BATCH_BYTES`] 바이트 단위 배치로 겹쳐 돈다.
     ///
     /// 오류로 끝나면 일부 문서만 들어간 상태라 빌더를 오염으로 표시한다. 그 뒤 [`Builder::write`]·
     /// [`Builder::to_bytes`] 는 거부한다.
@@ -303,11 +315,14 @@ impl<'a> Builder<'a> {
         let start = Instant::now();
         let analyzer = self.analyzer;
         let threads = self.threads;
+        let batches = batches(docs.iter().map(|(_, t)| t.as_ref().len()), self.batch_bytes);
         let result = thread::scope(|scope| -> Result<f64> {
             let (sender, receiver) = mpsc::sync_channel::<Result<Vec<Vec<Token>>>>(1);
+            let ranges = &batches;
             let producer = scope.spawn(move || {
                 let mut busy = 0.0;
-                for batch in docs.chunks(BATCH) {
+                for range in ranges {
+                    let batch = &docs[range.clone()];
                     let texts: Vec<&str> = batch.iter().map(|(_, t)| t.as_ref()).collect();
                     let started = Instant::now();
                     let analyzed = analyzer.tokens_batch(&texts, threads);
@@ -320,7 +335,8 @@ impl<'a> Builder<'a> {
                 busy
             });
             let mut accumulate = 0.0;
-            for batch in docs.chunks(BATCH) {
+            for range in &batches {
+                let batch = &docs[range.clone()];
                 let tokens = receiver
                     .recv()
                     .map_err(|_| anyhow!("분석 스레드가 일찍 끝났다"))??;
@@ -422,7 +438,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// 파일로 쓴다: 같은 폴더의 임시 파일에 쓰고 fsync 한 뒤 `path` 로 rename 한다(폴더도 fsync).
+    /// 파일로 쓴다: 같은 폴더의 임시 파일(유닉스에서 0600)에 쓰고 fsync 한 뒤 `path` 로 rename 한다(폴더도 fsync).
     ///
     /// rename 이 실패하면 임시 파일을 지운다. rename 뒤 폴더 fsync 가 실패하면 오류를 내지만, 그때 `path` 는
     /// 이미 새 색인으로 바뀌어 있다(정전에도 교체가 남는다는 보장만 없다). 오류 문맥이 그 상태를 밝힌다.
@@ -440,7 +456,12 @@ impl<'a> Builder<'a> {
             .into_owned();
         let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
         let written = (|| -> Result<BuildStats> {
-            let file = File::create(&tmp)?;
+            // 색인에는 노트의 모든 낱말이 들어 있다. 유닉스에서는 만든 사람만 읽게 0600 으로 만든다.
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let file = options.open(&tmp)?;
             let mut writer = BufWriter::with_capacity(1 << 20, file);
             let stats = self.write_to(&mut writer)?;
             let file = writer.into_inner().map_err(|e| e.into_error())?;
@@ -646,6 +667,24 @@ where
     let mut builder = Builder::new(analyzer, threads)?;
     builder.add(docs)?;
     Ok(builder.to_bytes()?.0)
+}
+
+/// 글 길이 열을 `budget` 바이트 배치로 나눈다. 배치는 예산이 찰 때까지 문서를 모으고, 적어도 한 문서를 담는다.
+fn batches(lens: impl Iterator<Item = usize>, budget: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut bytes, mut n) = (0usize, 0usize, 0usize);
+    for len in lens {
+        if n > start && bytes + len > budget {
+            out.push(start..n);
+            (start, bytes) = (n, 0);
+        }
+        bytes += len;
+        n += 1;
+    }
+    if n > start {
+        out.push(start..n);
+    }
+    out
 }
 
 /// 색인 바이트 일부를 공유해 fst 가 읽게 한다.
@@ -1145,6 +1184,54 @@ mod tests {
         Token {
             text: text.to_owned(),
             position,
+        }
+    }
+
+    #[test]
+    fn batches_follow_the_byte_budget() {
+        let cut = |lens: &[usize], budget| batches(lens.iter().copied(), budget);
+        assert_eq!(cut(&[], 10), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(cut(&[3, 3, 3, 3], 6), [0..2, 2..4]);
+        assert_eq!(cut(&[3, 3, 3, 3], 7), [0..2, 2..4]);
+        assert_eq!(
+            cut(&[20, 1, 1], 6),
+            [0..1, 1..3],
+            "예산보다 큰 문서는 혼자 배치"
+        );
+        assert_eq!(cut(&[1, 1, 1], 1), [0..1, 1..2, 2..3]);
+        assert_eq!(cut(&[0, 0, 5], 1), [0..2, 2..3]);
+    }
+
+    /// 배치 예산을 아주 작게 주든 크게 주든 색인 바이트가 같다(두 arm, 스레드 1·3).
+    #[test]
+    fn batch_budget_does_not_change_the_bytes() {
+        let docs: Vec<(String, String)> = (0..40)
+            .map(|i| {
+                (
+                    format!("d{i:02}"),
+                    format!(
+                        "문서 {i} 검색 엔진 rust {} 형태소 분석",
+                        "낱말 ".repeat(i % 7)
+                    ),
+                )
+            })
+            .collect();
+        for arm in [Arm::Ws, Arm::M] {
+            let analyzer = Analyzer::new(arm).unwrap();
+            let build = |budget: usize, threads: usize| {
+                let mut builder = Builder::new(&analyzer, threads)
+                    .unwrap()
+                    .with_batch_bytes(budget);
+                builder.add(&docs).unwrap();
+                builder.to_bytes().unwrap().0
+            };
+            let reference = build(usize::MAX, 1);
+            for (budget, threads) in [(1, 1), (1, 3), (50, 3), (BATCH_BYTES, 3)] {
+                assert!(
+                    build(budget, threads) == reference,
+                    "{arm:?} {budget} {threads}"
+                );
+            }
         }
     }
 

@@ -1,0 +1,26 @@
+[package]
+name = "hapax-cli"
+version = "0.1.0"
+description = "hapax 검색 CLI: 말뭉치를 이름으로 골라 신선도를 확인하고 검색한다(hit 에 경로·줄 범위·헤딩 경로·snippet)"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "hapax"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hapax-core = { path = "../hapax-core", features = ["clap"] }
+sha2 = "0.11"
+# 사람용 출력에서 서식 문자(Cf)를 가린다. hapax-core(분석기의 문장 부호 판정)가 이미 쓰는 크레이트·판이다.
+unicode-general-category = "1.1"
+
+[dev-dependencies]
+proptest = "1"

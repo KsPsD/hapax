@@ -1,0 +1,20 @@
+//! hapax 검색 CLI(`hapax`)의 본체. 데몬 없이 바이너리 하나와 말뭉치별 색인 파일로 돈다.
+//!
+//! - [`paths`]: 설정·캐시 위치, 이름으로 말뭉치 설정 적재.
+//! - [`guard`]: 말뭉치 루트 안의 정규 파일만 읽기(링크·루트 밖 막기).
+//! - [`manifest`]: 색인이 무엇으로 만들어졌는지의 기록과 지금 폴더와의 차이(stat 만).
+//! - [`store`]: 신선도 판정, 잠금 아래 재색인, `auto`·`never`.
+//! - [`query`]: 검색, hit 마다 파일 신선도·snippet·헤딩 경로·explain.
+//! - [`snippet`]: snippet 창과 헤딩 경로.
+//! - [`secret`]: 출력 쪽 비밀 줄 판정(줄 문맥 포함). snippet·헤딩 경로·색인 글에 같이 쓴다.
+//! - [`output`]: 한 줄 JSON(64 KiB 상한)과 사람용 출력.
+
+pub mod guard;
+pub mod manifest;
+pub mod output;
+pub mod paths;
+pub mod query;
+pub mod secret;
+pub mod snippet;
+pub mod store;
+pub mod timing;
