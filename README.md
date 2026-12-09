@@ -25,18 +25,22 @@ hapax 는 평문(마크다운 노트·문서) 말뭉치를 위한 어휘 검색 
 
 ## 결과
 
-MIRACL 한국어 dev(213 질의)에서 잰 BM25 베이스라인이다. hapax 엔진은 2주 차부터 이 표에 들어와 이 베이스라인과 겨룬다.
+MIRACL 한국어 dev(213 질의)에서 잰 BM25 다. tantivy 두 줄이 1주 차 베이스라인이고, hapax 두 줄이 2주 차에 직접 만든 엔진([`hapax-core`](crates/hapax-core))이다.
 
 | 시스템 | 분석 | nDCG@10 | Recall@20 | Recall@100 | 색인 크기 | 질의 p95 |
 |---|---|--:|--:|--:|--:|--:|
 | tantivy BM25 | 어절 (ws) | 0.2626 | 0.3323 | 0.4329 | 199.5 MB | 1.2 ms |
-| tantivy BM25 | 형태소 (M) | **0.4203** | **0.6205** | **0.8268** | 124.5 MB | 6.6 ms |
+| tantivy BM25 | 형태소 (M) | 0.4203 | 0.6205 | 0.8268 | 124.5 MB | 6.6 ms |
+| hapax BM25 (k1 0.9, b 0.4) | 어절 (ws) | 0.2949 | 0.3725 | 0.4869 | 246.7 MB | 2.5–3.1 ms |
+| hapax BM25 (k1 0.9, b 0.4) | 형태소 (M) | **0.4508** | **0.6658** | **0.8568** | 194.3 MB | 19.5–20.6 ms |
 | Pyserini BM25 <sub>참고</sub> | Lucene Nori | 0.453 | — | 0.858 | — | — |
 
 - **MIRACL 에서는 형태소 분석이 실질적인 베이스라인이다.** M − ws 의 nDCG@10 Δ 는 +0.158(95% CI [+0.117, +0.199])이다. 정답을 100위 안에 하나도 넣지 못하는 질의가 41% 에서 9% 로 준다.
 - **개인 노트에서는 방향이 반대였다.** 노트 5,833개·실제 요구 질의 20개 파일럿에서 M − ws 는 nDCG@10 Δ −0.110(95% CI [−0.214, −0.009], p 0.056 으로 경계선)이다. 판정 조건을 바꾼 네 판정 모두 M 이 낮았다. 가설은 ko-dic 이 기술 노트의 외래어·제품명을 문맥마다 다르게 조각내는 것이다("노션" → "놀", "노션 페이지" → "노·션·페이지"). 판정 신뢰도·MDE 와 함께 [results/w1-vault-pilot.md](results/w1-vault-pilot.md) 에 있다.
 - **검색 도구는 에이전트를 더 싸게 했다. 더 많이 찾게 했는지는 이 파일럿으로 가르지 못했다.** 같은 노트·과제 20개를 Claude Code(Sonnet 5.5)에게 과제 × 조건마다 3번씩 줬다. 조건 A 는 Read·Grep·Glob 만 쓰고, 조건 B 는 여기에 Bash 로 BM25 검색 명령을 더 쓴다(작업 폴더 안 읽기 전용 셸 명령도 열려 있었다). 첫 답 노트가 관련 있는 비율(도달률)은 A 0.933, B 0.983 이다(Δ +0.050, 95% CI [0.000, +0.150]). A 가 이미 20과제 중 18과제에서 3번 다 닿아서 차이가 날 여지가 거의 없었다. 처리한 입력 토큰은 B 가 42% 적었다(Δ 의 95% CI 를 A 평균에 견주면 −72% … −18%). 턴은 30%, 시간은 34%, 명목 비용은 35% 줄었다. [results/w2-agent-ab.md](results/w2-agent-ab.md) 에 있다.
-- **Pyserini 와의 차이(0.033)** 는 대부분 BM25 매개변수(k1·b) 차이로 본다. 2주 차에 hapax BM25 로 확정한다.
+- **hapax 엔진은 tantivy M 을 이긴다. 이긴 몫은 BM25 매개변수에서 온다.** (k1, b) 를 tantivy 고정값 (1.2, 0.75)에서 Pyserini 기본값 (0.9, 0.4)로 바꾸면 dev nDCG@10 Δ +0.0305(95% CI [+0.0091, +0.0523]), train +0.0366 으로 승격이다. Pyserini 와의 차이(0.033)도 0.002 로 준다. 같은 (1.2, 0.75)에서는 hapax 가 0.0048 낮은데, 문서 길이를 tantivy 처럼 1바이트로 양자화하면 넷째 자리까지 같아진다.
+- **엔진 top-100 은 oracle 과 모두 같다.** 1,081 질의 × 매개변수 두 벌 × arm 둘에서 (docid, 점수 비트)까지 같다.
+- **hapax 의 색인 크기에는 위치(M 74.6 MB)가 들어 있다.** 위치를 빼고 tantivy 쪽의 쓰지 않는 doc store 등(6.0 MB)도 빼서 같은 조건으로 견주면, hapax 가 M 에서 1.1% 크고 ws 에서 4.3% 작다. 포스팅만 보면 hapax 가 작다(포스팅당 M 1.68 B 대 1.82 B). 질의는 느리다. M 의 p95 가 3배, p50 이 8배다. 상위 k 에 못 드는 문서를 건너뛰지 않고 모든 포스팅을 채점하기 때문이다. 수치·원인 분해·재현 절차는 [results/w2-engine-core.md](results/w2-engine-core.md) 에 있다.
 - 측정 환경: 4 vCPU ARM64, 질의는 단일 스레드, warm cache 에서 쟀다. 수치·해석·재현 절차는 [results/w1-miracl-baselines.md](results/w1-miracl-baselines.md) 에 있다.
 
 ## 빠른 시작
@@ -91,8 +95,9 @@ $B/hapax-eval compare --qrels $Q --base $R/miracl-ko-dev-ws.run --run $R/miracl-
 ```mermaid
 flowchart LR
     D[("MIRACL-ko<br/>리비전·sha256 고정")]
+    K["hapax-core<br/>분석 · fst · VByte · BM25 · oracle"]
     subgraph bench ["hapax-bench"]
-        F["fetch"] --> I["index<br/>ws · M"] --> S["search"]
+        F["fetch"] --> I["index · core-index<br/>ws · M"] --> S["search · core-search"]
     end
     subgraph evaluation ["hapax-eval"]
         E["eval<br/>nDCG · Recall · MRR"]
@@ -100,6 +105,7 @@ flowchart LR
     end
     V{{"승격 판정"}}
     D --> F
+    K --> I
     S -- "TREC run" --> E
     S -- "TREC run" --> C
     C --> V
@@ -108,7 +114,8 @@ flowchart LR
 | 경로 | 내용 |
 |---|---|
 | [`crates/hapax-eval`](crates/hapax-eval) | 평가기: TREC qrels·run, nDCG·Recall·MRR, paired bootstrap·randomization test·Holm, 승격 판정 |
-| [`crates/hapax-bench`](crates/hapax-bench) | 벤치: MIRACL-ko 받기·검증, tantivy BM25 베이스라인(ws·M) 색인·검색 |
+| [`crates/hapax-core`](crates/hapax-core) | 엔진: 분석(ws·M), 단일 파일 역색인(fst 사전·VByte 포스팅·위치), TAAT BM25, 대조용 oracle |
+| [`crates/hapax-bench`](crates/hapax-bench) | 벤치: MIRACL-ko 받기·검증, tantivy BM25 베이스라인(ws·M), hapax 엔진 색인·검색·oracle 대조 |
 | [`datasets/`](datasets) | 공개 데이터 매니페스트(URL·크기·sha256). 데이터 자체는 저장소에 넣지 않는다 |
 | [`results/`](results) | 측정 기록: 수치, 해석, 재현 절차 |
 | `proofs/` | Lean 4 + Mathlib 증명(3주 차부터) |
@@ -123,6 +130,7 @@ flowchart LR
 | 4 | BM25F(+ BM25+), 에이전트 A/B 최종, held-out 평가셋 최종 비교 | 최종 후보 vs 베이스라인 Δ·CI, A/B Δ |
 
 1주 차: 평가기 ✅ · MIRACL-ko 베이스라인 ✅ · 노트 평가 파일럿 ✅
+2주 차: 에이전트 A/B 파일럿 ✅ · 역색인 + BM25 + oracle ✅ · `hapax search` CLI ⏳
 
 ### 증명
 
@@ -145,7 +153,8 @@ CI 가 PR 마다 같은 세 단계를 돈다. 기여할 때 지킬 것:
 ## Acknowledgments
 
 - [MIRACL](https://github.com/project-miracl/miracl): 한국어 평가 데이터(Apache-2.0)
-- [tantivy](https://github.com/quickwit-oss/tantivy): 베이스라인 BM25 엔진
+- [tantivy](https://github.com/quickwit-oss/tantivy): 베이스라인 BM25 엔진. hapax 의 ws 분석은 그 기본 토크나이저와 같은 토큰 열을 낸다
+- [fst](https://github.com/BurntSushi/fst): hapax 단어 사전
 - [lindera](https://github.com/lindera/lindera) · [mecab-ko-dic](https://bitbucket.org/eunjeon/mecab-ko-dic): 한국어 형태소 분석
 - [Lucene Nori](https://lucene.apache.org/core/9_12_0/analysis/nori/index.html): M 베이스라인이 따르는 분석 기본값(품사 제외·구두점 규칙)
 - [Pyserini](https://github.com/castorini/pyserini): 외부 점검값([2CR](https://castorini.github.io/pyserini/2cr/miracl.html))

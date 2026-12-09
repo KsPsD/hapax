@@ -1,0 +1,25 @@
+[package]
+name = "hapax-core"
+version = "0.1.0"
+description = "hapax 검색 엔진 핵심: 분석(ws·M), VByte, 단일 파일 역색인(fst 사전), TAAT BM25, oracle"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# `Arm` 에 clap::ValueEnum 을 붙인다(명령행 도구용).
+clap = ["dep:clap"]
+
+[dependencies]
+anyhow.workspace = true
+clap = { workspace = true, optional = true }
+serde.workspace = true
+fst = "0.4"
+lindera = { version = "7.3", features = ["embed-ko-dic"] }
+sha2 = "0.10"
+unicode-general-category = "1.1"
+
+[dev-dependencies]
+proptest = "1"

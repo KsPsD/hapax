@@ -7,6 +7,14 @@
 //! hapax-eval eval --qrels $CACHE/miracl-ko/qrels/dev.tsv --run $CACHE/runs/miracl-ko-dev-m.run
 //! ```
 //!
+//! hapax 엔진(`hapax-core`)으로 같은 말뭉치를 색인·검색하고 oracle 과 대조한다:
+//!
+//! ```sh
+//! hapax-bench core-index --arm m                                   # → $CACHE/miracl-ko/core-m.idx
+//! hapax-bench core-search --arm m --split dev --k1 0.9 --b 0.4      # TREC run
+//! hapax-bench core-oracle-check --arm m --split train --split dev   # 엔진 top-100 = oracle top-100
+//! ```
+//!
 //! 비공개 노트 말뭉치 평가(출력은 모두 비공개 — `data/private/` 아래나 저장소 밖에만 쓴다):
 //!
 //! ```sh
@@ -30,6 +38,7 @@
 
 mod ab;
 mod baseline;
+mod engine;
 mod judge;
 mod miracl;
 mod notes;
@@ -96,6 +105,59 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long)]
         keep_punct: bool,
+    },
+    /// hapax 엔진 색인을 만든다 → $CACHE/miracl-ko/core-<arm>.idx(베이스라인과 같은 문서 글·순서).
+    /// 다 쓰면 다시 열어 불변조건을 확인한다
+    CoreIndex {
+        #[arg(long, value_enum)]
+        arm: Arm,
+        /// 분석 스레드 수(누적·쓰기는 한 스레드)
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+    /// hapax 엔진(TAAT 전수 BM25)으로 질의를 돌려 TREC run 을 쓴다. 지연은 단일 스레드, 한 바퀴 데운 뒤 잰다
+    CoreSearch {
+        #[arg(long, value_enum)]
+        arm: Arm,
+        #[arg(long, value_enum)]
+        split: Split,
+        #[arg(long)]
+        k1: f64,
+        #[arg(long)]
+        b: f64,
+        /// 질의당 결과 수(1 이상)
+        #[arg(long, default_value_t = 100)]
+        k: usize,
+        /// run 파일(기본: $CACHE/runs/miracl-ko-<split>-core-<arm>-k1_<k1>-b_<b>.run)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// 실험: 채점 길이를 tantivy 처럼 1바이트로 양자화한다(구현 차이를 떼어 재는 용도)
+        #[arg(long)]
+        tantivy_lengths: bool,
+    },
+    /// 엔진 top-k 와 oracle(토큰 열에서 바로 센 전수 채점) top-k 가 (docid, 점수 비트)까지 같은지 본다.
+    /// 다르면 첫 어긋남을 보이고 실패한다
+    CoreOracleCheck {
+        #[arg(long, value_enum)]
+        arm: Arm,
+        /// 질의 분할(여러 번 주면 차례로 잇는다)
+        #[arg(long = "split", value_enum, default_values_t = [Split::Train])]
+        splits: Vec<Split>,
+        /// 앞에서부터 이만큼의 질의(0 이면 전부)
+        #[arg(long, default_value_t = 1000)]
+        queries: usize,
+        #[arg(long, default_value_t = 100)]
+        k: usize,
+        /// BM25 k1. 여러 번 주면 --b 와 순서대로 짝을 지어 차례로 본다. --k1·--b 를 둘 다 빼면 (1.2, 0.75) 하나다.
+        /// 하나만 주거나 개수가 다르면 오류다.
+        #[arg(long = "k1")]
+        k1: Vec<f64>,
+        /// BM25 b(--k1 과 짝)
+        #[arg(long = "b")]
+        b: Vec<f64>,
+        /// 분석·oracle 채점 스레드 수
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
     },
     /// 글을 팔의 분석기로 돌려 색인 단어를 한 줄에 하나씩 보인다(디버깅용)
     Analyze {
@@ -513,6 +575,51 @@ fn main() -> Result<()> {
                 out.display()
             );
             println!("{}", serde_json::to_string(&stats)?);
+        }
+        Command::CoreIndex { arm, threads } => {
+            let stats = engine::core_index(&data, arm, threads)?;
+            println!("{}", serde_json::to_string(&stats)?);
+        }
+        Command::CoreSearch {
+            arm,
+            split,
+            k1,
+            b,
+            k,
+            out,
+            tantivy_lengths,
+        } => {
+            let args = engine::SearchArgs {
+                arm,
+                split,
+                k1,
+                b,
+                k,
+                out,
+                tantivy_lengths,
+            };
+            let stats = engine::core_search(&cache, &data, &args)?;
+            println!("{}", serde_json::to_string(&stats)?);
+        }
+        Command::CoreOracleCheck {
+            arm,
+            splits,
+            queries,
+            k,
+            k1,
+            b,
+            threads,
+        } => {
+            let args = engine::OracleArgs {
+                arm,
+                splits,
+                queries,
+                k,
+                params: engine::param_pairs(&k1, &b)?,
+                threads,
+            };
+            let report = engine::core_oracle_check(&data, &args)?;
+            println!("{}", serde_json::to_string(&report)?);
         }
         Command::Analyze {
             arm,

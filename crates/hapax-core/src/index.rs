@@ -1,0 +1,1175 @@
+//! 단일 파일 역색인: 빌드와 읽기.
+//!
+//! 빌드는 분석 → 단어별 `HashMap` 누적(docid 간격·tf·위치 간격을 곧바로 VByte 로) → 단어 정렬 →
+//! `fst::Map`(단어 → 포스팅 항목 오프셋) → 불변 파일 하나다. 입력은 순서가 정해진 `(외부 id, 글)` 열이고
+//! docid 는 그 순번(0부터)이다. 파일은 임시 이름으로 쓰고 fsync 한 뒤 rename 한다(전체 재색인 후 원자 교체).
+//! 같은 입력이면 같은 바이트가 나온다(단어 순서는 바이트 사전순, 해시 순서는 출력에 새지 않는다).
+//!
+//! # 파일 배치 (판 1, 정수는 모두 little-endian)
+//!
+//! ```text
+//! 헤더 208 바이트
+//!   0   [8]  magic "HAPAXIDX"
+//!   8   [32] checksum = sha256(파일[0..8] ‖ 파일[40..]) — 이 칸만 빼고 파일 전체를 덮는다
+//!   40  u32  형식 판(1)
+//!   44  u8   arm(0 ws, 1 m) · [3] 0
+//!   48  [32] 분석 fingerprint(분석기 규칙·의존성 판·탐침 출력의 sha256)
+//!   80  [32] 말뭉치 fingerprint(입력 열의 sha256: 문서마다 u64 id 길이 ‖ id ‖ u64 글 길이 ‖ 글)
+//!   112 u32  N(문서 수) · u32 단어 수 · u64 총 토큰 수(Σ dl)
+//!   128 구역 5개의 (u64 오프셋, u64 길이): 사전, 포스팅, 문서 길이, id 오프셋, id
+//! 사전       fst::Map — 단어(UTF-8 바이트) → 포스팅 구역 안 항목 오프셋
+//! 포스팅     단어마다 항목 하나(사전 순서):
+//!              VByte df · VByte 문서 블록 바이트 수
+//!              문서 블록: 문서마다 VByte(간격 << 1 | tf==1), tf ≠ 1 이면 VByte tf 를 잇는다
+//!                         (간격은 첫 문서면 docid, 그 뒤로는 앞 docid 와의 차)
+//!              위치 블록: 문서 블록과 같은 순서로 문서마다 tf 개 — 첫 위치는 그대로, 그 뒤는 앞 위치와의 차
+//! 문서 길이  N × u32 — 정확한 dl(토큰 수, 양자화하지 않는다)
+//! id 오프셋  (N + 1) × u32 — id 구역 안 바이트 오프셋
+//! id         외부 id(UTF-8)를 이어 붙인 것
+//! ```
+//!
+//! - 채점은 문서 블록만 읽는다. 블록 길이가 항목 머리에 있어서, 위치를 읽는 쪽은 문서 블록을 디코딩하지 않고도
+//!   위치 블록의 시작을 안다. 위치 블록은 다음 항목 바로 앞에서 끝난다.
+//! - `간격 << 1 | tf==1` 은 Lucene 3 `.frq` 의 방식이다. 대부분의 포스팅이 tf 1 이라 tf 바이트를 아낀다.
+//! - 체크섬은 열 때 확인한다. 한 바이트라도 바뀌면 열지 않는다.
+//! - 한계: N < 2^31(간격을 한 비트 밀어 넣으므로), 문서 블록·id 구역 < 4 GiB, 문서 하나의 토큰 < 2^32.
+//!
+//! # 신뢰 범위
+//!
+//! 체크섬(sha256)은 **우발 손상**(잘린 쓰기, 디스크·전송 오류)을 잡는 용도다. 인증이 아니다. 누구나 바이트를 바꾸고
+//! 체크섬을 다시 계산할 수 있으므로, 체크섬이 맞는다고 이 엔진이 쓴 파일이라는 뜻은 아니다. **남이 준 색인 파일은
+//! 신뢰하지 않는다.** 그런 파일은 열리더라도 검색 중에 fst 안에서 panic 할 수 있다(fst 0.4 `Fst::new` 는 구조를
+//! 다 검증하지 않고, 그 주석이 "the program will probably panic" 이라고 적는다). 포스팅이 깨졌으면 검색이 오류를
+//! 내거나 틀린 결과를 낸다.
+//!
+//! 열 때([`Index::from_bytes`]) 확인하는 것은 magic·체크섬·헤더, 구역 경계(이어짐·파일 끝 일치), 문서 길이·id
+//! 오프셋 구역의 크기, id 오프셋(단조·범위·UTF-8 경계), Σ dl = 헤더의 총 토큰 수다. **사전(fst)과 포스팅은 열 때 보지
+//! 않는다.** 그것은 전체를 디코딩하는 [`Index::check_invariants`] 가 본다(MIRACL 에서 M 1.5 s, ws 2.7 s).
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::analysis::{Analyzer, Arm, Token, hex};
+use crate::vbyte;
+
+pub const MAGIC: [u8; 8] = *b"HAPAXIDX";
+pub const FORMAT_VERSION: u32 = 1;
+pub const HEADER_LEN: usize = 208;
+const CHECKSUM: std::ops::Range<usize> = 8..40;
+/// 간격을 한 비트 밀어 넣으므로 docid 는 2^31 미만이어야 한다.
+pub const MAX_DOCS: u32 = 1 << 31;
+const SECTIONS: usize = 5;
+/// 한 번에 분석하는 문서 수(분석과 누적이 이 단위로 겹친다).
+const BATCH: usize = 16_384;
+
+/// 파일 구역.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Terms = 0,
+    Postings = 1,
+    DocLens = 2,
+    IdOffsets = 3,
+    Ids = 4,
+}
+
+/// 헤더.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub version: u32,
+    pub arm: Arm,
+    pub analysis: [u8; 32],
+    pub corpus: [u8; 32],
+    pub docs: u32,
+    pub terms: u32,
+    pub total_tokens: u64,
+    /// 구역마다 (파일 안 오프셋, 길이).
+    pub sections: [(u64, u64); SECTIONS],
+    pub checksum: [u8; 32],
+}
+
+impl Header {
+    fn to_bytes(&self) -> [u8; HEADER_LEN] {
+        let mut out = [0u8; HEADER_LEN];
+        out[0..8].copy_from_slice(&MAGIC);
+        out[CHECKSUM].copy_from_slice(&self.checksum);
+        out[40..44].copy_from_slice(&self.version.to_le_bytes());
+        out[44] = self.arm.code();
+        out[48..80].copy_from_slice(&self.analysis);
+        out[80..112].copy_from_slice(&self.corpus);
+        out[112..116].copy_from_slice(&self.docs.to_le_bytes());
+        out[116..120].copy_from_slice(&self.terms.to_le_bytes());
+        out[120..128].copy_from_slice(&self.total_tokens.to_le_bytes());
+        for (i, (offset, len)) in self.sections.iter().enumerate() {
+            let at = 128 + i * 16;
+            out[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+            out[at + 8..at + 16].copy_from_slice(&len.to_le_bytes());
+        }
+        out
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() >= HEADER_LEN && bytes[0..8] == MAGIC,
+            "hapax 색인 파일이 아니다(magic 이 없다)"
+        );
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let version = u32_at(40);
+        ensure!(
+            version == FORMAT_VERSION,
+            "색인 형식 판 {version} 은 읽을 수 없다(이 코드는 {FORMAT_VERSION})"
+        );
+        let arm = Arm::from_code(bytes[44]).context("헤더의 arm 번호를 모른다")?;
+        ensure!(
+            bytes[45..48] == [0, 0, 0],
+            "헤더의 예약 바이트가 0 이 아니다"
+        );
+        let mut sections = [(0u64, 0u64); SECTIONS];
+        for (i, section) in sections.iter_mut().enumerate() {
+            let at = 128 + i * 16;
+            *section = (u64_at(at), u64_at(at + 8));
+        }
+        Ok(Self {
+            version,
+            arm,
+            analysis: bytes[48..80].try_into().unwrap(),
+            corpus: bytes[80..112].try_into().unwrap(),
+            docs: u32_at(112),
+            terms: u32_at(116),
+            total_tokens: u64_at(120),
+            sections,
+            checksum: bytes[CHECKSUM].try_into().unwrap(),
+        })
+    }
+}
+
+/// 단어 하나의 누적 상태. 문서 블록·위치 블록을 곧바로 VByte 로 쌓는다.
+#[derive(Default)]
+struct TermAcc {
+    df: u32,
+    last_doc: u32,
+    docs: Vec<u8>,
+    positions: Vec<u8>,
+}
+
+impl TermAcc {
+    fn entry_len(&self) -> usize {
+        vbyte::encoded_len(self.df)
+            + vbyte::encoded_len(self.docs.len() as u32)
+            + self.docs.len()
+            + self.positions.len()
+    }
+}
+
+/// 빌드 시간.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BuildTimes {
+    /// 분석 벽시계 시간(`threads` 스레드, 누적과 겹친다. 누적을 기다린 시간은 뺀다)
+    pub analyze_secs: f64,
+    /// 단어별 누적(한 스레드)
+    pub accumulate_secs: f64,
+    /// 빌드 전체(분석·누적, 쓰기 제외)
+    pub build_secs: f64,
+    /// 정렬·fst·쓰기·fsync
+    pub write_secs: f64,
+}
+
+/// 구역별 바이트 수.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct SectionBytes {
+    pub header: u64,
+    pub terms_fst: u64,
+    pub postings: u64,
+    /// 포스팅 가운데 df·블록 길이 머리
+    pub postings_heads: u64,
+    /// 포스팅 가운데 문서 블록(docid 간격·tf)
+    pub doc_blocks: u64,
+    /// 포스팅 가운데 위치 블록
+    pub position_blocks: u64,
+    pub doc_lens: u64,
+    pub id_offsets: u64,
+    pub ids: u64,
+    pub total: u64,
+}
+
+/// 빌드 결과 요약.
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildStats {
+    pub arm: &'static str,
+    pub docs: u32,
+    pub terms: u32,
+    pub postings: u64,
+    pub total_tokens: u64,
+    pub analysis_fingerprint: String,
+    pub corpus_fingerprint: String,
+    pub checksum: String,
+    pub threads: usize,
+    pub times: BuildTimes,
+    pub bytes: SectionBytes,
+}
+
+/// 색인 빌더. 문서를 입력 순서대로 받고, 끝나면 파일 하나로 쓴다.
+pub struct Builder<'a> {
+    analyzer: &'a Analyzer,
+    analysis: [u8; 32],
+    corpus: Sha256,
+    /// 단어 → `accs` 번호(처음 나온 순서)
+    term_ids: HashMap<String, u32>,
+    accs: Vec<TermAcc>,
+    postings: u64,
+    doc_lens: Vec<u32>,
+    id_offsets: Vec<u32>,
+    ids: Vec<u8>,
+    total_tokens: u64,
+    times: BuildTimes,
+    threads: usize,
+    /// 문서 하나의 (단어, 위치) 정렬에 다시 쓰는 버퍼
+    order: Vec<u32>,
+    /// 더하기가 오류(또는 panic)로 끝나 상태가 반쯤 바뀌었다. 그러면 쓰지 않는다.
+    poisoned: bool,
+}
+
+impl<'a> Builder<'a> {
+    /// `threads` 는 분석 스레드 수다(누적은 한 스레드).
+    pub fn new(analyzer: &'a Analyzer, threads: usize) -> Result<Self> {
+        Ok(Self {
+            analyzer,
+            analysis: analyzer.fingerprint()?,
+            corpus: Sha256::new(),
+            term_ids: HashMap::new(),
+            accs: Vec::new(),
+            postings: 0,
+            doc_lens: Vec::new(),
+            id_offsets: vec![0],
+            ids: Vec::new(),
+            total_tokens: 0,
+            times: BuildTimes::default(),
+            threads: threads.max(1),
+            order: Vec::new(),
+            poisoned: false,
+        })
+    }
+
+    /// 지금까지 더한 입력 열의 말뭉치 fingerprint(헤더에 들어갈 값). 쓰기 전에 입력을 대조할 때 쓴다.
+    pub fn corpus_fingerprint(&self) -> [u8; 32] {
+        self.corpus.clone().finalize().into()
+    }
+
+    fn ensure_clean(&self) -> Result<()> {
+        ensure!(
+            !self.poisoned,
+            "앞선 문서 더하기가 실패해 빌더가 반쯤 바뀐 상태다 — 새 Builder 로 처음부터 다시 만들어라"
+        );
+        Ok(())
+    }
+
+    /// 문서를 순서대로 더한다. docid 는 지금까지 더한 문서 수부터 이어 매긴다.
+    /// 분석(`threads` 스레드)과 누적(이 스레드)을 [`BATCH`] 문서 단위로 겹쳐 돈다.
+    ///
+    /// 오류로 끝나면 일부 문서만 들어간 상태라 빌더를 오염으로 표시한다. 그 뒤 [`Builder::write`]·
+    /// [`Builder::to_bytes`] 는 거부한다.
+    pub fn add<I, T>(&mut self, docs: &[(I, T)]) -> Result<()>
+    where
+        I: AsRef<str> + Sync,
+        T: AsRef<str> + Sync,
+    {
+        self.ensure_clean()?;
+        self.guarded(|builder| builder.add_docs(docs))
+    }
+
+    /// `f` 가 끝까지 가야 오염 표지가 원래대로 돌아간다. 오류든 panic 이든 도중에 나가면 오염으로 남는다.
+    fn guarded<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let was = std::mem::replace(&mut self.poisoned, true);
+        let result = f(self)?;
+        self.poisoned = was;
+        Ok(result)
+    }
+
+    fn add_docs<I, T>(&mut self, docs: &[(I, T)]) -> Result<()>
+    where
+        I: AsRef<str> + Sync,
+        T: AsRef<str> + Sync,
+    {
+        let start = Instant::now();
+        let analyzer = self.analyzer;
+        let threads = self.threads;
+        let result = thread::scope(|scope| -> Result<f64> {
+            let (sender, receiver) = mpsc::sync_channel::<Result<Vec<Vec<Token>>>>(1);
+            let producer = scope.spawn(move || {
+                let mut busy = 0.0;
+                for batch in docs.chunks(BATCH) {
+                    let texts: Vec<&str> = batch.iter().map(|(_, t)| t.as_ref()).collect();
+                    let started = Instant::now();
+                    let analyzed = analyzer.tokens_batch(&texts, threads);
+                    busy += started.elapsed().as_secs_f64();
+                    let failed = analyzed.is_err();
+                    if sender.send(analyzed).is_err() || failed {
+                        break;
+                    }
+                }
+                busy
+            });
+            let mut accumulate = 0.0;
+            for batch in docs.chunks(BATCH) {
+                let tokens = receiver
+                    .recv()
+                    .map_err(|_| anyhow!("분석 스레드가 일찍 끝났다"))??;
+                let started = Instant::now();
+                for ((id, text), tokens) in batch.iter().zip(&tokens) {
+                    self.add_tokens(id.as_ref(), text.as_ref(), tokens)?;
+                }
+                accumulate += started.elapsed().as_secs_f64();
+            }
+            drop(receiver);
+            let analyze = producer
+                .join()
+                .map_err(|_| anyhow!("분석 스레드가 panic 했다"))?;
+            self.times.analyze_secs += analyze;
+            Ok(accumulate)
+        })?;
+        self.times.accumulate_secs += result;
+        self.times.build_secs += start.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    /// 문서 하나를 더한다. 도중에 실패하면(앞 단어의 포스팅은 이미 들어갔다) 빌더가 오염으로 남는다.
+    fn add_tokens(&mut self, id: &str, text: &str, tokens: &[Token]) -> Result<()> {
+        self.guarded(|builder| builder.add_tokens_unguarded(id, text, tokens))
+    }
+
+    fn add_tokens_unguarded(&mut self, id: &str, text: &str, tokens: &[Token]) -> Result<()> {
+        let doc = u32::try_from(self.doc_lens.len())
+            .ok()
+            .filter(|&d| d < MAX_DOCS)
+            .context("문서가 2^31 개를 넘는다")?;
+        let dl = u32::try_from(tokens.len()).context("문서 하나의 토큰이 2^32 개를 넘는다")?;
+        self.corpus.update((id.len() as u64).to_le_bytes());
+        self.corpus.update(id.as_bytes());
+        self.corpus.update((text.len() as u64).to_le_bytes());
+        self.corpus.update(text.as_bytes());
+        self.ids.extend_from_slice(id.as_bytes());
+        self.id_offsets
+            .push(u32::try_from(self.ids.len()).context("id 구역이 4 GiB 를 넘는다")?);
+        self.doc_lens.push(dl);
+        self.total_tokens += u64::from(dl);
+
+        // (단어, 위치) 순으로 정렬해 단어마다 묶는다.
+        self.order.clear();
+        self.order.extend(0..dl);
+        self.order.sort_unstable_by(|&a, &b| {
+            let (a, b) = (&tokens[a as usize], &tokens[b as usize]);
+            a.text.cmp(&b.text).then(a.position.cmp(&b.position))
+        });
+        let mut i = 0;
+        while i < self.order.len() {
+            let term = tokens[self.order[i] as usize].text.as_str();
+            let mut j = i + 1;
+            while j < self.order.len() && tokens[self.order[j] as usize].text == term {
+                j += 1;
+            }
+            let id = match self.term_ids.get(term) {
+                Some(&id) => id,
+                None => {
+                    let id = u32::try_from(self.accs.len()).context("단어가 2^32 개를 넘는다")?;
+                    self.term_ids.insert(term.to_owned(), id);
+                    self.accs.push(TermAcc::default());
+                    id
+                }
+            };
+            let acc = &mut self.accs[id as usize];
+            let tf = (j - i) as u32;
+            let gap = if acc.df == 0 { doc } else { doc - acc.last_doc };
+            vbyte::encode((gap << 1) | u32::from(tf == 1), &mut acc.docs);
+            if tf != 1 {
+                vbyte::encode(tf, &mut acc.docs);
+            }
+            let mut previous = 0u32;
+            for (k, &index) in self.order[i..j].iter().enumerate() {
+                let position = tokens[index as usize].position;
+                ensure!(
+                    k == 0 || position > previous,
+                    "문서 {doc} 의 단어 {term:?} 에 같은 위치({position})가 두 번 있다"
+                );
+                vbyte::encode(
+                    if k == 0 {
+                        position
+                    } else {
+                        position - previous
+                    },
+                    &mut acc.positions,
+                );
+                previous = position;
+            }
+            ensure!(
+                acc.docs.len() <= u32::MAX as usize,
+                "단어 {term:?} 의 문서 블록이 4 GiB 를 넘는다"
+            );
+            acc.df += 1;
+            acc.last_doc = doc;
+            self.postings += 1;
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// 파일로 쓴다: 같은 폴더의 임시 파일에 쓰고 fsync 한 뒤 `path` 로 rename 한다(폴더도 fsync).
+    ///
+    /// rename 이 실패하면 임시 파일을 지운다. rename 뒤 폴더 fsync 가 실패하면 오류를 내지만, 그때 `path` 는
+    /// 이미 새 색인으로 바뀌어 있다(정전에도 교체가 남는다는 보장만 없다). 오류 문맥이 그 상태를 밝힌다.
+    pub fn write(self, path: &Path) -> Result<BuildStats> {
+        self.ensure_clean()?;
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        fs::create_dir_all(&dir)?;
+        let name = path
+            .file_name()
+            .context("색인 경로에 파일 이름이 없다")?
+            .to_string_lossy()
+            .into_owned();
+        let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+        let written = (|| -> Result<BuildStats> {
+            let file = File::create(&tmp)?;
+            let mut writer = BufWriter::with_capacity(1 << 20, file);
+            let stats = self.write_to(&mut writer)?;
+            let file = writer.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+            Ok(stats)
+        })();
+        let stats = match written {
+            Ok(stats) => stats,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(anyhow::Error::new(e).context(format!(
+                "{} → {} rename 이 실패했다(임시 파일은 지웠고 기존 파일은 그대로다)",
+                tmp.display(),
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        File::open(&dir)
+            .and_then(|d| d.sync_all())
+            .with_context(|| {
+                format!(
+                    "{} 는 새 색인으로 교체됐지만 폴더 {} 의 fsync 가 실패했다 — 교체의 내구성은 보장되지 않는다",
+                    path.display(),
+                    dir.display()
+                )
+            })?;
+        Ok(stats)
+    }
+
+    /// 메모리에 쓴다(테스트·작은 말뭉치용).
+    pub fn to_bytes(self) -> Result<(Vec<u8>, BuildStats)> {
+        self.ensure_clean()?;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let stats = self.write_to(&mut cursor)?;
+        Ok((cursor.into_inner(), stats))
+    }
+
+    fn write_to<W: Write + Seek>(self, out: &mut W) -> Result<BuildStats> {
+        let start = Instant::now();
+        let docs = self.doc_lens.len() as u32;
+        let mut accs: Vec<Option<TermAcc>> = self.accs.into_iter().map(Some).collect();
+        let mut terms: Vec<(String, TermAcc)> = self
+            .term_ids
+            .into_iter()
+            .map(|(term, id)| (term, accs[id as usize].take().expect("번호는 하나씩")))
+            .collect();
+        drop(accs);
+        terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let term_count = u32::try_from(terms.len()).context("단어가 2^32 개를 넘는다")?;
+
+        let mut fst_builder = fst::MapBuilder::memory();
+        let mut offset = 0u64;
+        let mut heads = 0u64;
+        let mut doc_blocks = 0u64;
+        let mut position_blocks = 0u64;
+        for (term, acc) in &terms {
+            fst_builder
+                .insert(term.as_bytes(), offset)
+                .map_err(|e| anyhow!("fst 사전: {e}"))?;
+            offset += acc.entry_len() as u64;
+            heads +=
+                (vbyte::encoded_len(acc.df) + vbyte::encoded_len(acc.docs.len() as u32)) as u64;
+            doc_blocks += acc.docs.len() as u64;
+            position_blocks += acc.positions.len() as u64;
+        }
+        let fst_bytes = fst_builder
+            .into_inner()
+            .map_err(|e| anyhow!("fst 사전: {e}"))?;
+
+        let lens = [
+            fst_bytes.len() as u64,
+            offset,
+            4 * u64::from(docs),
+            4 * (u64::from(docs) + 1),
+            self.ids.len() as u64,
+        ];
+        let mut sections = [(0u64, 0u64); SECTIONS];
+        let mut at = HEADER_LEN as u64;
+        for (section, len) in sections.iter_mut().zip(lens) {
+            *section = (at, len);
+            at += len;
+        }
+        let corpus: [u8; 32] = self.corpus.finalize().into();
+        let mut header = Header {
+            version: FORMAT_VERSION,
+            arm: self.analyzer.arm(),
+            analysis: self.analysis,
+            corpus,
+            docs,
+            terms: term_count,
+            total_tokens: self.total_tokens,
+            sections,
+            checksum: [0; 32],
+        };
+
+        let mut hashed = HashingWriter {
+            inner: out,
+            hasher: Sha256::new(),
+        };
+        let head = header.to_bytes();
+        hashed.inner.write_all(&head[..40])?;
+        hashed.hasher.update(&head[..8]);
+        hashed.write_all(&head[40..])?;
+        hashed.write_all(&fst_bytes)?;
+        drop(fst_bytes);
+        let mut scratch = Vec::with_capacity(10);
+        for (_, acc) in terms {
+            scratch.clear();
+            vbyte::encode(acc.df, &mut scratch);
+            vbyte::encode(acc.docs.len() as u32, &mut scratch);
+            hashed.write_all(&scratch)?;
+            hashed.write_all(&acc.docs)?;
+            hashed.write_all(&acc.positions)?;
+        }
+        for dl in &self.doc_lens {
+            hashed.write_all(&dl.to_le_bytes())?;
+        }
+        for offset in &self.id_offsets {
+            hashed.write_all(&offset.to_le_bytes())?;
+        }
+        hashed.write_all(&self.ids)?;
+        header.checksum = hashed.hasher.finalize().into();
+        let out = hashed.inner;
+        out.seek(SeekFrom::Start(CHECKSUM.start as u64))?;
+        out.write_all(&header.checksum)?;
+        out.seek(SeekFrom::End(0))?;
+        out.flush()?;
+
+        let mut times = self.times;
+        times.write_secs = start.elapsed().as_secs_f64();
+        Ok(BuildStats {
+            arm: header.arm.name(),
+            docs,
+            terms: term_count,
+            postings: self.postings,
+            total_tokens: self.total_tokens,
+            analysis_fingerprint: hex(&header.analysis),
+            corpus_fingerprint: hex(&header.corpus),
+            checksum: hex(&header.checksum),
+            threads: self.threads,
+            times,
+            bytes: SectionBytes {
+                header: HEADER_LEN as u64,
+                terms_fst: lens[0],
+                postings: lens[1],
+                postings_heads: heads,
+                doc_blocks,
+                position_blocks,
+                doc_lens: lens[2],
+                id_offsets: lens[3],
+                ids: lens[4],
+                total: at,
+            },
+        })
+    }
+}
+
+/// 쓰는 바이트를 sha256 에도 넣는다.
+struct HashingWriter<'w, W> {
+    inner: &'w mut W,
+    hasher: Sha256,
+}
+
+impl<W: Write> Write for HashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// 한 번에 빌드해 파일로 쓴다.
+pub fn build<I, T>(
+    analyzer: &Analyzer,
+    docs: &[(I, T)],
+    threads: usize,
+    path: &Path,
+) -> Result<BuildStats>
+where
+    I: AsRef<str> + Sync,
+    T: AsRef<str> + Sync,
+{
+    let mut builder = Builder::new(analyzer, threads)?;
+    builder.add(docs)?;
+    builder.write(path)
+}
+
+/// 한 번에 빌드해 바이트로 낸다.
+pub fn build_bytes<I, T>(analyzer: &Analyzer, docs: &[(I, T)], threads: usize) -> Result<Vec<u8>>
+where
+    I: AsRef<str> + Sync,
+    T: AsRef<str> + Sync,
+{
+    let mut builder = Builder::new(analyzer, threads)?;
+    builder.add(docs)?;
+    Ok(builder.to_bytes()?.0)
+}
+
+/// 색인 바이트 일부를 공유해 fst 가 읽게 한다.
+#[derive(Clone)]
+struct Shared {
+    data: Arc<Vec<u8>>,
+    start: usize,
+    end: usize,
+}
+
+impl AsRef<[u8]> for Shared {
+    fn as_ref(&self) -> &[u8] {
+        &self.data[self.start..self.end]
+    }
+}
+
+/// 읽기 전용 색인. 열 때 체크섬과 구조(구역 경계·id 오프셋·Σ dl)를 확인한다.
+pub struct Index {
+    data: Arc<Vec<u8>>,
+    header: Header,
+    fst: fst::Map<Shared>,
+    postings: std::ops::Range<usize>,
+    doc_lens: std::ops::Range<usize>,
+    id_offsets: std::ops::Range<usize>,
+    ids: std::ops::Range<usize>,
+}
+
+impl Index {
+    /// 파일을 읽어 연다. 확인하는 범위는 [`Index::from_bytes`] 와 같다(모듈 문서의 "신뢰 범위").
+    pub fn open(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path).with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
+        Self::from_bytes(bytes).with_context(|| format!("{} 를 열지 못했다", path.display()))
+    }
+
+    /// 바이트에서 연다. 체크섬·헤더·구역 경계·id 오프셋·Σ dl 을 확인한다. 사전·포스팅은 보지 않는다
+    /// ([`Index::check_invariants`] 가 본다). 우발 손상은 거부하지만, 체크섬을 다시 맞춘 조작 파일은 막지 못한다.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        ensure!(
+            bytes.len() >= HEADER_LEN && bytes[0..8] == MAGIC,
+            "hapax 색인 파일이 아니다(magic 이 없다)"
+        );
+        // 헤더의 다른 칸을 믿기 전에 체크섬부터 본다.
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes[..8]);
+        hasher.update(&bytes[40..]);
+        let actual: [u8; 32] = hasher.finalize().into();
+        ensure!(
+            bytes[CHECKSUM] == actual,
+            "체크섬이 맞지 않는다(헤더 {}, 계산 {}) — 파일이 깨졌다. 색인을 다시 만들어라",
+            hex(&bytes[CHECKSUM]),
+            hex(&actual)
+        );
+        let header = Header::parse(&bytes)?;
+        ensure!(
+            header.docs < MAX_DOCS,
+            "문서 수 {} 가 한계를 넘는다",
+            header.docs
+        );
+        let mut at = HEADER_LEN as u64;
+        let mut ranges = Vec::with_capacity(SECTIONS);
+        for (offset, len) in header.sections {
+            ensure!(offset == at, "구역이 이어져 있지 않다");
+            let end = offset.checked_add(len).context("구역 길이가 넘친다")?;
+            ensure!(end <= bytes.len() as u64, "구역이 파일 밖으로 나간다");
+            ranges.push(offset as usize..end as usize);
+            at = end;
+        }
+        ensure!(at == bytes.len() as u64, "마지막 구역 뒤에 바이트가 남는다");
+        let n = header.docs as usize;
+        ensure!(
+            ranges[2].len() == 4 * n,
+            "문서 길이 구역의 크기가 N 과 다르다"
+        );
+        ensure!(
+            ranges[3].len() == 4 * (n + 1),
+            "id 오프셋 구역의 크기가 N 과 다르다"
+        );
+        let data = Arc::new(bytes);
+        let fst = fst::Map::new(Shared {
+            data: Arc::clone(&data),
+            start: ranges[0].start,
+            end: ranges[0].end,
+        })
+        .map_err(|e| anyhow!("fst 사전이 깨졌다: {e}"))?;
+        ensure!(
+            fst.len() == header.terms as usize,
+            "사전의 단어 수 {} 가 헤더의 {} 와 다르다",
+            fst.len(),
+            header.terms
+        );
+        let index = Self {
+            header,
+            fst,
+            postings: ranges[1].clone(),
+            doc_lens: ranges[2].clone(),
+            id_offsets: ranges[3].clone(),
+            ids: ranges[4].clone(),
+            data,
+        };
+        let mut total = 0u64;
+        for doc in 0..index.header.docs {
+            total += u64::from(index.dl(doc));
+        }
+        ensure!(
+            total == index.header.total_tokens,
+            "Σ dl {total} 가 헤더의 총 토큰 수 {} 와 다르다",
+            index.header.total_tokens
+        );
+        let ids = &index.data[index.ids.clone()];
+        let ids =
+            std::str::from_utf8(ids).map_err(|e| anyhow!("id 구역이 UTF-8 이 아니다: {e}"))?;
+        let mut previous = 0usize;
+        for i in 0..=index.header.docs {
+            let offset = index.id_offset(i) as usize;
+            ensure!(
+                offset >= previous && offset <= ids.len() && ids.is_char_boundary(offset),
+                "id 오프셋 {i} 가 잘못됐다"
+            );
+            ensure!(i > 0 || offset == 0, "첫 id 오프셋이 0 이 아니다");
+            previous = offset;
+        }
+        ensure!(
+            previous == ids.len(),
+            "마지막 id 오프셋이 id 구역 끝이 아니다"
+        );
+        Ok(index)
+    }
+
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    pub fn arm(&self) -> Arm {
+        self.header.arm
+    }
+
+    pub fn num_docs(&self) -> u32 {
+        self.header.docs
+    }
+
+    pub fn num_terms(&self) -> u32 {
+        self.header.terms
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        self.header.total_tokens
+    }
+
+    /// 평균 문서 길이(Σ dl / N). 문서가 없으면 0.
+    pub fn avgdl(&self) -> f64 {
+        if self.header.docs == 0 {
+            0.0
+        } else {
+            self.header.total_tokens as f64 / f64::from(self.header.docs)
+        }
+    }
+
+    /// 파일 전체 바이트 수.
+    pub fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    /// 문서 `doc` 의 정확한 길이(토큰 수). `doc` 이 N 이상이면 오류다.
+    pub fn doc_len(&self, doc: u32) -> Result<u32> {
+        ensure!(doc < self.header.docs, "docid {doc} 가 N 을 넘는다");
+        Ok(self.dl(doc))
+    }
+
+    /// 범위를 확인하지 않는 [`Index::doc_len`]. 0..N 을 도는 crate 안 호출만 쓴다(`doc` ≥ N 이면 panic 할 수 있다).
+    #[inline]
+    pub(crate) fn dl(&self, doc: u32) -> u32 {
+        debug_assert!(doc < self.header.docs);
+        let at = self.doc_lens.start + 4 * doc as usize;
+        u32::from_le_bytes(self.data[at..at + 4].try_into().unwrap())
+    }
+
+    fn id_offset(&self, i: u32) -> u32 {
+        let at = self.id_offsets.start + 4 * i as usize;
+        u32::from_le_bytes(self.data[at..at + 4].try_into().unwrap())
+    }
+
+    /// 문서 `doc` 의 외부 id.
+    pub fn external_id(&self, doc: u32) -> Result<&str> {
+        ensure!(doc < self.header.docs, "docid {doc} 가 N 을 넘는다");
+        let from = self.ids.start + self.id_offset(doc) as usize;
+        let to = self.ids.start + self.id_offset(doc + 1) as usize;
+        std::str::from_utf8(&self.data[from..to]).map_err(|e| anyhow!("id 가 UTF-8 이 아니다: {e}"))
+    }
+
+    /// 단어의 포스팅. 사전에 없으면 `None`.
+    pub fn term(&self, term: &str) -> Result<Option<TermPostings<'_>>> {
+        match self.fst.get(term.as_bytes()) {
+            Some(offset) => self.postings_at(offset).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn postings_at(&self, offset: u64) -> Result<TermPostings<'_>> {
+        let bytes = &self.data[self.postings.clone()];
+        let mut pos = usize::try_from(offset).context("포스팅 오프셋이 넘친다")?;
+        ensure!(pos < bytes.len(), "포스팅 오프셋 {offset} 이 구역 밖이다");
+        let df = vbyte::decode(bytes, &mut pos)?;
+        let block = vbyte::decode(bytes, &mut pos)? as usize;
+        let docs_end = pos.checked_add(block).context("문서 블록 길이가 넘친다")?;
+        ensure!(docs_end <= bytes.len(), "문서 블록이 구역 밖으로 나간다");
+        ensure!(df >= 1 && df <= self.header.docs, "df {df} 가 1..=N 밖이다");
+        Ok(TermPostings {
+            df,
+            docs: &bytes[pos..docs_end],
+            tail: &bytes[docs_end..],
+        })
+    }
+
+    /// 사전의 모든 단어를 바이트 순서로 돈다: (단어 바이트, 포스팅).
+    pub fn for_each_term(
+        &self,
+        mut f: impl FnMut(&[u8], TermPostings<'_>) -> Result<()>,
+    ) -> Result<()> {
+        use fst::Streamer;
+        let mut stream = self.fst.stream();
+        while let Some((term, offset)) = stream.next() {
+            f(term, self.postings_at(offset)?)?;
+        }
+        Ok(())
+    }
+
+    /// 파일의 구역별 크기. 포스팅을 모두 훑어 머리·문서 블록·위치 블록을 나눈다.
+    pub fn section_bytes(&self) -> Result<SectionBytes> {
+        Ok(self.check_invariants()?.bytes)
+    }
+
+    /// 색인 전체를 디코딩해 불변조건을 확인한다.
+    /// - 사전: 단어가 UTF-8, 항목 오프셋이 사전 순서대로 늘고 항목들이 포스팅 구역을 빈틈없이 덮는다.
+    /// - 포스팅: 1 ≤ df ≤ N, 문서 블록의 문서 수 = df, docid 엄격 증가·N 미만, tf ≥ 1.
+    /// - 위치: 문서마다 tf 개, 엄격 증가. 위치 블록이 다음 항목 바로 앞에서 끝난다.
+    /// - 길이: 문서마다 Σ tf = dl, Σ dl = 총 토큰 수.
+    pub fn check_invariants(&self) -> Result<InvariantReport> {
+        let n = self.header.docs;
+        let mut sum_tf = vec![0u64; n as usize];
+        let mut report = InvariantReport::default();
+        let postings_len = self.postings.len() as u64;
+        let mut expected_offset = 0u64;
+        let mut heads = 0u64;
+        let mut doc_blocks = 0u64;
+        let mut position_blocks = 0u64;
+        {
+            use fst::Streamer;
+            let bytes = &self.data[self.postings.clone()];
+            let mut stream = self.fst.stream();
+            while let Some((term, offset)) = stream.next() {
+                let term_text = std::str::from_utf8(term)
+                    .map_err(|_| anyhow!("사전의 단어가 UTF-8 이 아니다: {term:?}"))?;
+                ensure!(
+                    offset == expected_offset,
+                    "단어 {term_text:?} 의 항목 오프셋 {offset} 이 앞 항목 끝 {expected_offset} 과 다르다"
+                );
+                let postings = self.postings_at(offset)?;
+                let head_len =
+                    postings.docs.as_ptr() as usize - bytes.as_ptr() as usize - offset as usize;
+                let mut docs = postings.docs();
+                let mut positions = postings.positions();
+                let mut count = 0u32;
+                let mut previous: Option<u32> = None;
+                while let Some((doc, tf)) = docs.next_doc()? {
+                    ensure!(doc < n, "단어 {term_text:?}: docid {doc} ≥ N {n}");
+                    ensure!(
+                        previous.is_none_or(|p| doc > p),
+                        "단어 {term_text:?}: docid 가 엄격 증가가 아니다({previous:?} → {doc})"
+                    );
+                    ensure!(tf >= 1, "단어 {term_text:?}: 문서 {doc} 의 tf 가 0");
+                    let mut last: Option<u32> = None;
+                    for _ in 0..tf {
+                        let position = positions.next_position(last)?;
+                        last = Some(position);
+                    }
+                    sum_tf[doc as usize] += u64::from(tf);
+                    report.positions += u64::from(tf);
+                    previous = Some(doc);
+                    count += 1;
+                }
+                ensure!(
+                    count == postings.df,
+                    "단어 {term_text:?}: 문서 블록의 문서 수 {count} 가 df {} 와 다르다",
+                    postings.df
+                );
+                let position_len = positions.consumed();
+                let entry_len = head_len + postings.docs.len() + position_len;
+                expected_offset = offset + entry_len as u64;
+                ensure!(
+                    expected_offset <= postings_len,
+                    "단어 {term_text:?} 의 항목이 포스팅 구역 밖으로 나간다"
+                );
+                heads += head_len as u64;
+                doc_blocks += postings.docs.len() as u64;
+                position_blocks += position_len as u64;
+                report.terms += 1;
+                report.postings += u64::from(postings.df);
+            }
+        }
+        ensure!(
+            expected_offset == postings_len,
+            "항목들이 포스팅 구역({postings_len} B)을 다 덮지 않는다({expected_offset} B)"
+        );
+        ensure!(
+            report.terms == u64::from(self.header.terms),
+            "단어 수가 헤더와 다르다"
+        );
+        let mut total = 0u64;
+        for (doc, &tf) in sum_tf.iter().enumerate() {
+            let dl = self.dl(doc as u32);
+            ensure!(
+                tf == u64::from(dl),
+                "문서 {doc}: Σ tf {tf} 가 dl {dl} 와 다르다"
+            );
+            total += tf;
+        }
+        ensure!(
+            total == self.header.total_tokens,
+            "Σ tf 가 총 토큰 수와 다르다"
+        );
+        report.total_tokens = total;
+        let [terms, postings, doc_lens, id_offsets, ids] = self.header.sections.map(|(_, len)| len);
+        report.bytes = SectionBytes {
+            header: HEADER_LEN as u64,
+            terms_fst: terms,
+            postings,
+            postings_heads: heads,
+            doc_blocks,
+            position_blocks,
+            doc_lens,
+            id_offsets,
+            ids,
+            total: self.size(),
+        };
+        Ok(report)
+    }
+}
+
+/// [`Index::check_invariants`] 의 결과.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct InvariantReport {
+    pub terms: u64,
+    pub postings: u64,
+    pub positions: u64,
+    pub total_tokens: u64,
+    pub bytes: SectionBytes,
+}
+
+/// 단어 하나의 포스팅.
+#[derive(Debug, Clone, Copy)]
+pub struct TermPostings<'a> {
+    /// 문서 빈도
+    pub df: u32,
+    docs: &'a [u8],
+    /// 위치 블록부터 포스팅 구역 끝까지(위치 블록은 다음 항목 앞에서 끝난다)
+    tail: &'a [u8],
+}
+
+impl<'a> TermPostings<'a> {
+    /// (docid, tf) 를 docid 순서로 낸다. 위치는 읽지 않는다.
+    pub fn docs(&self) -> DocReader<'a> {
+        DocReader {
+            bytes: self.docs,
+            pos: 0,
+            doc: 0,
+            first: true,
+        }
+    }
+
+    /// 위치 블록 읽개. [`DocReader`] 와 같은 순서로 문서마다 tf 개를 읽는다.
+    pub fn positions(&self) -> PositionReader<'a> {
+        PositionReader {
+            bytes: self.tail,
+            pos: 0,
+        }
+    }
+
+    /// (docid, 위치들)을 모두 디코딩한다(느리다 — 검사·디버깅용).
+    pub fn decode_all(&self) -> Result<Vec<(u32, Vec<u32>)>> {
+        let mut docs = self.docs();
+        let mut positions = self.positions();
+        let mut out = Vec::with_capacity(self.df as usize);
+        while let Some((doc, tf)) = docs.next_doc()? {
+            let mut list = Vec::with_capacity(tf as usize);
+            let mut last = None;
+            for _ in 0..tf {
+                let p = positions.next_position(last)?;
+                list.push(p);
+                last = Some(p);
+            }
+            out.push((doc, list));
+        }
+        Ok(out)
+    }
+}
+
+/// 문서 블록 읽개.
+pub struct DocReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    doc: u32,
+    first: bool,
+}
+
+impl DocReader<'_> {
+    /// 다음 (docid, tf). 블록이 끝나면 `None`.
+    #[inline]
+    pub fn next_doc(&mut self) -> Result<Option<(u32, u32)>> {
+        if self.pos >= self.bytes.len() {
+            return Ok(None);
+        }
+        let code = vbyte::decode(self.bytes, &mut self.pos)?;
+        let gap = code >> 1;
+        let tf = if code & 1 == 1 {
+            1
+        } else {
+            // tf 1 은 표지 비트로만 쓴다. 따로 적힌 tf 가 2 미만이면(비정규 부호화·tf 0) 깨진 블록이다.
+            // tf 0 을 받아들이면 몫이 0 인 문서가 누적기의 "처음 닿음" 판정을 빠져나가 결과에 두 번 나온다.
+            let tf = vbyte::decode(self.bytes, &mut self.pos)?;
+            ensure!(
+                tf >= 2,
+                "문서 블록에 따로 적힌 tf 가 {tf} 이다(2 이상이어야 한다)"
+            );
+            tf
+        };
+        if self.first {
+            self.doc = gap;
+            self.first = false;
+        } else {
+            ensure!(gap >= 1, "docid 간격이 0 이다");
+            self.doc = self.doc.checked_add(gap).context("docid 가 넘친다")?;
+        }
+        Ok(Some((self.doc, tf)))
+    }
+}
+
+/// 위치 블록 읽개.
+pub struct PositionReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl PositionReader<'_> {
+    /// 다음 위치. `last` 는 같은 문서의 앞 위치(문서의 첫 위치면 `None`).
+    #[inline]
+    pub fn next_position(&mut self, last: Option<u32>) -> Result<u32> {
+        let value = vbyte::decode(self.bytes, &mut self.pos)?;
+        match last {
+            None => Ok(value),
+            Some(last) => {
+                ensure!(value >= 1, "위치 간격이 0 이다");
+                last.checked_add(value).context("위치가 넘친다")
+            }
+        }
+    }
+
+    /// 지금까지 읽은 바이트 수.
+    pub fn consumed(&self) -> usize {
+        self.pos
+    }
+}
+
+/// 헤더만 읽는다(체크섬은 확인하지 않는다).
+pub fn read_header(path: &Path) -> Result<Header> {
+    use std::io::Read;
+    let mut head = [0u8; HEADER_LEN];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .with_context(|| format!("{} 의 헤더를 읽지 못했다", path.display()))?;
+    Header::parse(&head)
+}
+
+/// 헤더의 fingerprint 를 기대값과 대조한다.
+pub fn ensure_header(header: &Header, arm: Arm, analysis: &[u8; 32]) -> Result<()> {
+    if header.arm != arm {
+        bail!(
+            "색인의 arm 이 {} 다({} 를 기대했다)",
+            header.arm.name(),
+            arm.name()
+        );
+    }
+    ensure!(
+        &header.analysis == analysis,
+        "색인의 분석 fingerprint {} 가 지금 분석기 {} 와 다르다 — 색인을 다시 만들어라",
+        hex(&header.analysis),
+        hex(analysis)
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::Arm;
+
+    fn token(text: &str, position: u32) -> Token {
+        Token {
+            text: text.to_owned(),
+            position,
+        }
+    }
+
+    /// 문서 더하기가 도중에 실패하면(같은 단어에 같은 위치) 빌더는 쓰기·더하기를 거부한다.
+    #[test]
+    fn failed_add_poisons_the_builder() {
+        let analyzer = Analyzer::new(Arm::Ws).unwrap();
+        let mut builder = Builder::new(&analyzer, 1).unwrap();
+        builder.add(&[("d0", "a b")]).unwrap();
+        assert!(!builder.poisoned);
+        let broken = [token("a", 0), token("z", 1), token("z", 1)];
+        let error = builder.add_tokens("d1", "a z z", &broken).unwrap_err();
+        assert!(error.to_string().contains("같은 위치"), "{error}");
+        assert!(builder.poisoned);
+        let error = builder.add(&[("d2", "c")]).unwrap_err();
+        assert!(error.to_string().contains("반쯤"), "{error}");
+        let error = builder.to_bytes().unwrap_err();
+        assert!(error.to_string().contains("반쯤"), "{error}");
+
+        let mut builder = Builder::new(&analyzer, 1).unwrap();
+        builder.add_tokens("d1", "a z z", &broken).unwrap_err();
+        let dir = std::env::temp_dir().join(format!("hapax-core-poison-{}", std::process::id()));
+        let path = dir.join("x.idx");
+        let error = builder.write(&path).unwrap_err();
+        assert!(error.to_string().contains("반쯤"), "{error}");
+        assert!(!dir.exists(), "거부하면 아무것도 만들지 않는다");
+    }
+}
