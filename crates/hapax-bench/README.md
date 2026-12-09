@@ -71,6 +71,7 @@ hapax-bench seeds --sessions <세션 기록 폴더> --root <노트 경로 조각
 hapax-bench notes-snapshot --corpus corpus.json                     # 노트를 snapshot 하나로 얼린다
 hapax-bench notes-index    --corpus corpus.json --arm m
 hapax-bench notes-search   --corpus corpus.json --arm m --topics topics.tsv --out m.run
+hapax-bench notes-analyze  --arm m --topics topics.tsv --out m.tokens.tsv       # 질의 토큰 열(qid 탭 토큰 공백 구분)
 hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.run \
                   [--extra extra.tsv] [--needs needs.tsv] [--excerpt v2] --out-dir packets   # 판정 풀·묶음
 hapax-bench judge --packets packets --model opus --out judgments/opus [--qid q1]   # LLM 판정 → qrels

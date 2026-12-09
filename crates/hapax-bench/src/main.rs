@@ -22,6 +22,7 @@
 //! hapax-bench notes-snapshot --corpus corpus.json   # 노트 폴더를 사본 하나로 얼린다
 //! hapax-bench notes-index --corpus corpus.json --arm m
 //! hapax-bench notes-search --corpus corpus.json --arm m --topics topics.tsv --out m.run
+//! hapax-bench notes-analyze --arm m --topics topics.tsv --out m.tokens.tsv  # 질의 토큰 열(캐시 불필요)
 //! hapax-bench pool --corpus corpus.json --topics topics.tsv --run ws.run --run m.run --out-dir packets
 //! hapax-bench judge --packets packets --model opus --out judgments/opus   # 묶음마다 새 맥락의 claude -p
 //! ```
@@ -251,6 +252,17 @@ enum Command {
         #[arg(long)]
         corpus: PathBuf,
         /// 출력 폴더(비공개). 에이전트 작업 폴더로 쓰려면 git 저장소 밖에 둔다
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 질의 TSV(qid 탭 질의)를 한 arm 의 분석기(hapax-core — 색인·검색과 같은 것)로 나눈 토큰 열을
+    /// `qid<TAB>토큰 공백 구분` 으로 쓴다. 캐시·사본은 필요 없다. 두 arm 을 견주려면 두 번 돌린다
+    NotesAnalyze {
+        #[arg(long, value_enum)]
+        arm: Arm,
+        #[arg(long)]
+        topics: PathBuf,
+        /// 출력 TSV(비공개)
         #[arg(long)]
         out: PathBuf,
     },
@@ -868,6 +880,22 @@ fn main() -> Result<()> {
             let meta = notes::export(&out, &config.name, &snapshot)?;
             println!("{}", serde_json::to_string(&meta)?);
         }
+        Command::NotesAnalyze { arm, topics, out } => {
+            ensure_private(&out)?;
+            let topics = pool::read_unique_pairs(&topics)?;
+            let analyzer = hapax_core::analysis::Analyzer::new(arm)?;
+            let (text, tokens, empty) = analyze_topics(&analyzer, &topics)?;
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, text)?;
+            eprintln!(
+                "{}: 질의 {} · 토큰 {tokens} · 토큰 없는 질의 {empty} → {}",
+                arm.name(),
+                topics.len(),
+                out.display()
+            );
+        }
         Command::NotesQuery {
             corpus,
             arm,
@@ -1229,6 +1257,29 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// 질의마다 분석기가 낸 토큰 열을 `qid<TAB>토큰 공백 구분` 줄로 만든다(질의 순서). 토큰이 없으면 둘째 칸이 빈다.
+/// 토큰 수 합과 토큰 없는 질의 수도 돌려준다. 토큰에 공백이 들면 줄 꼴이 깨지므로 멈춘다.
+fn analyze_topics(
+    analyzer: &hapax_core::analysis::Analyzer,
+    topics: &[(String, String)],
+) -> Result<(String, usize, usize)> {
+    let mut text = String::new();
+    let (mut tokens, mut empty) = (0usize, 0usize);
+    for (qid, query) in topics {
+        let terms = analyzer.terms(query)?;
+        ensure!(
+            terms
+                .iter()
+                .all(|term| !term.chars().any(char::is_whitespace)),
+            "{qid}: 공백이 든 토큰이 있다 — 공백 구분 출력으로 쓸 수 없다"
+        );
+        tokens += terms.len();
+        empty += usize::from(terms.is_empty());
+        text.push_str(&format!("{qid}\t{}\n", terms.join(" ")));
+    }
+    Ok((text, tokens, empty))
+}
+
 fn write_run(path: &Path, tag: &str, results: &[(String, baseline::Hits)]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1249,6 +1300,26 @@ fn write_run(path: &Path, tag: &str, results: &[(String, baseline::Hits)]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 합성 질의: M 은 "형태소" 를 두 토큰으로 쪼개고(M 분할) ws 는 어절을 그대로 둔다. 같은 분석기라 색인과 맞는다.
+    #[test]
+    fn notes_analyze_writes_token_lines_per_arm() {
+        let topics = vec![
+            (
+                "q1".to_owned(),
+                "형태소 분석기는 검색을 어떻게 돕나요?".to_owned(),
+            ),
+            ("q2".to_owned(), "?!".to_owned()),
+        ];
+        let ws = hapax_core::analysis::Analyzer::new(Arm::Ws).unwrap();
+        let (text, tokens, empty) = analyze_topics(&ws, &topics).unwrap();
+        assert_eq!(text, "q1\t형태소 분석기는 검색을 어떻게 돕나요\nq2\t\n");
+        assert_eq!((tokens, empty), (5, 1));
+        let m = hapax_core::analysis::Analyzer::new(Arm::M).unwrap();
+        let (text, tokens, empty) = analyze_topics(&m, &topics).unwrap();
+        assert_eq!(text, "q1\t형태 소 분석 기 검색 돕\nq2\t\n");
+        assert_eq!((tokens, empty), (6, 1));
+    }
 
     /// 가짜 저장소(`.git` 폴더 + data/private)에서 공개 경로로 새는 길을 막는지 본다.
     #[cfg(unix)]
