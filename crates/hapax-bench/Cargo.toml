@@ -1,7 +1,7 @@
 [package]
 name = "hapax-bench"
 version = "0.1.0"
-description = "공개 벤치마크(MIRACL-ko)를 받아 검증하고, tantivy 기준선으로 TREC run 을 만든다"
+description = "공개 벤치마크(MIRACL-ko)를 받아 검증하고, tantivy BM25 베이스라인으로 TREC run 을 만든다"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true

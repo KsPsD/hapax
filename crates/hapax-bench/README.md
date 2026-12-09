@@ -61,7 +61,7 @@ hapax-bench judge --packets packets --model opus --out judgments/opus [--qid q1]
 hapax-bench notes-export --corpus corpus.json --out ~/.cache/hapax/ab/export      # snapshot → 파일 트리
 hapax-bench notes-query  --corpus corpus.json --arm ws -k 10 검색어               # 사람이 읽는 hit
 hapax-bench ab-run   --export ~/.cache/hapax/ab/export --corpus corpus.json --tasks needs.tsv \
-                     --reps 3 --jobs 2 --out ab/runs                              # A·B 실행 기록
+                     --reps 3 --jobs 2 --out "$PWD/ab/runs"                       # A·B 실행 기록
 hapax-bench ab-score --runs ab/runs --export ~/.cache/hapax/ab/export --qrels all.qrels \
                      --tasks needs.tsv --reps 3 --out ab/score
 hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv                # 과제 paired 비교
@@ -69,7 +69,7 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
 
 - **말뭉치 설정**(JSON, 저장소 밖에 둔다): `{"name": "notes", "root": "/path/to/notes", "exclude_dirs": ["Archive/"], "exclude_if_contains": ["회사명"]}`. 무엇을 빼는지 자체가 사적 정보라서 설정 파일로 둔다. `exclude_dirs` 는 상대 경로의 문자열 접두라서 폴더는 끝에 `/` 를 붙인다. `exclude_if_contains` 는 파일 이름과 본문을 ASCII 대소문자 무시로 본다.
 - **씨앗**: 명령(또는 Grep 경로)에 노트 경로 조각이 경로 성분으로 든 검색만 잡는다. 조각 앞뒤에 이름을 잇는 글자(영숫자·`-`·`_`·`.`)가 붙어 있으면 다른 폴더다(세션 기록 폴더 `-Users-u-Documents-Notes-x` 같은 것). 슬래시 명령 기록은 인자까지 버린다(인자가 지시일 수도 있지만 `/model opus` 같은 설정 명령과 가를 수 없다). 작업 폴더가 노트 폴더라 상대 경로로 검색한 호출과 서브에이전트 기록은 빠진다. 검색 뒤에 연 `.md` 파일을 답 후보로 붙인다. 비밀처럼 보이는 줄이 질의에 있으면 씨앗을 버리고, 직전 지시에서는 그 줄을 지운다.
-- **Snapshot.** 노트 폴더는 계속 바뀐다. 색인·검색·풀은 `notes-snapshot` 이 뜬 snapshot(`$CACHE/notes/<이름>/snapshot.jsonl`)만 읽는다. 색인 조건의 말뭉치 fingerprint 는 이 snapshot 의 sha256 이다. 숨김 폴더·심볼릭 링크는 따라가지 않고, UTF-8 이 아닌 파일은 건너뛰며 그 수를 출력한다. 본문 앞 BOM 은 지운다.
+- **snapshot.** 노트 폴더는 계속 바뀐다. 색인·검색·풀은 `notes-snapshot` 이 뜬 snapshot(`$CACHE/notes/<이름>/snapshot.jsonl`)만 읽는다. 색인 조건의 말뭉치 fingerprint 는 이 snapshot 의 sha256 이다. 숨김 폴더·심볼릭 링크는 따라가지 않고, UTF-8 이 아닌 파일은 건너뛰며 그 수를 출력한다. 본문 앞 BOM 은 지운다.
 - **docid** 는 노트 상대 경로의 FNV-1a 64 해시(`n` + 16진수)다.
 - **풀**은 질의마다 run 들의 상위 `--depth`(기본 10)와 `--extra` 문서의 합집합이다. (시드, qid)로 섞어서 판정자는 어느 run 이 무엇을 냈는지 모른다.
   - 본문은 `--max-chars`(기본 20,000자)까지 다 보인다. 더 긴 노트는 앞부분과, 그 뒤에서 질의 낱말이 나오는 곳 최대 3군데(앞뒤 400자)를 보인다. 낱말은 질의 어절 원문(두 글자 이상)의 부분 문자열로 찾는다.
@@ -96,7 +96,7 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
     - `claude` 는 시작할 때 판 파일 경로로 못 박는다(다른 세션의 자동 업데이트가 링크를 바꿔도 같은 판).
     - 실행마다 init 줄로 도구·MCP·권한 모드·작업 폴더·CLI 판·플러그인(내장만)을 확인해 어긋나면 멈춘다. 실행이 끝날 때마다 트리 fingerprint 를 다시 잰다. 트리가 git 작업 트리 안이면 거부한다(Claude Code 가 저장소 상태를 context 에 넣는다).
     - 한 출력 폴더에는 `ab-run` 하나만 돈다(`ab-run.lock`, 끝난 프로세스의 잠금은 치운다).
-    - 자식은 시간 초과 때 그룹째 끝내려고 따로 프로세스 그룹에 띄운다. 그래서 터미널 신호가 자식에 직접 가지 않는다. 대신 `ab-run` 이 SIGINT·SIGTERM·SIGHUP(Ctrl-C·창 닫기)을 받으면 도는 실행을 그룹째 끝내고, 새 실행을 띄우지 않고 멈춘다. 같은 신호를 한 번 더 받으면 바로 끝난다(이때는 자식 아래 프로세스가 남을 수 있다). Linux 에서는 `ab-run` 이 `kill -9` 로 죽어도 자식 `claude` 가 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`). Claude Code 는 Bash 명령을 따로 세션에 띄우므로, 멈춤 신호·시간 초과·`kill -9` 어느 경우든 그때 돌던 셸 명령은 스스로 끝날 때까지 남는다(읽기 전용이고 짧다). `nohup` 으로 띄워도 SIGHUP 에 멈춘다. 창을 닫아도 계속 돌게 하려면 `setsid` 로 띄운다.
+    - 자식은 시간 초과 때 그룹째 끝내려고 따로 프로세스 그룹에 띄운다. 그래서 터미널 신호가 자식에 직접 가지 않는다. 대신 `ab-run` 이 SIGINT·SIGTERM·SIGHUP(Ctrl-C·창 닫기)을 받으면 도는 실행을 그룹째 끝내고, 새 실행을 띄우지 않고 멈춘다. 같은 신호를 한 번 더 받으면 바로 끝난다(이때는 자식 아래 프로세스가 남을 수 있다). Linux 에서는 `ab-run` 이 `kill -9` 로 죽어도 자식 `claude` 가 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`). Claude Code 는 Bash 명령을 따로 세션에 띄우므로(2.1.340, 2026-12-09 리뷰에서 관측), 멈춤 신호·시간 초과·`kill -9` 어느 경우든 그때 돌던 셸 명령은 스스로 끝날 때까지 남는다(읽기 전용이고 짧다). `nohup` 으로 띄워도 SIGHUP 에 멈춘다. 창을 닫아도 계속 돌게 하려면 `setsid` 로 띄운다.
   - 실행마다 `<id>.stream.jsonl`·`<id>.stderr.txt`·`<id>.meta.json`(조건·실제 모델·init 구성 fingerprint·시간)을 남긴다. 조건 기록이 있는 실행은 건너뛰어 이어 가고, 조건(모델·플래그·프롬프트·CLI 판·트리·검색 도구·넘긴 환경 이름·셸 시작 파일·제한 시간)이 다르면 어느 칸이 다른지 알리고 멈춘다. CLI 판이 다르면 그 폴더가 쓴 판 파일을 알려 준다(`--claude` 로 주면 이어 간다).
     - 응답을 한 번 이상 받은 뒤 시간 제한을 넘긴 실행은 끝난 것(실패)으로 친다(시간 초과 때는 프로세스 그룹째 끝낸다).
     - 응답이 한 번도 없는 시도(시간 초과 포함), 결과 줄이 없거나 오류 결과(`is_error`·`api_error_status`)인 시도는 `<id>.failed-<n>.*` 로 옮기고 다시 돈다. `--attempts` 는 총 시도 수다(기본 2 = 다시 1번). 그래도 안 되면 전체를 멈춘다.
