@@ -317,9 +317,13 @@ enum Command {
         excerpt: pool::Excerpt,
         #[arg(long, default_value_t = 20_261_208)]
         seed: u64,
+        /// 질의 하나의 묶음이 이 길이(문자)를 넘으면 그 질의의 쌍을 묶음 순서대로 연속 조각으로 나눠
+        /// `<qid>.part-01.md` … 로 쓴다(판정은 조각마다 한 번 부른다). 0 이면 나누지 않는다
+        #[arg(long, default_value_t = 0)]
+        max_packet_chars: usize,
         /// 같은 조건이어야 하는 앞 묶음 폴더(셋째 판정 묶음이면 처음 묶음). 그 pool.json 과 사본·--seed·
-        /// --max-chars·--excerpt·질의 파일·정보 요구 파일(sha256) 가운데 하나라도 다르면 멈춘다. 그 묶음의
-        /// pool.json·pool.tsv sha256 을 이 묶음 pool.json 의 `like` 에 남긴다
+        /// --max-chars·--excerpt·--max-packet-chars·질의 파일·정보 요구 파일(sha256) 가운데 하나라도 다르면
+        /// 멈춘다. 그 묶음의 pool.json·pool.tsv sha256 을 이 묶음 pool.json 의 `like` 에 남긴다
         #[arg(long)]
         like: Option<PathBuf>,
         /// 출력 폴더(비공개): pool.tsv 와 질의별 <qid>.md
@@ -1201,6 +1205,7 @@ fn main() -> Result<()> {
             max_chars,
             excerpt,
             seed,
+            max_packet_chars,
             like,
             out_dir,
         } => {
@@ -1227,6 +1232,7 @@ fn main() -> Result<()> {
                 "excerpt": excerpt.label(),
                 "topics_sha256": topics_sha256,
                 "needs_sha256": needs_sha256,
+                "max_packet_chars": max_packet_chars,
             });
             // 묶음을 쓰기 전에 앞 묶음과 견준다.
             let like_record = match &like {
@@ -1319,10 +1325,19 @@ fn main() -> Result<()> {
                 None => HashMap::new(),
             };
             let (built, stats) = pool::build(&runs, &qids, depth, &extra_docs, seed);
-            pool::write(&out_dir, &built, &topics, &needs, &docs, max_chars, excerpt)?;
+            let written = pool::write(
+                &out_dir,
+                &built,
+                &topics,
+                &needs,
+                &docs,
+                max_chars,
+                excerpt,
+                max_packet_chars,
+            )?;
             // `excerpt` 칸이 없는 pool.json 은 v2 전의 묶음이다(판정은 v1 로 읽는다). `topics_sha256`·`needs_sha256`
             // (정보 요구를 주지 않았으면 null)·`like`(`--like` 를 주지 않았으면 null)는 PR #10 리뷰 뒤에 더했다.
-            let meta = serde_json::json!({
+            let mut meta = serde_json::json!({
                 "snapshot": notes.fingerprint,
                 "depth": depth,
                 "seed": seed,
@@ -1336,14 +1351,17 @@ fn main() -> Result<()> {
                 "runs": run_files,
                 "pool": stats,
             });
+            // 나눴으면(`--max-packet-chars` > 0) 한도·조각 구성·집계를 더한다. 0 이면 나누기 전과 바이트가 같다.
+            pool::record_split(&mut meta, max_packet_chars, &written);
             fs::write(
                 out_dir.join("pool.json"),
                 serde_json::to_string_pretty(&meta)?,
             )?;
-            println!(
-                "{}",
-                serde_json::json!({ "pool": stats, "snapshot": notes.fingerprint, "excerpt": excerpt.label() })
-            );
+            let mut line = serde_json::json!({ "pool": stats, "snapshot": notes.fingerprint, "excerpt": excerpt.label() });
+            if max_packet_chars > 0 {
+                line["split_stats"] = serde_json::json!(written.stats);
+            }
+            println!("{line}");
         }
         Command::CliLatency {
             bin,

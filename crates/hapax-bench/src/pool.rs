@@ -8,13 +8,15 @@
 //! 섞인 순서는 run 을 준 순서와 무관하다.
 //! 묶음은 질의마다 Markdown 한 파일이다. 질의, 정보 요구 설명, 풀 문서(docid·경로·본문)를 담는다.
 //! 본문은 [`render`] 가 정한다: 길지 않으면 전부, 아주 길면 앞부분과 뒤쪽 발췌.
+//! 묶음이 판정자 한 번에 주기 너무 길면 쌍을 묶음 순서대로 연속 조각으로 나눈다([`write`] 의 `max_packet_chars`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use hapax_eval::stats::{FNV_OFFSET, SplitMix64, fnv1a64};
 use hapax_eval::trec::Run;
 use serde::Serialize;
@@ -36,8 +38,14 @@ pub const LIKE_KEYS: [&str; 6] = [
     "needs_sha256",
 ];
 
-/// 앞 묶음의 `pool.json`(`first`)과 지금 묶음의 조건(`now`)에서 [`LIKE_KEYS`] 가운데 다른 칸을
-/// `칸: 앞 값 · 지금 값` 으로 돌려준다. 앞 묶음에 칸이 없으면(그 칸을 남기기 전의 `pool`) 견줄 수 없어 오류다.
+/// `pool --like` 가 견주되, 한쪽에만 있으면 0 으로 보는 칸. 묶음 나누기 한도는 0(나누지 않음)이면 `pool.json` 에
+/// 쓰지 않고, 그 칸이 생기기 전의 `pool` 은 나누지 않았다. 셋째 묶음은 처음 묶음과 같은 한도로 나눈다 — 나뉜
+/// 판정과 안 나뉜 판정을 섞지 않는다.
+pub const LIKE_KEYS_ZERO_IF_ABSENT: [&str; 1] = ["max_packet_chars"];
+
+/// 앞 묶음의 `pool.json`(`first`)과 지금 묶음의 조건(`now`)에서 [`LIKE_KEYS`]·[`LIKE_KEYS_ZERO_IF_ABSENT`] 가운데
+/// 다른 칸을 `칸: 앞 값 · 지금 값` 으로 돌려준다. 앞 묶음에 [`LIKE_KEYS`] 칸이 없으면(그 칸을 남기기 전의 `pool`)
+/// 견줄 수 없어 오류다.
 pub fn like_mismatches(first: &serde_json::Value, now: &serde_json::Value) -> Result<Vec<String>> {
     let mut mismatches = Vec::new();
     for key in LIKE_KEYS {
@@ -47,6 +55,14 @@ pub fn like_mismatches(first: &serde_json::Value, now: &serde_json::Value) -> Re
             );
         };
         let now = now.get(key).unwrap_or(&serde_json::Value::Null);
+        if had != now {
+            mismatches.push(format!("{key}: 앞 {had} · 지금 {now}"));
+        }
+    }
+    let zero = serde_json::Value::from(0u64);
+    for key in LIKE_KEYS_ZERO_IF_ABSENT {
+        let had = first.get(key).unwrap_or(&zero);
+        let now = now.get(key).unwrap_or(&zero);
         if had != now {
             mismatches.push(format!("{key}: 앞 {had} · 지금 {now}"));
         }
@@ -477,9 +493,95 @@ fn v2_windows(folded: &[char], words: &[Vec<char>], max_chars: usize) -> V2Excer
     }
 }
 
+/// 묶음 머리: 질의·정보 요구와 이 파일에 든 문서 수. 나뉜 질의의 조각도 같은 머리를 쓴다(문서 수만 조각의 것).
+fn packet_head(qid: &str, query: &str, need: &str, docs: usize) -> String {
+    format!("# {qid}\n\n질의: {query}\n\n정보 요구: {need}\n\n문서 {docs}개.\n\n")
+}
+
+/// 나뉜 질의의 조각 묶음 파일 이름(`index` 는 0 부터). 번호는 조각 수의 자릿수(적어도 두 자리)로 0 을 채워,
+/// 이름으로 정렬하면 조각 순서다. 예: `p07.part-01.md`.
+pub fn part_file(qid: &str, index: usize, count: usize) -> String {
+    let width = count.to_string().len().max(2);
+    format!("{qid}.part-{:0width$}.md", index + 1)
+}
+
+/// `name` 이 `qid` 의 조각 묶음 파일 꼴(`<qid>.part-<숫자>.md`)인지.
+fn is_part_file(name: &str, qid: &str) -> bool {
+    name.strip_prefix(qid)
+        .and_then(|rest| rest.strip_prefix(".part-"))
+        .and_then(|rest| rest.strip_suffix(".md"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 질의 하나의 쌍을 묶음 순서대로 연속 조각으로 나눈다. `sections` 는 문서마다 묶음에서 차지하는 글자 수,
+/// `head(n)` 은 문서 n개짜리 머리의 글자 수다. 묶음 전체가 `limit` 안이면 조각 하나다. 아니면 앞에서부터 담는다:
+/// 쌍을 하나씩 더하다가 조각이 `limit` 를 넘으면 그 쌍부터 새 조각을 연다. 혼자 `limit` 를 넘는 쌍은 혼자 조각이 된다.
+fn split_ranges(
+    sections: &[usize],
+    head: impl Fn(usize) -> usize,
+    limit: usize,
+) -> Vec<Range<usize>> {
+    if head(sections.len()) + sections.iter().sum::<usize>() <= limit {
+        // 범위 하나짜리 목록(`vec![0..n]` 은 clippy 가 범위의 원소 목록으로 오해할 수 있다고 막는다).
+        return std::iter::once(0..sections.len()).collect();
+    }
+    let mut ranges = Vec::new();
+    let (mut start, mut body) = (0, 0);
+    for (i, &size) in sections.iter().enumerate() {
+        if i > start && head(i - start + 1) + body + size > limit {
+            ranges.push(start..i);
+            (start, body) = (i, 0);
+        }
+        body += size;
+    }
+    ranges.push(start..sections.len());
+    ranges
+}
+
+/// 묶음 나누기(`--max-packet-chars`) 집계. 글자 수는 묶음 파일의 문자 수다.
+#[derive(Debug, Default, Serialize)]
+pub struct SplitStats {
+    /// 나뉜 질의 수와 그 조각 수.
+    pub queries: usize,
+    pub parts: usize,
+    /// 나뉜 질의 조각의 최대·중앙 글자 수.
+    pub max_part_chars: usize,
+    pub median_part_chars: f64,
+    /// 머리와 그 문서만으로 한도를 넘어 혼자 조각이 된 쌍(쌍이 하나뿐이라 나뉘지 않은 질의의 쌍도 센다).
+    pub oversize_pairs: usize,
+    /// 나눈 뒤 쓴 묶음 파일(나뉘지 않은 `<qid>.md` 포함) 가운데 가장 긴 것의 글자 수.
+    pub max_file_chars: usize,
+}
+
+/// [`write`] 가 쓴 묶음의 나누기 결과.
+#[derive(Debug, Default)]
+pub struct Written {
+    /// 나뉜 질의 → 조각별 docid(묶음 순서). 나뉘지 않은 질의는 없다.
+    pub parts: BTreeMap<String, Vec<Vec<String>>>,
+    pub stats: SplitStats,
+}
+
+/// `pool.json` 에 나누기 기록을 더한다: `max_packet_chars`·`parts`(나뉜 질의마다 조각별 docid)·`split_stats`.
+/// 나누지 않았으면(`max_packet_chars` 0) 아무것도 더하지 않는다 — 나누기 전의 `pool.json` 과 바이트가 같다.
+pub fn record_split(meta: &mut serde_json::Value, max_packet_chars: usize, written: &Written) {
+    if max_packet_chars == 0 {
+        return;
+    }
+    meta["max_packet_chars"] = max_packet_chars.into();
+    meta["parts"] = serde_json::json!(written.parts);
+    meta["split_stats"] = serde_json::json!(written.stats);
+}
+
 /// `out_dir` 에 `pool.tsv`(qid\tdocid, 섞인 순서)와 질의별 `<qid>.md` 를 쓴다. 긴 본문은 `rule` 로 발췌한다.
 /// 문서가 없는 질의(`--depth 0` 에서 추가 문서가 없는 질의)는 `<qid>.md` 를 쓰지 않는다(판정할 것이 없다).
-/// `out_dir` 이 이미 있으면 같은 이름의 파일만 덮어쓰고 다른 파일은 지우지 않는다.
+///
+/// `max_packet_chars` 가 0 보다 크고 `<qid>.md` 가 그 글자 수를 넘으면, 그 질의는 `<qid>.md` 대신 조각 파일
+/// ([`part_file`])로 나눠 쓴다([`split_ranges`]). 조각마다 머리는 같고 문서 수만 조각의 것이다. `pool.tsv` 는
+/// 나누기와 무관하다. 0 이면 나누지 않는다.
+///
+/// `out_dir` 이 이미 있으면 같은 이름의 파일만 덮어쓰고 다른 파일은 지우지 않는다. 다만 이번에 쓴 질의의 다른
+/// 꼴(나뉜 질의의 `<qid>.md`, 나뉘지 않았거나 조각 수가 준 질의의 남은 조각 파일)은 지운다.
+#[allow(clippy::too_many_arguments)]
 pub fn write(
     out_dir: &Path,
     pool: &BTreeMap<String, Vec<String>>,
@@ -488,34 +590,107 @@ pub fn write(
     docs: &HashMap<String, Doc<'_>>,
     max_chars: usize,
     rule: Excerpt,
-) -> Result<()> {
+    max_packet_chars: usize,
+) -> Result<Written> {
     fs::create_dir_all(out_dir)?;
+    let qids: BTreeSet<&str> = topics.iter().map(|(qid, _)| qid.as_str()).collect();
+    let mut present = BTreeSet::new();
+    for entry in fs::read_dir(out_dir)? {
+        if let Ok(name) = entry?.file_name().into_string() {
+            present.insert(name);
+        }
+    }
+    let mut written = Written::default();
+    let mut part_sizes = Vec::new();
     let mut table = String::new();
     for (qid, query) in topics {
         let Some(list) = pool.get(qid).filter(|list| !list.is_empty()) else {
             continue;
         };
-        let mut page = String::new();
-        writeln!(page, "# {qid}\n")?;
-        writeln!(page, "질의: {query}\n")?;
-        writeln!(
-            page,
-            "정보 요구: {}\n",
-            needs.get(qid).map_or("(설명 없음)", String::as_str)
-        )?;
-        writeln!(page, "문서 {}개.\n", list.len())?;
+        let need = needs.get(qid).map_or("(설명 없음)", String::as_str);
+        let mut sections = Vec::with_capacity(list.len());
         for docid in list {
             writeln!(table, "{qid}\t{docid}")?;
             let doc = docs
                 .get(docid)
                 .with_context(|| format!("풀 문서 {docid} 가 말뭉치에 없다"))?;
-            writeln!(page, "---\n\n## {docid}\n\n경로: {}\n", doc.path)?;
-            writeln!(page, "{}\n", render(doc.text, query, max_chars, rule))?;
+            sections.push(format!(
+                "---\n\n## {docid}\n\n경로: {}\n\n{}\n\n",
+                doc.path,
+                render(doc.text, query, max_chars, rule)
+            ));
         }
-        fs::write(out_dir.join(format!("{qid}.md")), page)?;
+        let page = |range: Range<usize>| -> String {
+            let mut page = packet_head(qid, query, need, range.len());
+            sections[range]
+                .iter()
+                .for_each(|section| page.push_str(section));
+            page
+        };
+        let ranges = if max_packet_chars == 0 {
+            std::iter::once(0..list.len()).collect()
+        } else {
+            let sizes: Vec<usize> = sections.iter().map(|s| s.chars().count()).collect();
+            let head = |n: usize| packet_head(qid, query, need, n).chars().count();
+            split_ranges(&sizes, head, max_packet_chars)
+        };
+        // 이번에 쓰는 이름. 이 질의의 다른 꼴로 남은 파일은 지운다(다른 질의의 묶음 이름은 건드리지 않는다).
+        let mut names = Vec::with_capacity(ranges.len());
+        if ranges.len() == 1 {
+            names.push(format!("{qid}.md"));
+        } else {
+            for index in 0..ranges.len() {
+                let name = part_file(qid, index, ranges.len());
+                let stem = name.strip_suffix(".md").unwrap_or(&name);
+                ensure!(
+                    !qids.contains(stem),
+                    "질의 {qid} 의 조각 파일 {name} 이 질의 {stem} 의 묶음 이름과 같다"
+                );
+                names.push(name);
+            }
+        }
+        for (range, name) in ranges.iter().zip(&names) {
+            let text = page(range.clone());
+            let chars = text.chars().count();
+            if max_packet_chars > 0 && range.len() == 1 && chars > max_packet_chars {
+                written.stats.oversize_pairs += 1;
+            }
+            if ranges.len() > 1 {
+                part_sizes.push(chars);
+            }
+            written.stats.max_file_chars = written.stats.max_file_chars.max(chars);
+            fs::write(out_dir.join(name), text)?;
+        }
+        let whole = format!("{qid}.md");
+        for name in &present {
+            let other_part =
+                is_part_file(name, qid) && !qids.contains(name.strip_suffix(".md").unwrap_or(name));
+            let stale = (*name == whole || other_part) && !names.contains(name);
+            if stale {
+                fs::remove_file(out_dir.join(name))?;
+            }
+        }
+        if ranges.len() > 1 {
+            written.stats.queries += 1;
+            written.stats.parts += ranges.len();
+            written.parts.insert(
+                qid.clone(),
+                ranges
+                    .iter()
+                    .map(|range| list[range.clone()].to_vec())
+                    .collect(),
+            );
+        }
     }
     fs::write(out_dir.join("pool.tsv"), table)?;
-    Ok(())
+    part_sizes.sort_unstable();
+    written.stats.max_part_chars = part_sizes.last().copied().unwrap_or(0);
+    written.stats.median_part_chars = match part_sizes.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => part_sizes[n / 2] as f64,
+        n => (part_sizes[n / 2 - 1] + part_sizes[n / 2]) as f64 / 2.0,
+    };
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -572,6 +747,7 @@ mod tests {
             &docs,
             100,
             Excerpt::V2,
+            0,
         )
         .unwrap();
         assert!(dir.join("q1.md").exists());
@@ -581,6 +757,246 @@ mod tests {
             "q1\td1\n"
         );
         assert_eq!((stats.queries, stats.pairs), (2, 1));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 묶음 한 파일의 바이트(나누기 전과 같아야 한다).
+    #[test]
+    fn packet_bytes_are_fixed() {
+        let dir = std::env::temp_dir().join(format!("hapax-pool-bytes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pool = BTreeMap::from([("q1".to_owned(), vec!["d2".to_owned(), "d1".to_owned()])]);
+        let topics = [("q1".to_owned(), "질의 글".to_owned())];
+        let needs = HashMap::from([("q1".to_owned(), "요구".to_owned())]);
+        let docs = HashMap::from([
+            (
+                "d1".to_owned(),
+                Doc {
+                    path: "a.md",
+                    text: "본문 하나",
+                },
+            ),
+            (
+                "d2".to_owned(),
+                Doc {
+                    path: "b/c.md",
+                    text: "본문 둘",
+                },
+            ),
+        ]);
+        // 나누지 않음(0)과, 묶음이 한도 안인 나누기는 같은 바이트다.
+        let golden = "# q1\n\n질의: 질의 글\n\n정보 요구: 요구\n\n문서 2개.\n\n\
+             ---\n\n## d2\n\n경로: b/c.md\n\n본문 둘\n\n\
+             ---\n\n## d1\n\n경로: a.md\n\n본문 하나\n\n";
+        let limit = golden.chars().count();
+        let written = write(&dir, &pool, &topics, &needs, &docs, 100, Excerpt::V2, limit).unwrap();
+        assert!(written.parts.is_empty());
+        assert_eq!(fs::read_to_string(dir.join("q1.md")).unwrap(), golden);
+        let written = write(&dir, &pool, &topics, &needs, &docs, 100, Excerpt::V2, 0).unwrap();
+        assert!(written.parts.is_empty());
+        let mut meta = serde_json::json!({"seed": 1});
+        record_split(&mut meta, 0, &written);
+        assert_eq!(
+            meta,
+            serde_json::json!({"seed": 1}),
+            "0 이면 pool.json 에 칸을 더하지 않는다"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("q1.md")).unwrap(),
+            "# q1\n\n질의: 질의 글\n\n정보 요구: 요구\n\n문서 2개.\n\n\
+             ---\n\n## d2\n\n경로: b/c.md\n\n본문 둘\n\n\
+             ---\n\n## d1\n\n경로: a.md\n\n본문 하나\n\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("pool.tsv")).unwrap(),
+            "q1\td2\nq1\td1\n"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 나누기: 묶음 순서 그대로 앞에서부터 담고, 한도를 넘으면 새 조각을 연다. 혼자 넘는 쌍은 혼자 조각이다.
+    #[test]
+    fn long_packets_are_split_in_shown_order() {
+        let dir = std::env::temp_dir().join(format!("hapax-pool-split-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let texts: Vec<(String, String)> = [
+            ("d1", 100),
+            ("d2", 100),
+            ("d3", 100),
+            ("d4", 500),
+            ("d5", 100),
+        ]
+        .iter()
+        .map(|(id, len)| ((*id).to_owned(), "x".repeat(*len)))
+        .chain([
+            ("e1".to_owned(), "y".repeat(500)),
+            ("f1".to_owned(), "짧다".to_owned()),
+        ])
+        .collect();
+        let docs: HashMap<String, Doc<'_>> = texts
+            .iter()
+            .map(|(id, text)| (id.clone(), Doc { path: "n.md", text }))
+            .collect();
+        let ids = |list: &[&str]| list.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let pool = BTreeMap::from([
+            ("q".to_owned(), ids(&["d1", "d2", "d3", "d4", "d5"])),
+            ("r".to_owned(), ids(&["e1"])),
+            ("s".to_owned(), ids(&["f1"])),
+        ]);
+        let topics = [
+            ("q".to_owned(), "x".to_owned()),
+            ("r".to_owned(), "y".to_owned()),
+            ("s".to_owned(), "z".to_owned()),
+        ];
+        let needs = HashMap::new();
+        let section = |id: &str| {
+            let text = &texts.iter().find(|(d, _)| d == id).unwrap().1;
+            format!("---\n\n## {id}\n\n경로: n.md\n\n{text}\n\n")
+        };
+        let head = |n: usize| packet_head("q", "x", "(설명 없음)", n);
+        let chars = |text: &str| text.chars().count();
+        // 한도는 d1·d2 두 쌍이 꼭 맞는 크기다.
+        let limit = chars(&head(2)) + chars(&section("d1")) + chars(&section("d2"));
+        let write_with = |limit: usize| {
+            write(
+                &dir,
+                &pool,
+                &topics,
+                &needs,
+                &docs,
+                10_000,
+                Excerpt::V2,
+                limit,
+            )
+            .unwrap()
+        };
+        let written = write_with(limit);
+        let parts = [ids(&["d1", "d2"]), ids(&["d3"]), ids(&["d4"]), ids(&["d5"])];
+        assert_eq!(
+            written.parts,
+            BTreeMap::from([("q".to_owned(), parts.to_vec())])
+        );
+        // 조각마다 머리는 같고 문서 수만 조각의 것이다. 조각을 이으면 나누지 않은 본문 순서 그대로다.
+        for (index, part) in parts.iter().enumerate() {
+            let mut expected = head(part.len());
+            part.iter().for_each(|id| expected.push_str(&section(id)));
+            let name = part_file("q", index, parts.len());
+            assert_eq!(
+                fs::read_to_string(dir.join(&name)).unwrap(),
+                expected,
+                "{name}"
+            );
+            assert!(chars(&expected) <= limit || part.len() == 1);
+        }
+        assert!(!dir.join("q.md").exists(), "나뉜 질의는 조각 파일만 둔다");
+        // 한 쌍뿐인 질의는 혼자 한도를 넘어도 나누지 않는다(조각 하나가 곧 묶음이다).
+        assert!(dir.join("r.md").exists() && dir.join("s.md").exists());
+        assert!(!dir.join(part_file("r", 0, 1)).exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("pool.tsv")).unwrap(),
+            "q\td1\nq\td2\nq\td3\nq\td4\nq\td5\nr\te1\ns\tf1\n",
+            "pool.tsv 는 나누기와 무관하다"
+        );
+        let stats = &written.stats;
+        assert_eq!(
+            (stats.queries, stats.parts, stats.oversize_pairs),
+            (1, 4, 2)
+        );
+        let d4 = chars(&head(1)) + chars(&section("d4"));
+        assert_eq!(stats.max_part_chars, d4);
+        let mut sizes = [limit, chars(&head(1)) + chars(&section("d3")), d4, 0];
+        sizes[3] = chars(&head(1)) + chars(&section("d5"));
+        sizes.sort_unstable();
+        assert_eq!(stats.median_part_chars, (sizes[1] + sizes[2]) as f64 / 2.0);
+        assert_eq!(
+            stats.max_file_chars,
+            d4.max(chars(&fs::read_to_string(dir.join("r.md")).unwrap()))
+        );
+        // pool.json 기록.
+        let mut meta = serde_json::json!({"seed": 1});
+        record_split(&mut meta, limit, &written);
+        assert_eq!(meta["max_packet_chars"], limit);
+        assert_eq!(meta["parts"]["q"], serde_json::json!(parts));
+        assert_eq!(
+            meta["parts"].as_object().unwrap().len(),
+            1,
+            "나뉜 질의만 적는다"
+        );
+        assert_eq!(meta["split_stats"]["parts"], 4);
+        // 경계: 한 자 모자라면 d1·d2 도 나뉜다.
+        let tighter = write_with(limit - 1);
+        let alone: Vec<Vec<String>> = ["d1", "d2", "d3", "d4", "d5"]
+            .iter()
+            .map(|id| ids(&[id]))
+            .collect();
+        assert_eq!(tighter.parts["q"], alone);
+        assert!(dir.join(part_file("q", 4, 5)).exists());
+        // 같은 폴더에 다시 쓰면 그 질의의 다른 꼴은 지운다.
+        write_with(0);
+        assert!(dir.join("q.md").exists());
+        let left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains(".part-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        write_with(limit);
+        assert!(!dir.join("q.md").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn part_files_sort_in_order_and_do_not_shadow_queries() {
+        assert_eq!(part_file("p1", 0, 3), "p1.part-01.md");
+        assert_eq!(part_file("p1", 8, 120), "p1.part-009.md");
+        let names: Vec<String> = (0..12).map(|i| part_file("p1", i, 12)).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(sorted, names);
+        assert!(is_part_file("p1.part-01.md", "p1"));
+        assert!(!is_part_file("p1.part-.md", "p1") && !is_part_file("p1.md", "p1"));
+        assert!(!is_part_file("p10.part-01.md", "p1"));
+        // 조각 이름이 다른 질의의 묶음 이름과 같으면 멈춘다.
+        let dir = std::env::temp_dir().join(format!("hapax-pool-shadow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let text = "x".repeat(200);
+        let docs = HashMap::from([
+            (
+                "a".to_owned(),
+                Doc {
+                    path: "a.md",
+                    text: &text,
+                },
+            ),
+            (
+                "b".to_owned(),
+                Doc {
+                    path: "b.md",
+                    text: &text,
+                },
+            ),
+        ]);
+        let pool = BTreeMap::from([
+            ("q".to_owned(), vec!["a".to_owned(), "b".to_owned()]),
+            ("q.part-01".to_owned(), vec!["a".to_owned()]),
+        ]);
+        let topics = [
+            ("q".to_owned(), "x".to_owned()),
+            ("q.part-01".to_owned(), "x".to_owned()),
+        ];
+        let error = write(
+            &dir,
+            &pool,
+            &topics,
+            &HashMap::new(),
+            &docs,
+            1000,
+            Excerpt::V2,
+            300,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("묶음 이름과 같다"), "{error}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1063,6 +1479,17 @@ mod tests {
         also["needs_sha256"] = serde_json::Value::Null;
         assert!(like_mismatches(&no_needs, &also).unwrap().is_empty());
         // 그 칸을 남기기 전의 pool.json 은 견줄 수 없다.
+        // 나누기 한도는 한쪽에만 있으면 0 으로 본다.
+        let mut split = same.clone();
+        split["max_packet_chars"] = 150_000.into();
+        let found = like_mismatches(&first, &split).unwrap();
+        assert_eq!(found, ["max_packet_chars: 앞 0 · 지금 150000"]);
+        let found = like_mismatches(&split, &same).unwrap();
+        assert_eq!(found, ["max_packet_chars: 앞 150000 · 지금 0"]);
+        assert!(like_mismatches(&split, &split).unwrap().is_empty());
+        let mut zero = same.clone();
+        zero["max_packet_chars"] = 0.into();
+        assert!(like_mismatches(&first, &zero).unwrap().is_empty());
         let old = serde_json::json!({"snapshot": "s1", "seed": 7, "max_chars": 20000});
         let error = like_mismatches(&old, &same).unwrap_err().to_string();
         assert!(error.contains("excerpt 칸이 없다"), "{error}");
