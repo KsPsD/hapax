@@ -35,9 +35,17 @@
 //! hapax-bench ab-score --runs ab/runs --export ~/.cache/hapax/ab/export --qrels all.qrels --out ab/score
 //! hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv
 //! ```
+//!
+//! `hapax` CLI 측정(새 프로세스 1회 왕복·재색인, 집계만 출력):
+//!
+//! ```sh
+//! hapax-bench cli-latency --bin target/release/hapax --corpus notes --arm ws --topics topics.tsv \
+//!   --raw ~/.cache/hapax/w2-cli/notes-ws.jsonl
+//! ```
 
 mod ab;
 mod baseline;
+mod cli_latency;
 mod engine;
 mod judge;
 mod miracl;
@@ -362,6 +370,38 @@ enum Command {
         /// 출력 폴더(비공개)
         #[arg(long)]
         out: PathBuf,
+    },
+    /// `hapax` CLI 를 새 프로세스로 띄워 재색인 시간·1회 왕복 지연(단계별 p50·p95)·auto 재색인 왕복을 잰다.
+    /// 화면에는 집계만 낸다. 말뭉치 설정·캐시는 `hapax` 의 규칙을 따른다
+    CliLatency {
+        /// `hapax` 바이너리
+        #[arg(long)]
+        bin: PathBuf,
+        /// 말뭉치 이름
+        #[arg(long)]
+        corpus: String,
+        #[arg(long, value_enum)]
+        arm: Arm,
+        /// 질의 TSV(qid \t 질의)
+        #[arg(long)]
+        topics: PathBuf,
+        /// 재지 않고 먼저 한 바퀴 도는 횟수(페이지 캐시 데우기)
+        #[arg(long, default_value_t = 1)]
+        warmup: usize,
+        /// 질의 전체를 재는 바퀴 수
+        #[arg(long, default_value_t = 3)]
+        passes: usize,
+        /// `hapax index` 를 돌리는 횟수
+        #[arg(long, default_value_t = 3)]
+        index_runs: usize,
+        /// manifest 의 후보 하나를 낡게 하고 auto 로 검색하는 횟수
+        #[arg(long, default_value_t = 1)]
+        refresh_trials: usize,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// 표본 원자료 JSONL(비공개 위치)
+        #[arg(long)]
+        raw: Option<PathBuf>,
     },
 }
 
@@ -1050,6 +1090,41 @@ fn main() -> Result<()> {
                 "{}",
                 serde_json::json!({ "pool": stats, "snapshot": notes.fingerprint })
             );
+        }
+        Command::CliLatency {
+            bin,
+            corpus,
+            arm,
+            topics,
+            warmup,
+            passes,
+            index_runs,
+            refresh_trials,
+            threads,
+            raw,
+        } => {
+            if let Some(raw) = &raw {
+                ensure_private(raw)?;
+            }
+            let manifest = cache
+                .join("corpora")
+                .join(&corpus)
+                .join(format!("manifest-{}.json", arm.name()));
+            let options = cli_latency::Options {
+                bin: &bin,
+                corpus: &corpus,
+                arm: arm.name(),
+                topics: pool::read_unique_pairs(&topics)?,
+                warmup,
+                passes,
+                index_runs,
+                refresh_trials,
+                threads,
+                manifest,
+                raw: raw.as_deref(),
+            };
+            let summary = cli_latency::run(&options)?;
+            println!("{}", serde_json::to_string(&summary)?);
         }
     }
     Ok(())

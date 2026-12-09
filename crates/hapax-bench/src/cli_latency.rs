@@ -1,0 +1,390 @@
+//! `hapax` CLI 를 새 프로세스로 띄워 재색인 시간·1회 왕복 지연·auto 재색인 왕복을 잰다.
+//!
+//! - 재색인: `hapax index --json` 을 `index_runs` 번 돌려 단계(걷기·읽기·분석·쓰기)마다 중앙값·범위를 낸다.
+//! - 1회 왕복("cold" = 새 프로세스, 페이지 캐시는 데운 상태): 질의마다 `hapax search --json --timings
+//!   --refresh never` 를 띄워 spawn 부터 종료까지의 벽시계와 프로세스 안 단계 시간을 잰다. `never` 는 신선도
+//!   확인(걷기·stat 대조)을 `auto` 와 똑같이 하되 낡았어도 재색인하지 않는다. 측정 중 말뭉치가 바뀌면 그 표본은
+//!   `stale` 로 세어 따로 보인다.
+//! - auto 재색인 왕복: manifest 의 후보 하나의 mtime 을 1 ns 옮겨 "파일 하나가 바뀐" 상태를 만들고(원본 노트는
+//!   건드리지 않는다) `hapax search --json --timings`(auto)를 띄운다. 재색인은 전체 재색인이라 어느 파일이
+//!   바뀌었는지와 비용이 무관하다.
+//!
+//! 출력은 집계 수치만이다. 질의 글·경로·snippet 은 화면에 내지 않는다. 표본 원자료(qid·시간)는 `raw` 에만 쓴다.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail, ensure};
+use hapax_eval::stats::quantile_sorted;
+use serde::Serialize;
+use serde_json::Value;
+
+pub struct Options<'a> {
+    pub bin: &'a Path,
+    pub corpus: &'a str,
+    pub arm: &'a str,
+    /// (qid, 질의)
+    pub topics: Vec<(String, String)>,
+    pub warmup: usize,
+    pub passes: usize,
+    pub index_runs: usize,
+    pub refresh_trials: usize,
+    pub threads: usize,
+    /// `<캐시>/corpora/<이름>/manifest-<arm>.json`
+    pub manifest: PathBuf,
+    /// 표본 원자료(JSONL, 비공개 위치)
+    pub raw: Option<&'a Path>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Spread {
+    pub median: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Percentiles {
+    pub p50: f64,
+    pub p95: f64,
+    pub max: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Summary {
+    pub corpus: String,
+    pub arm: String,
+    pub files: usize,
+    pub docs: u64,
+    /// 걸어 본 `.md` 후보 바이트 합 / 색인된 문서 바이트 합
+    pub corpus_bytes: u64,
+    pub indexed_bytes: u64,
+    pub index_bytes: u64,
+    pub manifest_bytes: u64,
+    /// 단계별 재색인 시간(ms)과 `hapax index` 프로세스 벽시계
+    pub index: BTreeMap<String, Spread>,
+    pub latency: Latency,
+    pub refresh: Vec<RefreshSample>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Latency {
+    pub samples: usize,
+    /// spawn → 종료 벽시계(ms)
+    pub wall: Percentiles,
+    /// 프로세스 안 단계(ms)
+    pub stages: BTreeMap<String, Percentiles>,
+    /// 측정 중 말뭉치가 바뀌어 `stale` 이 붙은 표본 수
+    pub stale_samples: usize,
+    pub truncated_samples: usize,
+    pub mean_hits: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RefreshSample {
+    pub wall_ms: f64,
+    pub refreshed: bool,
+    pub stages: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct RawSample<'a> {
+    kind: &'a str,
+    corpus: &'a str,
+    arm: &'a str,
+    pass: usize,
+    qid: &'a str,
+    wall_ms: f64,
+    took_ms: f64,
+    hits: usize,
+    stale: bool,
+    truncated: bool,
+    refreshed: bool,
+    stages: &'a BTreeMap<String, f64>,
+}
+
+fn percentiles(values: &[f64]) -> Percentiles {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    Percentiles {
+        p50: quantile_sorted(&sorted, 0.5),
+        p95: quantile_sorted(&sorted, 0.95),
+        max: sorted.last().copied().unwrap_or(f64::NAN),
+    }
+}
+
+fn spread(values: &[f64]) -> Spread {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    Spread {
+        median: quantile_sorted(&sorted, 0.5),
+        min: sorted.first().copied().unwrap_or(f64::NAN),
+        max: sorted.last().copied().unwrap_or(f64::NAN),
+    }
+}
+
+/// 띄우고 기다린다. 실패하면 종료 코드만 보인다(stderr 에는 질의 글이나 경로가 있을 수 있다).
+fn spawn(bin: &Path, args: &[&str], what: &str) -> Result<(Output, f64)> {
+    let start = Instant::now();
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .with_context(|| format!("{} 를 띄우지 못했다", bin.display()))?;
+    let wall = start.elapsed().as_secs_f64() * 1e3;
+    if !out.status.success() {
+        bail!("{what} 가 실패했다(종료 코드 {:?})", out.status.code());
+    }
+    Ok((out, wall))
+}
+
+/// stderr 의 `hapax-timings {...}` 줄에서 단계 시간을 읽는다.
+fn stages(stderr: &[u8]) -> Result<BTreeMap<String, f64>> {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("hapax-timings "))
+        .context("--timings 줄이 없다")?;
+    let value: Value = serde_json::from_str(line)?;
+    let mut out = BTreeMap::new();
+    for stage in value["stages"].as_array().context("stages 가 없다")? {
+        let name = stage["name"].as_str().context("단계 이름")?.to_owned();
+        let ms = stage["ms"].as_f64().context("단계 시간")?;
+        *out.entry(name).or_insert(0.0) += ms;
+    }
+    out.insert(
+        "total".to_owned(),
+        value["total_ms"].as_f64().context("total_ms")?,
+    );
+    Ok(out)
+}
+
+fn search_args<'a>(options: &'a Options<'a>, query: &'a str, refresh: &'a str) -> Vec<&'a str> {
+    vec![
+        "search",
+        query,
+        "--corpus",
+        options.corpus,
+        "--arm",
+        options.arm,
+        "--json",
+        "--timings",
+        "--refresh",
+        refresh,
+    ]
+}
+
+pub fn run(options: &Options<'_>) -> Result<Summary> {
+    ensure!(!options.topics.is_empty(), "질의가 없다");
+    let threads = options.threads.to_string();
+    let mut raw_out = match options.raw {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            Some(std::io::BufWriter::new(fs::File::create(path)?))
+        }
+        None => None,
+    };
+
+    // 1. 재색인
+    let mut index_stages: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut last_report = Value::Null;
+    for _ in 0..options.index_runs.max(1) {
+        let (out, wall) = spawn(
+            options.bin,
+            &[
+                "index",
+                "--corpus",
+                options.corpus,
+                "--arm",
+                options.arm,
+                "--threads",
+                &threads,
+                "--json",
+            ],
+            "hapax index",
+        )?;
+        let report: Value = serde_json::from_slice(&out.stdout)?;
+        for key in ["walk_ms", "read_ms", "analyze_ms", "write_ms", "total_ms"] {
+            index_stages
+                .entry(key.to_owned())
+                .or_default()
+                .push(report[key].as_f64().context(key)?);
+        }
+        index_stages
+            .entry("process_wall_ms".to_owned())
+            .or_default()
+            .push(wall);
+        last_report = report;
+    }
+    let manifest: Value = serde_json::from_slice(&fs::read(&options.manifest)?)?;
+    let files = manifest["files"].as_array().context("manifest files")?;
+    let corpus_bytes = files.iter().filter_map(|f| f["size"].as_u64()).sum();
+    let indexed_bytes = files
+        .iter()
+        .filter(|f| !f["doc"].is_null())
+        .filter_map(|f| f["size"].as_u64())
+        .sum();
+
+    // 2. 1회 왕복(변경 없음)
+    for _ in 0..options.warmup {
+        for (_, query) in &options.topics {
+            spawn(
+                options.bin,
+                &search_args(options, query, "never"),
+                "예열 검색",
+            )?;
+        }
+    }
+    let mut walls = Vec::new();
+    let mut by_stage: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let (mut stale_samples, mut truncated_samples, mut hits_total) = (0usize, 0usize, 0usize);
+    for pass in 0..options.passes {
+        for (qid, query) in &options.topics {
+            let (out, wall) = spawn(
+                options.bin,
+                &search_args(options, query, "never"),
+                &format!("검색 {qid}"),
+            )?;
+            let response: Value = serde_json::from_slice(&out.stdout)?;
+            let timing = stages(&out.stderr)?;
+            let hits = response["hits"].as_array().map_or(0, Vec::len);
+            let stale = !response["stale"].is_null();
+            let truncated = response["truncated"] == true;
+            stale_samples += usize::from(stale);
+            truncated_samples += usize::from(truncated);
+            hits_total += hits;
+            walls.push(wall);
+            for (name, ms) in &timing {
+                by_stage.entry(name.clone()).or_default().push(*ms);
+            }
+            if let Some(raw) = raw_out.as_mut() {
+                serde_json::to_writer(
+                    &mut *raw,
+                    &RawSample {
+                        kind: "search",
+                        corpus: options.corpus,
+                        arm: options.arm,
+                        pass,
+                        qid,
+                        wall_ms: wall,
+                        took_ms: response["took_ms"].as_f64().unwrap_or(f64::NAN),
+                        hits,
+                        stale,
+                        truncated,
+                        refreshed: response["refreshed"] == true,
+                        stages: &timing,
+                    },
+                )?;
+                raw.write_all(b"\n")?;
+            }
+        }
+    }
+
+    // 3. 파일 하나가 바뀐 뒤 auto 재색인 왕복
+    let mut refresh = Vec::new();
+    for trial in 0..options.refresh_trials {
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&options.manifest)?)?;
+        let entry = manifest["files"]
+            .get_mut(trial % files.len().max(1))
+            .context("manifest 에 후보가 없다")?;
+        let mtime = entry["mtime_ns"].as_i64().context("mtime_ns")?;
+        entry["mtime_ns"] = Value::from(mtime + 1);
+        fs::write(&options.manifest, serde_json::to_vec(&manifest)?)?;
+        let (qid, query) = &options.topics[trial % options.topics.len()];
+        let (out, wall) = spawn(
+            options.bin,
+            &search_args(options, query, "auto"),
+            &format!("auto 검색 {qid}"),
+        )?;
+        let response: Value = serde_json::from_slice(&out.stdout)?;
+        let timing = stages(&out.stderr)?;
+        let refreshed = response["refreshed"] == true;
+        if let Some(raw) = raw_out.as_mut() {
+            serde_json::to_writer(
+                &mut *raw,
+                &RawSample {
+                    kind: "refresh",
+                    corpus: options.corpus,
+                    arm: options.arm,
+                    pass: trial,
+                    qid,
+                    wall_ms: wall,
+                    took_ms: response["took_ms"].as_f64().unwrap_or(f64::NAN),
+                    hits: response["hits"].as_array().map_or(0, Vec::len),
+                    stale: !response["stale"].is_null(),
+                    truncated: response["truncated"] == true,
+                    refreshed,
+                    stages: &timing,
+                },
+            )?;
+            raw.write_all(b"\n")?;
+        }
+        refresh.push(RefreshSample {
+            wall_ms: wall,
+            refreshed,
+            stages: timing,
+        });
+    }
+    if let Some(raw) = raw_out {
+        raw.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    }
+
+    let samples = walls.len();
+    Ok(Summary {
+        corpus: options.corpus.to_owned(),
+        arm: options.arm.to_owned(),
+        files: files.len(),
+        docs: last_report["docs"].as_u64().unwrap_or(0),
+        corpus_bytes,
+        indexed_bytes,
+        index_bytes: last_report["index_bytes"].as_u64().unwrap_or(0),
+        manifest_bytes: last_report["manifest_bytes"].as_u64().unwrap_or(0),
+        index: index_stages
+            .iter()
+            .map(|(k, v)| (k.clone(), spread(v)))
+            .collect(),
+        latency: Latency {
+            samples,
+            wall: percentiles(&walls),
+            stages: by_stage
+                .iter()
+                .map(|(k, v)| (k.clone(), percentiles(v)))
+                .collect(),
+            stale_samples,
+            truncated_samples,
+            mean_hits: hits_total as f64 / samples.max(1) as f64,
+        },
+        refresh,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stages_are_read_from_the_timings_line() {
+        let stderr = b"hapax: something\nhapax-timings {\"total_ms\":12.5,\"stages\":[{\"name\":\"walk\",\"ms\":3.0},{\"name\":\"open\",\"ms\":4.5}]}\n";
+        let got = stages(stderr).unwrap();
+        assert_eq!(got["walk"], 3.0);
+        assert_eq!(got["open"], 4.5);
+        assert_eq!(got["total"], 12.5);
+        assert!(stages(b"no timings").is_err());
+    }
+
+    #[test]
+    fn percentiles_use_linear_interpolation() {
+        let values: Vec<f64> = (1..=20).map(f64::from).collect();
+        let p = percentiles(&values);
+        assert_eq!(p.p50, 10.5);
+        assert!((p.p95 - 19.05).abs() < 1e-12);
+        assert_eq!(p.max, 20.0);
+        let s = spread(&[3.0, 1.0, 2.0]);
+        assert_eq!((s.median, s.min, s.max), (2.0, 1.0, 3.0));
+    }
+}
