@@ -10,15 +10,14 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use hapax_cli::manifest::scan;
-use hapax_cli::output::Response;
 use hapax_cli::paths::Corpus;
-use hapax_cli::query::{self, MAX_K};
+use hapax_cli::query::{DEFAULT_K, MAX_K};
+use hapax_cli::run as request;
 use hapax_cli::store::{self, Refresh};
 use hapax_cli::timing::Timings;
 use hapax_core::analysis::{Analyzer, Arm, hex};
-use hapax_core::corpus::Filter;
 use hapax_core::search::Bm25;
 
 #[derive(Parser)]
@@ -32,6 +31,22 @@ struct Cli {
     command: Command,
 }
 
+/// 어디를 어떻게 찾는가.
+#[derive(Args)]
+struct Retrieval {
+    /// 말뭉치 이름(`<설정 폴더>/corpora/<이름>.json`)
+    #[arg(long)]
+    corpus: String,
+    #[arg(long, value_enum, default_value_t = Arm::Ws)]
+    arm: Arm,
+    #[arg(long, default_value_t = 0.9)]
+    k1: f64,
+    #[arg(long, default_value_t = 0.4)]
+    b: f64,
+    #[arg(long, value_enum, default_value_t = Refresh::Auto)]
+    refresh: Refresh,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// 검색한다. 색인이 낡았으면 기본(`--refresh auto`)으로 다시 만든 뒤 검색한다.
@@ -39,24 +54,15 @@ enum Command {
         /// 질의(여러 낱말이면 공백으로 잇는다)
         #[arg(required = true, num_args = 1..)]
         query: Vec<String>,
-        /// 말뭉치 이름(`<설정 폴더>/corpora/<이름>.json`)
-        #[arg(long)]
-        corpus: String,
+        #[command(flatten)]
+        retrieval: Retrieval,
         /// 한 줄 JSON 으로 낸다(64 KiB 이하)
         #[arg(long)]
         json: bool,
         /// hit 수(1–50)
-        #[arg(short = 'k', long = "k", default_value_t = 20,
+        #[arg(short = 'k', long = "k", default_value_t = DEFAULT_K as u32,
               value_parser = clap::value_parser!(u32).range(1..=MAX_K as i64))]
         k: u32,
-        #[arg(long, value_enum, default_value_t = Arm::Ws)]
-        arm: Arm,
-        #[arg(long, default_value_t = 0.9)]
-        k1: f64,
-        #[arg(long, default_value_t = 0.4)]
-        b: f64,
-        #[arg(long, value_enum, default_value_t = Refresh::Auto)]
-        refresh: Refresh,
         /// hit 마다 질의 단어별 점수(df·idf·tf·몫)를 낸다
         #[arg(long)]
         explain: bool,
@@ -107,97 +113,34 @@ fn run() -> Result<()> {
     match cli.command {
         Command::Search {
             query,
-            corpus,
+            retrieval,
             json,
             k,
-            arm,
-            k1,
-            b,
-            refresh,
             explain,
             threads,
             timings: print_timings,
         } => {
             let query = query.join(" ");
-            let params = Bm25::new(k1, b)?;
-            let corpus = Corpus::load(&corpus)?;
+            let params = Bm25::new(retrieval.k1, retrieval.b)?;
+            let corpus = Corpus::load(&retrieval.corpus)?;
             timings.mark("config");
-            let (analyzer, fingerprint) = analyzer(arm)?;
+            let (analyzer, fingerprint) = analyzer(retrieval.arm)?;
             timings.mark("analyzer");
-            // 잘못된 질의가 재색인을 일으키지 않게 신선도 확인보다 먼저 검사한다.
-            query::terms(&analyzer, &query)?;
-            let prepared = store::prepare(
+            let options = request::Options {
+                k: k as usize,
+                params,
+                refresh: retrieval.refresh,
+                threads,
+                explain,
+            };
+            let request::Outcome { response, report } = request::search(
                 &corpus,
                 &analyzer,
                 &fingerprint,
-                refresh,
-                threads,
+                &query,
+                options,
                 &mut timings,
             )?;
-            if let Some((before, report)) = &prepared.refreshed {
-                let how = match report.refresh_kind {
-                    store::RefreshKind::Merge => format!("병합, 분석 {}", report.analyzed),
-                    _ => "전체".to_owned(),
-                };
-                eprintln!(
-                    "hapax: {} {} 색인을 다시 만들었다({}) — {how} · 문서 {} · {:.0} ms",
-                    corpus.name,
-                    arm.name(),
-                    before.describe(),
-                    report.docs,
-                    report.total_ms
-                );
-            }
-            if let Some(n) = prepared.touched {
-                eprintln!(
-                    "hapax: {} {} — 파일 {n}개의 크기·mtime 만 바뀌고 내용은 그대로다. {}",
-                    corpus.name,
-                    arm.name(),
-                    match refresh {
-                        Refresh::Auto => "manifest 만 고쳤다(재색인 없음)",
-                        Refresh::Never => {
-                            "최신으로 본다. never 는 manifest 를 고치지 않아 이 파일들을 질의마다 다시 읽는다 — `--refresh auto` 질의나 `hapax index` 한 번이면 정리된다"
-                        }
-                    }
-                );
-            }
-            let found = query::search(
-                &prepared.index,
-                &prepared.manifest.manifest,
-                &Filter::new(&corpus.config),
-                &analyzer,
-                query::Request {
-                    query: &query,
-                    k: k as usize,
-                    params,
-                    explain,
-                },
-                &mut timings,
-            )?;
-            if found.stale_same_stat > 0 {
-                eprintln!(
-                    "hapax: hit {}개는 색인 뒤 내용이 바뀌었는데(stale) 크기·mtime 은 색인 때와 같다. 질의마다 하는 확인은 크기·mtime 만 보므로 auto 재색인으로는 고쳐지지 않는다 — `hapax index --corpus {} --arm {}` 가 모든 파일을 읽어 고친다",
-                    found.stale_same_stat,
-                    corpus.name,
-                    arm.name()
-                );
-            }
-            let response = Response {
-                corpus: corpus.name.clone(),
-                snapshot: prepared.manifest.snapshot().to_owned(),
-                arm: arm.name(),
-                k1,
-                b,
-                query,
-                refreshed: prepared.refreshed.is_some(),
-                refresh_kind: prepared.refresh_kind,
-                index_stale: prepared.stale,
-                took_ms: timings.elapsed_ms(),
-                truncated: false,
-                explain_dropped: false,
-                filtered: found.filtered,
-                hits: found.hits,
-            };
             let text = if json {
                 response.to_json_line()?
             } else {
@@ -209,10 +152,9 @@ fn run() -> Result<()> {
             timings.mark("output");
             if print_timings {
                 // 재색인했으면 그 단계(걷기·읽기·열기·분석·병합·쓰기)도 싣는다.
-                let mut report = serde_json::to_value(timings.report())?;
-                report["refresh"] =
-                    serde_json::to_value(prepared.refreshed.as_ref().map(|(_, r)| r))?;
-                eprintln!("hapax-timings {report}");
+                let mut value = serde_json::to_value(timings.report())?;
+                value["refresh"] = serde_json::to_value(&report)?;
+                eprintln!("hapax-timings {value}");
             }
         }
         Command::Index {
