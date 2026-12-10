@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -105,13 +105,17 @@ impl Fixture {
     }
 
     fn server(&self, extra: &[&str]) -> Server {
+        self.server_with_stderr(extra, Stdio::null())
+    }
+
+    fn server_with_stderr(&self, extra: &[&str], stderr: Stdio) -> Server {
         let mut args = vec!["mcp", "--corpus", "t"];
         args.extend_from_slice(extra);
         let mut child = self
             .command(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .unwrap();
         let stdin = child.stdin.take();
@@ -261,6 +265,7 @@ fn handshake_lists_exactly_one_search_tool_and_ends_on_eof() {
                 "required": ["query"],
                 "additionalProperties": false,
             },
+            "_meta": {"anthropic/maxResultSizeChars": 200000, "anthropic/alwaysLoad": true},
         }]})
     );
     assert!(server.close().success());
@@ -367,6 +372,18 @@ fn bad_calls_are_errors_and_the_server_keeps_going() {
         assert!(is_error, "{arguments}: {text}");
         assert!(text.contains(reason), "{arguments}: {text}");
     }
+    // 모르는 인자 이름은 64자까지만 되돌린다.
+    for (name, echoed) in [
+        ("가".repeat(64), format!("\"{}\"", "가".repeat(64))),
+        ("가".repeat(100_000), format!("\"{}…\"", "가".repeat(64))),
+    ] {
+        let mut arguments = json!({"query": "글"});
+        arguments[name.as_str()] = json!(1);
+        let (text, is_error) = server.call(arguments);
+        assert!(is_error);
+        assert!(text.contains(&echoed), "{text}");
+        assert!(text.len() < 400, "{}", text.len());
+    }
     // 잘못된 질의는 색인을 만들지 않는다.
     assert!(!f.dir.join("cache/hapax/corpora/t/index-ws.idx").exists());
 
@@ -415,6 +432,92 @@ fn a_failed_search_is_a_tool_error_and_later_calls_work() {
 }
 
 #[test]
+fn a_string_id_comes_back_as_the_same_string() {
+    let f = Fixture::new();
+    let mut server = f.server(&[]);
+    server.send(&json!({"jsonrpc": "2.0", "id": "요청-7", "method": "ping"}));
+    assert_eq!(server.receive()["id"], json!("요청-7"));
+    assert!(server.close().success());
+}
+
+/// JavaScript 의 `JSON.stringify` 는 짝 없는 surrogate 를 escape 로 내보낸다. id 를 잃지 않고 답해야 한다.
+#[test]
+fn a_lone_surrogate_escape_is_still_answered_with_its_id() {
+    let f = Fixture::new();
+    f.write("a.md", "찾을 글\n");
+    let mut server = f.server(&[]);
+    server.initialize();
+    server.send_raw(br#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"search","arguments":{"query":"a\ud800"}}}"#);
+    let response = server.receive();
+    assert_eq!(response["id"], 6, "{response}");
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    // 바꿔도 JSON 이 아니면 전처럼 id 없는 parse 오류다.
+    server.send_raw(br#"{"id":6,"query":"\ud800""#);
+    let response = server.receive();
+    assert_eq!(response["error"]["code"], -32700, "{response}");
+    assert_eq!(response["id"], Value::Null, "{response}");
+    assert!(server.close().success());
+}
+
+/// 재색인·touch·stale 안내가 나는 호출에서도 stdout 에는 JSON-RPC 줄만 있다([`Server::receive`] 가 줄마다 보고,
+/// [`Server::close`] 가 남은 줄이 없는지 본다). 안내가 실제로 났는지는 stderr 로 확인한다.
+#[test]
+fn notices_never_reach_stdout() {
+    let f = Fixture::new();
+    f.write("a.md", "공통낱말 첫째\n");
+    f.write("b.md", "공통낱말 둘째\n");
+    let log = f.dir.join("stderr.log");
+    let mut server = f.server_with_stderr(&[], fs::File::create(&log).unwrap().into());
+    server.initialize();
+    server.ok(json!({"query": "공통낱말"}));
+
+    let set_modified = |relative: &str, time: SystemTime| {
+        fs::File::options()
+            .write(true)
+            .open(f.root.join(relative))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+    let modified = |relative: &str| {
+        fs::metadata(f.root.join(relative))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    // touch.
+    set_modified("a.md", modified("a.md") + Duration::from_secs(5));
+    server.ok(json!({"query": "공통낱말"}));
+    // 크기·mtime 은 그대로 두고 내용만 바꾼다.
+    let time = modified("b.md");
+    f.write("b.md", "공통낱말 셋째\n");
+    set_modified("b.md", time);
+    server.ok(json!({"query": "공통낱말"}));
+    assert!(server.close().success());
+
+    let log = fs::read_to_string(log).unwrap();
+    for notice in ["색인을 다시 만들었다", "내용은 그대로다", "(stale)"] {
+        assert!(log.contains(notice), "{notice}: {log}");
+    }
+}
+
+/// stderr 를 읽는 쪽이 닫혀도 안내·오류 기록을 버릴 뿐 답은 그대로다.
+#[test]
+fn a_closed_stderr_does_not_break_the_server() {
+    let f = Fixture::new();
+    f.write("a.md", "찾을 글\n");
+    let mut server = f.server_with_stderr(&[], Stdio::piped());
+    drop(server.child.stderr.take());
+    server.initialize();
+    // 첫 호출은 색인을 만들며 안내를 쓴다.
+    assert!(server.ok(json!({"query": "글"})).contains("a.md"));
+    // 실패한 호출은 이유를 stderr 에도 쓴다.
+    assert!(server.call(json!({"query": ""})).1);
+    assert!(server.ok(json!({"query": "글"})).contains("a.md"));
+    assert!(server.close().success());
+}
+
+#[test]
 fn a_bad_launch_fails_before_serving() {
     let f = Fixture::new();
     for (args, code) in [
@@ -439,4 +542,6 @@ fn the_readmes_quote_the_tool_description() {
     }
     let readme = include_str!("../README.md");
     assert!(readme.contains(QUERY_DESCRIPTION) && readme.contains(K_DESCRIPTION));
+    assert!(readme.contains("`anthropic/maxResultSizeChars`: `200000`"));
+    assert!(readme.contains("`anthropic/alwaysLoad`: `true`"));
 }

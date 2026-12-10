@@ -11,6 +11,15 @@
 //! - [`run`]: 검색 요청 한 번(신선도 확인·재색인·검색·응답). CLI 와 MCP 서버가 같이 부른다.
 //! - [`mcp`]: 검색 도구 하나를 내는 stdio MCP 서버.
 
+/// 안내·경고를 stderr 에 한 줄 쓴다. 글은 `eprintln!` 과 같고, 쓰기에 실패하면 버린다(`eprintln!` 은 panic 이다).
+/// 읽는 쪽이 stderr 를 닫아도 검색과 MCP 서버가 계속 돌아야 한다.
+macro_rules! note {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 pub mod guard;
 pub mod manifest;
 pub mod mcp;

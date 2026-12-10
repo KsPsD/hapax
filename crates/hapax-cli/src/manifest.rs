@@ -286,7 +286,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 fn narrowed(path: &Path, mode: u32, result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            eprintln!(
+            note!(
                 "hapax: 경고: {} 의 권한을 {mode:o} 로 좁히지 못했다({e}). 소유자가 다른 캐시는 지원하지 않는다",
                 path.display()
             );

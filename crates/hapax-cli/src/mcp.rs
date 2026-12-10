@@ -7,7 +7,9 @@
 //! 도구 결과 글은 `hapax search` 의 사람용 출력 그대로다. 말뭉치 설정은 호출마다 다시 읽고, 신선도 확인·재색인은
 //! [`crate::run::search`] 를 부른다. 그래서 서버를 띄운 뒤의 설정·파일 변경도 CLI 와 같게 반영된다.
 
+use std::any::Any;
 use std::io::{BufRead, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use anyhow::{Result, anyhow, bail};
 use hapax_core::analysis::Analyzer;
@@ -25,6 +27,17 @@ pub const TOOL_NAME: &str = "search";
 /// 도구 설명. 본실험 사전 등록이 인용하는 글이라 README 에 그대로 싣고 시험이 대조한다.
 pub const TOOL_DESCRIPTION: &str = "이 노트 폴더를 색인한 BM25 검색이다. 상위 k 개 hit 의 점수, 파일 경로, 줄 범위, 헤딩 경로, snippet 을 낸다.";
 const QUERY_DESCRIPTION: &str = "검색할 말";
+/// 도구 항목의 `_meta` `anthropic/maxResultSizeChars`. Claude Code 는 선언이 없으면 50,000자를 넘는 결과를 본문 대신
+/// 파일로 돌린다. `k` 가 크면 넘을 수 있다.
+const MAX_RESULT_SIZE_CHARS: usize = 200_000;
+/// 도구 항목의 `_meta` `anthropic/alwaysLoad`. 선언이 없으면 Claude Code 는 도구를 tool search 뒤로 미뤄, 첫 호출 전에
+/// `ToolSearch` 한 턴이 든다.
+const ALWAYS_LOAD: bool = true;
+/// 모르는 인자 이름을 오류 글에 되돌릴 때의 글자 수 상한.
+const MAX_ECHOED_NAME_CHARS: usize = 64;
+/// 시험에서 이 질의는 검색 중에 panic 한다.
+#[cfg(test)]
+const PANIC_QUERY: &str = "panic-for-test";
 
 /// 지원하는 프로토콜 판(새것부터). 2025-03-26 은 JSON-RPC 배치를 받아야 하는 판이라 넣지 않는다.
 const PROTOCOL_VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
@@ -70,6 +83,10 @@ fn tool() -> Value {
             "required": ["query"],
             "additionalProperties": false,
         },
+        "_meta": {
+            "anthropic/maxResultSizeChars": MAX_RESULT_SIZE_CHARS,
+            "anthropic/alwaysLoad": ALWAYS_LOAD,
+        },
     })
 }
 
@@ -82,7 +99,11 @@ fn arguments(arguments: Option<&Value>) -> Result<(&str, usize)> {
         bail!("arguments 는 객체여야 한다");
     };
     if let Some(unknown) = arguments.keys().find(|k| *k != "query" && *k != "k") {
-        bail!("모르는 인자 {unknown:?} 다(query, k 만 받는다)");
+        let mut name: String = unknown.chars().take(MAX_ECHOED_NAME_CHARS).collect();
+        if name.len() < unknown.len() {
+            name.push('…');
+        }
+        bail!("모르는 인자 {name:?} 다(query, k 만 받는다)");
     }
     let query = arguments
         .get("query")
@@ -97,6 +118,54 @@ fn arguments(arguments: Option<&Value>) -> Result<(&str, usize)> {
             .ok_or_else(|| anyhow!("k 는 1 이상 {MAX_K} 이하의 정수다(받은 값 {value})"))?,
     };
     Ok((query, k))
+}
+
+/// 짝 없는 surrogate escape(`\ud800`–`\udfff`)를 `\ufffd` 로 바꾼 줄. 바꿀 것이 없으면 `None`.
+/// JavaScript 의 `JSON.stringify` 는 이런 escape 를 내보내는데 Rust 문자열에는 담을 수 없다.
+fn replace_lone_surrogates(line: &[u8]) -> Option<Vec<u8>> {
+    /// `at` 에서 시작하는 `\uXXXX` 의 값.
+    fn escape(line: &[u8], at: usize) -> Option<u16> {
+        let hex = line.get(at..at + 6)?.strip_prefix(br"\u")?;
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    }
+    let mut out: Option<Vec<u8>> = None;
+    let mut at = 0;
+    while at < line.len() {
+        if line[at] != b'\\' {
+            at += 1;
+            continue;
+        }
+        at += match escape(line, at) {
+            Some(0xd800..=0xdbff) if matches!(escape(line, at + 6), Some(0xdc00..=0xdfff)) => 12,
+            Some(0xd800..=0xdfff) => {
+                out.get_or_insert_with(|| line.to_vec())[at..at + 6].copy_from_slice(br"\ufffd");
+                6
+            }
+            // 다른 escape 는 두 바이트를 건너뛴다. `\\` 뒤의 `u` 를 escape 로 읽지 않는다.
+            _ => 2,
+        };
+    }
+    out
+}
+
+/// JSON 한 줄. 짝 없는 surrogate escape 때문에 못 읽으면 바꿔서 한 번 더 읽는다(id 를 잃지 않게).
+fn parse(line: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(line).or_else(|e| {
+        replace_lone_surrogates(line)
+            .and_then(|line| serde_json::from_slice(&line).ok())
+            .ok_or(e)
+    })
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("(메시지 없음)")
 }
 
 impl Server {
@@ -122,7 +191,7 @@ impl Server {
 
     /// 메시지 하나의 답. 알림과 클라이언트의 응답에는 답이 없다.
     fn handle(&self, line: &[u8]) -> Option<Value> {
-        let message: Value = match serde_json::from_slice(line) {
+        let message = match parse(line) {
             Ok(message) => message,
             Err(e) => {
                 return Some(error(
@@ -180,11 +249,16 @@ impl Server {
                         format!("없는 도구다: {}", name.unwrap_or("(이름 없음)")),
                     ));
                 }
-                let (text, is_error) = match self.search(param("arguments")) {
+                // 검색 중 panic 이 서버를 죽이지 않게 한다. 호출 사이에 남는 것은 읽기만 하는 설정·분석기뿐이다.
+                let found = catch_unwind(AssertUnwindSafe(|| self.search(param("arguments"))))
+                    .unwrap_or_else(|payload| {
+                        Err(anyhow!("panic: {}", panic_message(payload.as_ref())))
+                    });
+                let (text, is_error) = match found {
                     Ok(text) => (text, false),
                     Err(e) => {
                         let reason = format!("검색 실패: {e:#}");
-                        eprintln!("hapax: {reason}");
+                        note!("hapax: {reason}");
                         (reason, true)
                     }
                 };
@@ -196,6 +270,8 @@ impl Server {
 
     fn search(&self, args: Option<&Value>) -> Result<String> {
         let (query, k) = arguments(args)?;
+        #[cfg(test)]
+        assert!(query != PANIC_QUERY, "시험용 panic");
         let mut timings = Timings::new();
         let corpus = Corpus::load(&self.corpus)?;
         let options = run::Options {
@@ -214,5 +290,65 @@ impl Server {
             &mut timings,
         )?;
         Ok(outcome.response.to_human())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hapax_core::analysis::{Analyzer, Arm};
+
+    use super::*;
+
+    #[test]
+    fn only_unpaired_surrogate_escapes_are_replaced() {
+        for (input, replaced) in [
+            (r"a\ud800", Some(r"a\ufffd")),
+            (r"\uDFFF.", Some(r"\ufffd.")),
+            (r"\ud800\ud83d\ude00", Some(r"\ufffd\ud83d\ude00")),
+            (r"\ud800\u0041", Some(r"\ufffd\u0041")),
+            (r"\\\ud800", Some(r"\\\ufffd")),
+            (r"\ud83d\ude00", None),
+            // 역슬래시를 escape 한 것이라 surrogate 가 아니다.
+            (r"\\ud800", None),
+            (r"\ud8", None),
+            (r#"\n\"\"#, None),
+        ] {
+            assert_eq!(
+                replace_lone_surrogates(input.as_bytes()),
+                replaced.map(|r| r.as_bytes().to_vec()),
+                "{input}"
+            );
+        }
+    }
+
+    /// 검색이 panic 해도 도구 오류로 답하고 다음 요청을 받는다.
+    #[test]
+    fn a_panicking_search_is_a_tool_error_and_the_server_keeps_going() {
+        let analyzer = Analyzer::new(Arm::Ws).unwrap();
+        let server = Server {
+            corpus: "none".to_owned(),
+            analysis: String::new(),
+            analyzer,
+            params: Bm25::new(0.9, 0.4).unwrap(),
+            refresh: Refresh::Auto,
+            threads: 1,
+        };
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": TOOL_NAME, "arguments": {"query": PANIC_QUERY}}});
+        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        let input = format!("{call}\n{ping}\n");
+        let mut output = Vec::new();
+        server.serve(input.as_bytes(), &mut output).unwrap();
+        let lines: Vec<Value> = output
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["id"], 1);
+        assert_eq!(lines[0]["result"]["isError"], true);
+        let text = lines[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("panic") && text.contains("시험용"), "{text}");
+        assert_eq!(lines[1]["result"], json!({}));
     }
 }

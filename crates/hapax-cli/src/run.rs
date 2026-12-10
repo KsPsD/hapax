@@ -52,7 +52,7 @@ pub fn search(
             RefreshKind::Merge => format!("병합, 분석 {}", report.analyzed),
             _ => "전체".to_owned(),
         };
-        eprintln!(
+        note!(
             "hapax: {} {} 색인을 다시 만들었다({}) — {how} · 문서 {} · {:.0} ms",
             corpus.name,
             arm.name(),
@@ -62,7 +62,7 @@ pub fn search(
         );
     }
     if let Some(n) = prepared.touched {
-        eprintln!(
+        note!(
             "hapax: {} {} — 파일 {n}개의 크기·mtime 만 바뀌고 내용은 그대로다. {}",
             corpus.name,
             arm.name(),
@@ -88,7 +88,7 @@ pub fn search(
         timings,
     )?;
     if found.stale_same_stat > 0 {
-        eprintln!(
+        note!(
             "hapax: hit {}개는 색인 뒤 내용이 바뀌었는데(stale) 크기·mtime 은 색인 때와 같다. 질의마다 하는 확인은 크기·mtime 만 보므로 auto 재색인으로는 고쳐지지 않는다 — `hapax index --corpus {} --arm {}` 가 모든 파일을 읽어 고친다",
             found.stale_same_stat,
             corpus.name,

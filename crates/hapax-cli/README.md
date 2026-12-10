@@ -72,6 +72,11 @@ claude mcp add hapax -- /path/to/hapax mcp --corpus notes
 | 인자 `query` (문자열, 필수) | 검색할 말 |
 | 인자 `k` (정수, 선택) | 받을 hit 수(1–50, 기본 20) |
 
+도구 항목의 `_meta` 에는 Claude Code 가 읽는 값 둘을 넣는다.
+
+- `anthropic/maxResultSizeChars`: `200000` — 선언이 없으면 50,000자를 넘는 결과를 본문 대신 파일로 돌린다. `k` 가 크면 넘을 수 있다.
+- `anthropic/alwaysLoad`: `true` — 선언이 없으면 도구가 tool search 뒤로 미뤄져, 첫 호출 전에 `ToolSearch` 한 턴이 든다.
+
 - 결과 글은 같은 선택지의 `hapax search` 사람용 출력과 바이트까지 같다(제어·서식 문자 가리기, 비밀 줄, `--refresh never` 의 경고 줄 포함). `--json`·`--explain` 꼴은 없다.
 - 호출마다 말뭉치 설정을 다시 읽고 [신선도](#신선도) 규칙을 `search` 와 같은 코드로 건다. 재색인·stale 안내는 stderr 에 쓰고 stdout 에는 프로토콜만 쓴다.
 - 검색 실패(빈 질의, 잘못된 인자, 범위 밖 `k`, 설정·색인 오류)는 `isError: true` 인 도구 결과이고 글에 이유가 있다. 서버는 계속 돈다. 없는 도구는 JSON-RPC 오류 `-32602`, 모르는 메서드는 `-32601` 이다.
