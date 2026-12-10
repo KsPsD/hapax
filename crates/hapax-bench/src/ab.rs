@@ -1,27 +1,37 @@
-//! 에이전트 과제 A/B(결정 009, W2 사전 등록) — Claude Code 에이전트가 노트 사본 트리에서 정보 요구에 맞는
-//! 노트를 찾게 하고, 도구 조건에 따른 차이를 잰다. A 는 Read·Grep·Glob, B 는 A 에 Bash 로 `vault-search` 하나를 더한다.
+//! 에이전트 과제 A/B(결정 009·021) — Claude Code 에이전트가 노트 사본 트리에서 정보 요구에 맞는 노트를 찾게 하고,
+//! 도구 조건에 따른 차이를 잰다. 조건은 셋이다([`Tools`]).
+//! - `a`: Read·Grep·Glob.
+//! - `b-mcp`(본실험 B, 결정 021): A + `hapax mcp` 의 `search` 도구 하나(`mcp__hapax__search`). 서버는 출력 폴더에 복사한
+//!   `hapax` 바이너리가 실행 전용 설정·캐시 폴더로 내보낸 트리를 색인한 것을 쓴다([`crate::ab_mcp`]).
+//! - `b-bash`(W2 파일럿 B): A + Bash 로 `vault-search` 하나. 파일럿을 다시 돌릴 수 있게 남겼다. 옛 기록의 `b` 가 이것이다.
 //!
 //! - [`run`]: (과제, 반복, 조건)을 고정 시드로 섞어 한 번씩 돌린다. 실행마다 원래 stream-json(`<id>.stream.jsonl`)·
 //!   stderr(`<id>.stderr.txt`)·조건(`<id>.meta.json`, 마지막에 쓴다)을 남긴다. 끊기면 조건 기록이 있는 실행을 건너뛰고
-//!   이어 간다. 한 출력 폴더에는 `ab-run` 하나만 돈다(`ab-run.lock`).
+//!   이어 간다. 한 출력 폴더에는 `ab-run` 하나만 돈다(`ab-run.lock` 에 `flock`).
 //!   - 에이전트가 응답을 한 번 이상 받은 뒤 시간 제한을 넘긴 실행은 끝난 것으로 친다(에이전트 실패).
-//!   - 응답이 한 번도 없거나(시간 초과 포함) 결과 줄이 없거나 오류 결과(API 오류·한도)인 시도는 `<id>.failed-<n>.*`
-//!     로 옮겨 다시 돌고, 그래도 안 되면 전체를 멈춘다.
-//! - 자식 `claude` 는 환경을 비우고 허용 목록([`ENV_PASS`]·`LC_*`)만 넘겨 띄운다(부모 세션의 `CLAUDE_*`, 비밀 토큰,
-//!   다른 에이전트로 가는 소켓이 새지 않게). 자동 업데이트를 끄고, 실행 파일은 판 파일 경로로 못 박는다.
+//!   - 응답이 한 번도 없거나(시간 초과 포함) 결과 줄이 없거나 서버 쪽 오류 결과(5xx·529, 상태 없는 오류)인 시도는
+//!     `<id>.failed-<n>.*` 로 옮겨 다시 돌고, 그래도 안 되면 전체를 멈춘다. 한도(429)·요청 오류(그 밖 4xx)는 다시 돌아도
+//!     같으므로 기록하고 바로 멈춘다([`FailureKind`]).
+//! - 공통 격리(결정 021): `--settings '{"autoMemoryEnabled":false}' --setting-sources "" --strict-mcp-config`.
+//!   `--safe-mode` 는 `--mcp-config` 로 준 서버까지 끄므로 쓰지 않는다. 사용자 설정·CLAUDE.md·자동 메모리가 실리지
+//!   않는 것은 init 줄(`memory_paths` 없음)과 맥락 크기(safe-mode 4,087 대 이 조합 4,088 토큰, 2026-12-10 실측)로 봤다.
+//! - 자식 `claude` 는 환경을 비우고 허용 목록([`ENV_PASS`]·`LC_*`)과 고정 값([`AGENT_ENV`])만 넘겨 띄운다(부모 세션의
+//!   `CLAUDE_*`, 비밀 토큰, 다른 에이전트로 가는 소켓이 새지 않게). 실행 파일은 판 파일 경로로 못 박는다.
 //!   - 허용 목록은 `claude` 프로세스까지만 막는다. Bash 도구는 `$SHELL -c` 로 명령을 돌리고, zsh 는 어떻게 떠도
-//!     `$ZDOTDIR/.zshenv`(없으면 `~/.zshenv`)를 읽는다. 홈의 시작 파일이 비밀 변수를 싣는 장비에서는 그 변수가 B 의
-//!     셸 명령에 다시 들어온다(W2 파일럿 뒤 진짜 `claude` 로 잼: 비밀 꼴 이름 11개). 그래서 `ZDOTDIR` 을 출력 폴더의
-//!     빈 폴더([`EMPTY_ZDOTDIR`])로 준다(같은 측정에서 0개).
-//!   - 실행마다 init 줄로 도구·MCP·권한 모드·작업 폴더·CLI 판·플러그인을 확인하고, 어긋나면 멈춘다. 실행이 끝날 때마다
-//!     작업 폴더 지문을 다시 잰다.
-//!   - 멈춤 신호(SIGINT·SIGTERM·SIGHUP, [`install_stop_signals`])를 받으면 도는 실행을 프로세스 그룹째 끝내고 멈춘다.
-//!     Linux 에서는 `ab-run` 이 어떻게 끝나든(`kill -9` 포함) 자식 `claude` 도 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`).
-//! - B 의 Bash 는 `vault-search` 하나로 묶이지 않는다. Claude Code 는 허용 규칙과 따로 작업 폴더 안의 읽기 전용
+//!     `$ZDOTDIR/.zshenv`(없으면 `~/.zshenv`)를 읽는다. 홈의 시작 파일이 비밀 변수를 싣는 장비에서는 그 변수가 셸
+//!     명령에 다시 들어온다(W2 파일럿 뒤 진짜 `claude` 로 잼: 비밀 꼴 이름 11개). 그래서 `ZDOTDIR` 을 출력 폴더의
+//!     빈 폴더([`EMPTY_ZDOTDIR`])로 준다(같은 측정에서 0개). b-mcp 에는 셸이 없지만 조건을 맞추려고 같이 준다.
+//!   - 실행마다 init 줄로 도구(정확히)·MCP 서버·`memory_paths`·권한 모드·작업 폴더·CLI 판·플러그인을 확인하고,
+//!     어긋나면 그 시도를 실패로 기록하고 멈춘다. 조건 기록을 쓰기 전에 작업 폴더 지문(과 b-mcp 의 색인 파일)을 다시 잰다.
+//!   - 멈춤 신호(SIGINT·SIGTERM·SIGHUP, [`install_stop_signals`])를 받으면 도는 실행을 프로세스 그룹째 끝내고
+//!     (SIGTERM → [`STOP_GRACE`] → SIGKILL) 멈춘다. 물려받은 무시(`nohup` 의 SIGHUP)는 그대로 둔다. Linux 에서는
+//!     `ab-run` 이 어떻게 끝나든(`kill -9` 포함) 자식 `claude` 도 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`).
+//! - b-bash 의 Bash 는 `vault-search` 하나로 묶이지 않는다. Claude Code 는 허용 규칙과 따로 작업 폴더 안의 읽기 전용
 //!   명령(`ls`, 파이프 뒤 `grep` 등)을 통과시킨다(W2 파일럿 실측). [`score`] 가 그런 명령 조각을 `other_bash` 로 센다.
-//! - [`score`]: 실행 기록에서 실행별 지표(`runs.tsv`)와 과제별 반복 평균(`<지표>.<a|b>.tsv`, `hapax-eval paired`
+//! - [`score`]: 실행 기록에서 실행별 지표(`runs.tsv`)와 과제별 반복 평균(`<지표>.<조건>.tsv`, `hapax-eval paired`
 //!   입력)을 낸다. ANSWER 경로가 판정 풀 밖이면 `unjudged.tsv`(`pool --extra` 입력)에 적고 그 지표는 쓰지 않는다.
-//!   계획(과제 × 반복 × 두 조건)이 다 차지 않았거나 조건이 섞였어도 지표 파일을 쓰지 않는다.
+//!   계획(과제 × 반복 × 두 조건)이 다 차지 않았거나 조건이 섞였어도 지표 파일을 쓰지 않는다. b-mcp 의 검색 질의는
+//!   `queries.tsv` 와 집계(호출 수·낱말 수·문장형 비율, [`sentence_form`])로 낸다.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -30,7 +40,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -57,52 +67,84 @@ use crate::notes;
     Deserialize,
     clap::ValueEnum,
 )]
-#[serde(rename_all = "lowercase")]
 pub enum Tools {
     /// Read·Grep·Glob
+    #[serde(rename = "a")]
     A,
-    /// A + Bash 로 `vault-search` 하나
-    B,
+    /// W2 파일럿 B: A + Bash 로 `vault-search` 하나. 파일럿 기록의 `"b"` 도 이것으로 읽는다(그때 B 는 이것 하나였다).
+    #[serde(rename = "b-bash", alias = "b")]
+    #[value(name = "b-bash")]
+    BBash,
+    /// 본실험 B(결정 021): A + `hapax mcp` 의 `search` 하나(`mcp__hapax__search`)
+    #[serde(rename = "b-mcp")]
+    #[value(name = "b-mcp")]
+    BMcp,
 }
 
 impl Tools {
+    /// 조건 이름. 실행 id(`<qid>.r<n>.<이름>`)·지표 파일(`<지표>.<이름>.tsv`)·요약에 그대로 남는다.
     pub fn name(self) -> &'static str {
         match self {
             Self::A => "a",
-            Self::B => "b",
+            Self::BBash => "b-bash",
+            Self::BMcp => "b-mcp",
         }
     }
 
-    /// 조건마다 다른 플래그.
+    /// 조건마다 다른 플래그. b-mcp 는 여기에 `--mcp-config <출력 폴더>/`[`MCP_CONFIG_FILE`] 이 붙는다.
     pub fn args(self) -> &'static [&'static str] {
         match self {
             Self::A => &["--tools", "Read,Grep,Glob"],
-            Self::B => &[
+            Self::BBash => &[
                 "--tools",
                 "Read,Grep,Glob,Bash",
                 "--allowedTools",
                 "Bash(vault-search:*)",
             ],
+            Self::BMcp => &["--tools", "Read,Grep,Glob", "--allowedTools", MCP_TOOL],
         }
     }
 
-    /// init 줄에 나와야 하는 도구(이름순).
-    fn expected_tools(self) -> &'static [&'static str] {
+    pub fn uses_mcp(self) -> bool {
+        self == Self::BMcp
+    }
+
+    /// init 줄의 도구 목록이 정확히 이것이어야 한다(이름순). 하나라도 더 있거나(예: 도구를 미뤄 두는 `ToolSearch`)
+    /// 모자라면 격리 확인 실패다.
+    pub fn expected_tools(self) -> &'static [&'static str] {
         match self {
             Self::A => &["Glob", "Grep", "Read"],
-            Self::B => &["Bash", "Glob", "Grep", "Read"],
+            Self::BBash => &["Bash", "Glob", "Grep", "Read"],
+            Self::BMcp => &["Glob", "Grep", "Read", MCP_TOOL],
         }
     }
 }
 
-/// 두 조건 공통 플래그. 판정자(011)처럼 사용자 설정·CLAUDE.md·스킬·훅·플러그인·MCP 를 끄고(`--safe-mode`,
-/// `--setting-sources ""`, `--strict-mcp-config`) 생각 수준을 못 박는다. `--restricted` 는 파일 도구를 작업 폴더
-/// 안으로 묶고, `--permission-mode dontAsk` 는 허용하지 않은 호출을 묻지 않고 거절한다. 단 작업 폴더 안의 읽기 전용
-/// 셸 명령은 허용 규칙과 따로 통과한다(모듈 설명). 출력은 턴마다 사용량과 도구 호출이 남는 stream-json 이다.
-pub const AGENT_FLAGS: [&str; 14] = [
+/// b-mcp 의 MCP 서버 이름(`--mcp-config` 의 `mcpServers` 키). init 줄의 `mcp_servers` 에 이 이름 하나만 `connected`
+/// 여야 한다.
+pub const MCP_SERVER: &str = "hapax";
+/// Claude Code 에서 보이는 b-mcp 검색 도구 이름(`mcp__<서버>__<도구>`).
+pub const MCP_TOOL: &str = "mcp__hapax__search";
+/// b-mcp 의 `--mcp-config` 파일 이름(출력 폴더 안). 조건 기록의 플래그에는 이 이름으로 적는다.
+pub const MCP_CONFIG_FILE: &str = "mcp.json";
+
+/// 두 조건 공통 `--settings` 값. 설정 파일을 하나도 읽지 않아도(`--setting-sources ""`) 자동 메모리는 켜져
+/// `memory_paths.auto` 가 init 에 나오고 맥락이 약 800 토큰 는다. 이 값으로 끈다(결정 021 실측).
+pub const AGENT_SETTINGS: &str = r#"{"autoMemoryEnabled":false}"#;
+
+/// 조건 공통 플래그(결정 021). 사용자·프로젝트 설정 파일을 읽지 않고(`--setting-sources ""`), 자동 메모리를 끄고
+/// (`--settings`), `--mcp-config` 로 준 서버만 띄운다(`--strict-mcp-config` — a·b-bash 는 서버 없이 뜬다). 생각 수준을
+/// 못 박는다. `--restricted` 는 파일 도구를 작업 폴더 안으로 묶고, `--permission-mode dontAsk` 는 허용하지 않은 호출을
+/// 묻지 않고 거절한다. 단 b-bash 에서 작업 폴더 안의 읽기 전용 셸 명령은 허용 규칙과 따로 통과한다(모듈 설명).
+/// 출력은 턴마다 사용량과 도구 호출이 남는 stream-json 이다.
+///
+/// `--safe-mode` 는 빼었다: `--mcp-config` 서버까지 꺼서 init 의 `mcp_servers` 가 `[]` 였다(2026-12-10,
+/// Claude Code 2.1.340). 이 조합의 맥락 크기는 safe-mode 와 같았다(4,088 대 4,087 토큰).
+pub const AGENT_FLAGS: [&str; 15] = [
     "-p",
     "--restricted",
-    "--safe-mode",
+    "--settings",
+    AGENT_SETTINGS,
     "--setting-sources",
     "",
     "--effort",
@@ -116,30 +158,65 @@ pub const AGENT_FLAGS: [&str; 14] = [
     "dontAsk",
 ];
 
+/// 자식 `claude` 에 늘 넣는 환경 값(부모 환경과 무관). `DISABLE_AUTOUPDATER` 는 [`set_child_env`] 가 판정자에게도
+/// 넣는다. `ENABLE_TOOL_SEARCH=false` 는 MCP 도구를 `ToolSearch` 뒤로 미루지 않게 한다 — `--tools` 로 좁히면
+/// 2.1.340 은 이것 없이도 미루지 않았지만, 판이 바뀌어도 같은 조건이게 명시한다(결정 021 "실제 연결 확인").
+pub const AGENT_ENV: [(&str, &str); 2] = [
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("ENABLE_TOOL_SEARCH", "false"),
+];
+
+/// 조건 기록의 [`RunLog::env_set`] 값(`이름=값`).
+pub fn agent_env_label() -> Vec<String> {
+    AGENT_ENV
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect()
+}
+
 /// 두 조건 공통 지시(사전 등록 문구 그대로).
 pub const INSTRUCTION: &str = "이 폴더는 한 사람의 마크다운 노트다. 다음 질문에 답하는 노트를 찾아라. 가장 맞는 것부터 최대 3개를 골라, 마지막 줄에 `ANSWER: 경로 | 경로 | 경로` 로 적어라. 경로는 이 폴더 기준 상대 경로다.";
-/// B 에만 붙는 한 줄(사전 등록 문구 그대로).
+/// b-bash 에만 붙는 한 줄(W2 파일럿 사전 등록 문구 그대로).
 pub const SEARCH_NOTE: &str = "이 폴더를 색인한 검색 도구가 있다. Bash 로 `vault-search <질의>` 를 치면 상위 10개를 보여 준다(`-k 20` 으로 늘린다). Bash 로는 이 명령만 쓸 수 있다.";
+/// b-mcp 에만 붙는 한 줄. 파일럿 B 의 안내와 같은 꼴로 도구가 있다는 것과 기본 개수만 알린다(개수는
+/// `hapax_cli::query::DEFAULT_K`, 시험이 대조한다). 도구 설명은 서버가 낸다(hapax-cli README).
+pub const MCP_SEARCH_NOTE: &str = "이 폴더를 색인한 검색 도구가 있다. `mcp__hapax__search` 도구에 질의를 주면 상위 20개를 보여 준다(`k` 로 바꾼다).";
 
 pub fn prompt(tools: Tools, need: &str) -> String {
     let mut text = INSTRUCTION.to_owned();
-    if tools == Tools::B {
-        text.push('\n');
-        text.push_str(SEARCH_NOTE);
+    match tools {
+        Tools::A => {}
+        Tools::BBash => {
+            text.push('\n');
+            text.push_str(SEARCH_NOTE);
+        }
+        Tools::BMcp => {
+            text.push('\n');
+            text.push_str(MCP_SEARCH_NOTE);
+        }
     }
     text.push_str("\n\n질문: ");
     text.push_str(need.trim());
     text
 }
 
-/// 사람이 읽는 플래그 꼴(빈 인자는 `""`).
+/// 사람이 읽는 플래그 꼴(빈 인자는 `""`, JSON 은 작은따옴표로 감싼다). b-mcp 의 `--mcp-config` 는 출력 폴더 안의
+/// 파일 이름([`MCP_CONFIG_FILE`])으로 적는다 — 실제로는 절대 경로를 넘긴다.
 pub fn flags_label(tools: Tools) -> String {
+    let mcp: &[&str] = if tools.uses_mcp() {
+        &["--mcp-config", MCP_CONFIG_FILE]
+    } else {
+        &[]
+    };
     AGENT_FLAGS
         .iter()
         .chain(tools.args())
+        .chain(mcp)
         .map(|arg| {
             if arg.is_empty() {
                 "\"\"".to_owned()
+            } else if arg.contains(['"', '{']) {
+                format!("'{arg}'")
             } else if arg.contains(['(', ')', '*', ' ']) {
                 format!("\"{arg}\"")
             } else {
@@ -150,7 +227,7 @@ pub fn flags_label(tools: Tools) -> String {
         .join(" ")
 }
 
-fn short_sha(bytes: &[u8]) -> String {
+pub(crate) fn short_sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))[..16].to_owned()
 }
 
@@ -190,14 +267,15 @@ pub fn plan(qids: &[String], reps: usize, arms: &[Tools], seed: u64) -> Vec<Plan
     runs
 }
 
-/// 실행 하나의 조건과 결과(`<id>.meta.json`). 실패한 시도는 `problem` 을 채워 `<id>.failed-<n>.meta.json` 으로 남는다.
+/// 실행 하나의 조건과 결과(`<id>.meta.json`). 실패한 시도는 `problem`·`failure_kind` 를 채워
+/// `<id>.failed-<n>.meta.json` 으로 남는다.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunLog {
     pub id: String,
     pub qid: String,
     pub rep: usize,
     pub tools: Tools,
-    /// `--model` 값.
+    /// `--model` 값(별칭). 실제 모델 ID 는 [`RunLog::actual_model`]·[`RunLog::result_models`] 다.
     pub model: String,
     pub flags: String,
     /// 프롬프트 sha256 앞 16자.
@@ -205,7 +283,8 @@ pub struct RunLog {
     pub cli_version: String,
     /// 작업 폴더 트리 지문.
     pub tree: String,
-    /// B: 검색 도구 조건(실행 파일 sha256 과 색인 조건). A 는 빈 칸.
+    /// 검색 도구 조건. b-bash 는 `vault-search` 실행 파일 sha256 과 색인 조건, b-mcp 는 `hapax` 바이너리·팔·분석
+    /// fingerprint·색인 파일·`--mcp-config` 의 지문([`crate::ab_mcp::McpSetup::condition`]). a 는 빈 칸.
     #[serde(default)]
     pub search: String,
     /// 자식 환경에서 지운 변수 이름(첫 파일럿 기록. 그 뒤로는 [`RunLog::env_passed`] 만 쓴다).
@@ -214,6 +293,12 @@ pub struct RunLog {
     /// 부모 환경에서 넘긴 변수 이름(이 밖은 다 지웠다).
     #[serde(default)]
     pub env_passed: Vec<String>,
+    /// 넘긴 변수의 값(기록만 한다 — PATH 같은 값은 셸마다 달라 조건 대조에는 넣지 않는다). 옛 기록에는 없다.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_values: BTreeMap<String, String>,
+    /// 늘 넣은 환경 값([`AGENT_ENV`], `이름=값`). 옛 기록에는 없다(그때는 `DISABLE_AUTOUPDATER=1` 하나였다).
+    #[serde(default)]
+    pub env_set: Vec<String>,
     /// 셸 시작 파일을 어떻게 다뤘나. 빈 칸 = 홈의 시작 파일을 그대로 읽었다(W2 파일럿),
     /// [`EMPTY_ZDOTDIR`] = 빈 `ZDOTDIR` 을 줬다.
     #[serde(default)]
@@ -221,11 +306,19 @@ pub struct RunLog {
     /// 실행 하나의 제한 시간(초). 첫 파일럿 기록에는 없다(0).
     #[serde(default)]
     pub timeout_secs: u64,
+    /// 동시 실행 수와 순서 시드(기록만 한다). 옛 기록에는 없다(0).
+    #[serde(default)]
+    pub jobs: usize,
+    #[serde(default)]
+    pub seed: u64,
     /// 띄운 claude 실행 파일(판 파일 경로).
     #[serde(default)]
     pub claude_path: String,
     /// init 줄의 실제 모델(init 이 없으면 빈 칸).
     pub actual_model: String,
+    /// 결과 줄 `modelUsage` 의 모델 ID(이름순). 결과 줄이 없으면 비어 있다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub result_models: Vec<String>,
     /// init 줄 구성(도구·MCP·플러그인·스킬·슬래시 명령·에이전트·출력 형식 등)의 sha256 앞 16자. 조건 대조에는
     /// 넣지 않는다 — Claude Code 쪽 설정으로 실행마다 달라질 수 있어서 채점 때 갈래 수를 센다.
     #[serde(default)]
@@ -233,12 +326,23 @@ pub struct RunLog {
     /// init 줄의 플러그인 이름.
     #[serde(default)]
     pub plugins: Vec<String>,
+    /// init 줄의 `agents`(기록만 한다. 결정 021: safe-mode 와 남는 차이는 `statusline-setup` 하나이고, Agent
+    /// 도구가 없어 쓸 수 없다).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+    /// b-mcp 검색 서버의 기록(바이너리 경로·sha256·팔·분석 fingerprint·색인 지문).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpRecord>,
     pub timed_out: bool,
     pub exit: Option<i32>,
     pub wall_secs: f64,
     pub started_unix: u64,
     #[serde(default)]
     pub problem: String,
+    /// 실패한 시도의 원인 갈래([`FailureKind::as_str`]). 이 칸이 없던 옛 실패 기록은 [`failure_kind`] 가 `problem`
+    /// 문구로 가른다.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failure_kind: String,
 }
 
 impl RunLog {
@@ -252,6 +356,7 @@ impl RunLog {
             ("트리", self.tree == other.tree),
             ("검색 도구", self.search == other.search),
             ("넘긴 환경", self.env_passed == other.env_passed),
+            ("고정 환경", self.env_set == other.env_set),
             ("셸 시작 파일", self.shell_startup == other.shell_startup),
             ("제한 시간", self.timeout_secs == other.timeout_secs),
         ]
@@ -261,7 +366,103 @@ impl RunLog {
     }
 }
 
-/// B 조건의 검색 도구 준비물.
+/// b-mcp 검색 서버의 기록([`RunLog::mcp`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRecord {
+    /// 띄운 서버 실행 파일(출력 폴더 `bin/hapax` 로 복사한 것)과 그 sha256.
+    pub binary: String,
+    pub binary_sha256: String,
+    /// 복사해 온 원래 파일.
+    pub source: String,
+    /// `hapax mcp --arm` 값(CLI 기본값 m-mixed 를 명시한다).
+    pub arm: String,
+    /// 색인 manifest 의 분석 fingerprint.
+    pub analysis: String,
+    /// `hapax mcp --refresh` 값. 색인은 실행 전에 한 번 만들고 실행 중에는 고치지 않는다(`never`).
+    pub refresh: String,
+    /// 서버가 쓰는 말뭉치 이름(실행 전용 설정 폴더 안).
+    pub corpus: String,
+    pub docs: u64,
+    pub index_sha256: String,
+    pub manifest_sha256: String,
+    /// `--mcp-config` 파일의 sha256.
+    pub config_sha256: String,
+}
+
+/// 실패한 시도의 원인 갈래. 다시 돌지(`retry`) 바로 멈출지가 갈래로 정해진다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// 멈춤 신호로 끊었거나, 조건 기록 없이 출력만 남은 시도(`kill -9` 등). 에이전트·API 의 실패가 아니다.
+    Interrupted,
+    /// 응답(assistant 턴)이 한 번도 없었다(시간 초과 포함).
+    NoResponse,
+    /// 결과 줄이 없다.
+    NoResult,
+    /// 오류 결과인데 서버 쪽(5xx·529)이거나 상태가 없다.
+    ErrorResult,
+    /// 한도(429). 다시 돌아도 같다.
+    RateLimit,
+    /// 그 밖의 4xx(인증·잘못된 요청·없는 모델). 다시 돌아도 같다.
+    ClientError,
+    /// init 줄이 조건과 다르다.
+    Isolation,
+    /// 실제 모델이 이 폴더의 실행과 다르다.
+    ModelMismatch,
+    /// 실행 뒤 작업 폴더나 b-mcp 색인이 바뀌었다.
+    Changed,
+}
+
+impl FailureKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interrupted => "interrupted",
+            Self::NoResponse => "no_response",
+            Self::NoResult => "no_result",
+            Self::ErrorResult => "error_result",
+            Self::RateLimit => "rate_limit",
+            Self::ClientError => "client_error",
+            Self::Isolation => "isolation",
+            Self::ModelMismatch => "model_mismatch",
+            Self::Changed => "changed",
+        }
+    }
+
+    /// 다시 돌 만한가(일시적인 기반 실패).
+    pub fn retry(self) -> bool {
+        matches!(self, Self::NoResponse | Self::NoResult | Self::ErrorResult)
+    }
+}
+
+/// 실패 기록의 원인 갈래. 칸이 없던 옛 기록은 `problem` 문구의 머리로 가른다(모르면 `other`).
+pub fn failure_kind(log: &RunLog) -> &str {
+    if !log.failure_kind.is_empty() {
+        return &log.failure_kind;
+    }
+    let problem = log.problem.as_str();
+    [
+        ("끊긴 실행", FailureKind::Interrupted),
+        ("멈춤 신호", FailureKind::Interrupted),
+        ("응답 없음", FailureKind::NoResponse),
+        ("결과 줄이 없다", FailureKind::NoResult),
+        ("오류 결과", FailureKind::ErrorResult),
+        ("격리 확인 실패", FailureKind::Isolation),
+        ("실제 모델", FailureKind::ModelMismatch),
+    ]
+    .into_iter()
+    .find(|(head, _)| problem.starts_with(head))
+    .map_or("other", |(_, kind)| kind.as_str())
+}
+
+/// 결과 줄의 `api_error_status` 로 오류 결과를 가른다.
+fn error_result_kind(status: &Value) -> FailureKind {
+    match status.as_u64() {
+        Some(429) => FailureKind::RateLimit,
+        Some(code) if (400..500).contains(&code) => FailureKind::ClientError,
+        _ => FailureKind::ErrorResult,
+    }
+}
+
+/// b-bash 조건의 검색 도구(`vault-search`) 준비물.
 pub struct SearchSetup {
     /// `vault-search` 가 든 폴더(PATH 맨 앞에 둔다).
     pub bin_dir: PathBuf,
@@ -358,7 +559,8 @@ pub const EMPTY_ZDOTDIR: &str = "empty-zdotdir";
 const ZSH_STARTUP_FILES: [&str; 5] = [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout"];
 
 /// 자식 환경을 비우고 넘길 변수만 넣는다. 자동 업데이트는 끈다. `zdotdir` 가 있으면 `ZDOTDIR` 로 준다.
-/// B 는 PATH 맨 앞에 검색 도구 폴더를 두고 검색 환경을 더한다.
+/// b-bash 는 PATH 맨 앞에 검색 도구 폴더를 두고 검색 환경을 더한다. 판정자도 이것을 쓴다(에이전트 실행은
+/// [`set_agent_env`]).
 pub(crate) fn set_child_env(
     command: &mut Command,
     pass: &[(String, String)],
@@ -389,7 +591,21 @@ pub(crate) fn set_child_env(
     Ok(())
 }
 
-/// B 조건 환경으로 `vault-search` 를 한 번 불러 본다(실험 앞뒤로 도구가 도는지 확인).
+/// 에이전트 실행(과 그 판 확인)의 자식 환경: [`set_child_env`] 에 [`AGENT_ENV`] 를 더한다.
+pub(crate) fn set_agent_env(
+    command: &mut Command,
+    pass: &[(String, String)],
+    search: Option<&SearchSetup>,
+    zdotdir: Option<&Path>,
+) -> Result<()> {
+    set_child_env(command, pass, search, zdotdir)?;
+    for (name, value) in AGENT_ENV {
+        command.env(name, value);
+    }
+    Ok(())
+}
+
+/// b-bash 조건 환경으로 `vault-search` 를 한 번 불러 본다(실험 앞뒤로 도구가 도는지 확인).
 pub fn preflight_search(
     search: &SearchSetup,
     env_pass: &[(String, String)],
@@ -437,76 +653,88 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// 한 출력 폴더에 `ab-run` 하나만 돌게 하는 잠금(`<out>/ab-run.lock`, 내용은 pid). 놓을 때 지운다.
-/// 둘이 같은 폴더에 돌면 서로의 도는 실행을 "끊긴 실행"으로 옮겨 기록이 엉킨다(리뷰 재현).
-struct OutLock(PathBuf);
+/// 한 출력 폴더에 `ab-run` 하나만 돌게 하는 잠금: `<out>/ab-run.lock` 에 배타 `flock`(내용은 잡은 pid, 안내용).
+/// 프로세스가 어떻게 끝나든 커널이 풀어 주므로 남은 잠금을 치우거나 pid 재사용을 따질 일이 없다. 파일은 지우지
+/// 않는다(지우면 열어 둔 다른 프로세스가 지운 파일을 잠그는 경쟁이 생긴다). 둘이 같은 폴더에 돌면 서로의 도는
+/// 실행을 "끊긴 실행"으로 옮겨 기록이 엉킨다(리뷰 재현).
+pub struct OutLock {
+    _file: fs::File,
+    out: PathBuf,
+}
 
 impl OutLock {
-    fn acquire(out: &Path) -> Result<Self> {
+    /// 잡는다. `out` 은 있는 폴더여야 한다.
+    pub fn acquire(out: &Path) -> Result<Self> {
         let path = out.join("ab-run.lock");
-        for _ in 0..2 {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    writeln!(file, "{}", std::process::id())?;
-                    return Ok(Self(path));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let holder = fs::read_to_string(&path).unwrap_or_default();
-                    let holder = holder.trim();
-                    if holder.parse::<i32>().is_ok_and(process_alive) {
-                        bail!(
-                            "다른 ab-run(pid {holder}) 이 {} 에서 돌고 있다 — 끝난 뒤 다시 띄워라",
-                            out.display()
-                        );
-                    }
-                    eprintln!("참고: 끝난 ab-run(pid {holder:?}) 의 잠금을 치운다");
-                    fs::remove_file(&path)?;
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("{} 를 만들지 못했다", path.display()));
-                }
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("{} 를 열지 못했다", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                let holder = fs::read_to_string(&path).unwrap_or_default();
+                bail!(
+                    "다른 ab-run(pid {}) 이 {} 에서 돌고 있다 — 끝난 뒤 다시 띄워라",
+                    holder.trim(),
+                    out.display()
+                );
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("{} 를 잠그지 못했다", path.display()));
             }
         }
-        bail!("{} 를 잡지 못했다", path.display())
+        file.set_len(0)?;
+        writeln!(file, "{}", std::process::id())?;
+        Ok(Self {
+            _file: file,
+            out: fs::canonicalize(out)?,
+        })
     }
 }
 
-impl Drop for OutLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
+/// 멈춤 신호·시간 초과 때 자식 그룹에 SIGTERM 을 보낸 뒤 SIGKILL 까지 기다리는 시간. Claude Code 는 Bash 명령을 따로
+/// 세션에 띄우므로(2.1.340, PR #5 리뷰 관측) 그룹 SIGKILL 이 그 명령에 닿지 않는다. SIGTERM 을 먼저 보내 `claude` 가
+/// 제 자식을 정리할 틈을 준다.
+pub const STOP_GRACE: Duration = Duration::from_millis(1500);
 
-#[cfg(unix)]
-fn process_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: 신호 0 은 아무것도 보내지 않고 프로세스가 있는지만 확인한다.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn process_alive(_pid: i32) -> bool {
-    true
-}
-
-/// 자식과 그 아래 프로세스(ripgrep·`vault-search` 등)를 함께 끝낸다. 자식은 자기 프로세스 그룹의 우두머리로 띄웠다.
-fn kill_group(child: &mut std::process::Child) {
+/// 자식과 그 프로세스 그룹(ripgrep·`vault-search`·MCP 서버 등)을 끝내고 거둔다: 그룹에 SIGTERM → 우두머리가 끝나기를
+/// [`STOP_GRACE`] 까지 기다림 → 그룹에 SIGKILL(남은 것) → 거두기. 자식은 자기 프로세스 그룹의 우두머리로 띄웠다.
+fn stop_group(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
     #[cfg(unix)]
-    if let Ok(pid) = i32::try_from(child.id()) {
-        // SAFETY: 이 실행이 띄운 프로세스 그룹(-pid)에만 SIGKILL 을 보낸다.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
+    {
+        let pid = i32::try_from(child.id()).ok();
+        if let Some(pid) = pid {
+            // SAFETY: 이 실행이 띄운 프로세스 그룹(-pid)에만 신호를 보낸다.
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + STOP_GRACE;
+        let mut status = None;
+        while Instant::now() < deadline {
+            if let Ok(Some(done)) = child.try_wait() {
+                status = Some(done);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(pid) = pid {
+            // 그룹에 남은 것이 있으면 pgid 가 살아 있어 그 번호는 다시 쓰이지 않는다. 없으면 ESRCH 로 끝난다.
+            // SAFETY: 위와 같다.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        if status.is_some() {
+            return status;
         }
     }
     let _ = child.kill();
+    child.wait().ok()
 }
 
 pub struct RunOptions<'a> {
@@ -519,19 +747,25 @@ pub struct RunOptions<'a> {
     pub reps: usize,
     pub arms: &'a [Tools],
     pub seed: u64,
+    /// `--model` 값(haiku·sonnet·opus 별칭).
     pub model: &'a str,
     pub claude: &'a str,
     pub timeout: Duration,
     pub jobs: usize,
     /// 실행 하나의 총 시도 수(결과 없는 시도를 포함해서. 2 면 다시 한 번 돈다).
     pub attempts: usize,
+    /// 출력 폴더. 상대 경로면 만든 뒤 절대 경로로 바꿔 쓴다(자식의 `ZDOTDIR` 이 트리 기준으로 풀리지 않게).
     pub out: &'a Path,
-    /// B 를 돌리면 필요하다.
+    /// b-bash 를 돌리면 필요하다.
     pub search: Option<&'a SearchSetup>,
+    /// b-mcp 를 돌리면 필요하다.
+    pub mcp: Option<&'a crate::ab_mcp::McpSetup>,
     /// 자식에 넘길 부모 환경(보통 [`inherited_env_to_pass`]). 이 밖은 지운다.
     pub env_pass: &'a [(String, String)],
-    /// 멈춤 신호를 받았는지(보통 [`STOP_SIGNAL`]). 서면 도는 실행을 그룹째 끝내고 새 실행을 띄우지 않는다.
+    /// 멈춤 신호를 받았는지(보통 [`STOP_SIGNAL`]). 서면 도는 실행을 그룹째 끝내고 새 실행·새 시도를 띄우지 않는다.
     pub signal: Option<&'a AtomicBool>,
+    /// 부르는 쪽이 이미 잡은 출력 폴더 잠금(검색 도구 준비 전에 잡으려고). 없으면 [`run`] 이 잡는다.
+    pub lock: Option<&'a OutLock>,
 }
 
 impl RunOptions<'_> {
@@ -542,17 +776,72 @@ impl RunOptions<'_> {
 
 /// `ab-run` 이 멈춤 신호(SIGINT·SIGTERM·SIGHUP)를 받았는지. [`install_stop_signals`] 의 처리기가 세운다.
 pub static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
+/// 받은 멈춤 신호 번호(없으면 0).
+static STOP_SIGNAL_NUMBER: AtomicI32 = AtomicI32::new(0);
 
-/// SIGINT·SIGTERM·SIGHUP 에 [`STOP_SIGNAL`] 만 세우는 처리기를 건다. 대기 루프가 그것을 보고 도는 실행을 그룹째
+/// 받은 멈춤 신호 번호. `ab-run` 은 이 신호로 멈췄으면 종료 코드 128 + 번호(SIGINT 130·SIGTERM 143·SIGHUP 129)로 끝난다.
+pub fn stop_signal() -> Option<i32> {
+    Some(STOP_SIGNAL_NUMBER.load(Ordering::SeqCst)).filter(|&n| n != 0)
+}
+
+/// 멈춤 신호로 끊었다는 표지. 일꾼은 이것을 오류로 세지 않는다(그 시도는 [`FailureKind::Interrupted`] 로 남는다).
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("멈춤 신호를 받았다")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+fn is_stopped(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Stopped>().is_some()
+}
+
+fn signal_label() -> String {
+    match stop_signal() {
+        #[cfg(unix)]
+        Some(libc::SIGINT) => "멈춤 신호(SIGINT)".to_owned(),
+        #[cfg(unix)]
+        Some(libc::SIGTERM) => "멈춤 신호(SIGTERM)".to_owned(),
+        #[cfg(unix)]
+        Some(libc::SIGHUP) => "멈춤 신호(SIGHUP)".to_owned(),
+        Some(n) => format!("멈춤 신호({n})"),
+        None => "멈춤 신호".to_owned(),
+    }
+}
+
+/// SIGINT·SIGTERM·SIGHUP 에 [`STOP_SIGNAL`] 을 세우는 처리기를 건다. 대기 루프가 그것을 보고 도는 실행을 그룹째
 /// 끝낸 뒤 멈추므로, 터미널 Ctrl-C 나 창 닫기에 자식 `claude` 가 고아로 남지 않는다(자식은 시간 초과 때 그룹째
 /// 끝내려고 따로 프로세스 그룹에 띄워서 터미널 신호를 직접 받지 않는다). 두 번째 같은 신호는 기본 동작(바로 끝남)이다.
+///
+/// 물려받은 무시(SIG_IGN — `nohup` 의 SIGHUP 등)는 덮지 않고 그대로 둔다. 그대로 둔 신호를 돌려준다.
 #[cfg(unix)]
-pub fn install_stop_signals() -> Result<()> {
-    extern "C" fn on_signal(_: libc::c_int) {
+pub fn install_stop_signals() -> Result<Vec<i32>> {
+    extern "C" fn on_signal(signal: libc::c_int) {
+        STOP_SIGNAL_NUMBER.store(signal, Ordering::SeqCst);
         STOP_SIGNAL.store(true, Ordering::SeqCst);
     }
+    let mut ignored = Vec::new();
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: 처리기는 원자 변수 하나만 바꾼다(신호 처리기 안에서 해도 되는 일). 구조체는 0 으로 채운 뒤 필요한
+        // SAFETY: 지금 처리를 읽기만 한다. 구조체는 0 으로 채운다.
+        let previous = unsafe {
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            let rc = libc::sigaction(signal, std::ptr::null(), &mut previous);
+            ensure!(
+                rc == 0,
+                "신호 처리를 읽지 못했다: {}",
+                std::io::Error::last_os_error()
+            );
+            previous
+        };
+        if previous.sa_sigaction == libc::SIG_IGN {
+            ignored.push(signal);
+            continue;
+        }
+        // SAFETY: 처리기는 원자 변수 둘만 바꾼다(신호 처리기 안에서 해도 되는 일). 구조체는 0 으로 채운 뒤 필요한
         // 칸만 넣는다.
         let rc = unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
@@ -567,12 +856,12 @@ pub fn install_stop_signals() -> Result<()> {
             std::io::Error::last_os_error()
         );
     }
-    Ok(())
+    Ok(ignored)
 }
 
 #[cfg(not(unix))]
-pub fn install_stop_signals() -> Result<()> {
-    Ok(())
+pub fn install_stop_signals() -> Result<Vec<i32>> {
+    Ok(Vec::new())
 }
 
 #[derive(Debug, Serialize)]
@@ -581,11 +870,15 @@ pub struct RunSummary {
     pub skipped: usize,
     pub ran: usize,
     pub timed_out: usize,
+    /// 다시 돈(또는 멈춘) 실패 시도 수. 끊긴 시도(`interrupted`)는 따로 센다.
     pub failed_attempts: usize,
+    /// 멈춤 신호나 `kill -9` 로 끊긴 시도 수(이번 실행에서 옮긴 것).
+    pub interrupted: usize,
     pub cli_version: String,
     pub claude_path: String,
     pub actual_model: String,
     pub env_passed: Vec<String>,
+    pub env_set: Vec<String>,
 }
 
 /// stream-json 한 실행을 읽은 것.
@@ -593,13 +886,19 @@ pub struct RunSummary {
 pub struct Transcript {
     pub init: Option<Value>,
     pub result: Option<Value>,
-    /// API 응답(메시지 id)마다 마지막으로 본 usage, 나온 순서.
+    /// API 응답(메시지 id)마다 마지막으로 본 usage, 나온 순서. 합성 메시지는 넣지 않는다.
     pub turns: Vec<(String, Value)>,
+    /// Claude Code 가 API 응답 없이 만든 합성 assistant 메시지(`model: "<synthetic>"`, 한도·API 오류 안내 등)의 수.
+    /// 응답으로 세지 않는다(PR #5 리뷰: 합성 메시지 하나로 "응답 있음"이 되어 다시 돌지 않았다).
+    pub synthetic: usize,
     /// tool_use 블록 (id, 이름, 입력). id 로 중복을 없앤다.
     pub tool_uses: Vec<(String, String, Value)>,
     /// tool_result 의 tool_use_id → 오류 여부.
     pub tool_results: HashMap<String, bool>,
 }
+
+/// 합성 assistant 메시지의 모델 이름.
+const SYNTHETIC_MODEL: &str = "<synthetic>";
 
 /// stream-json 을 읽는다. JSON 이 아닌 줄(끊긴 마지막 줄 등)은 건너뛴다.
 pub fn parse_stream(text: &str) -> Transcript {
@@ -618,6 +917,10 @@ pub fn parse_stream(text: &str) -> Transcript {
             }
             Some("assistant") => {
                 let message = &event["message"];
+                if message["model"] == SYNTHETIC_MODEL {
+                    transcript.synthetic += 1;
+                    continue;
+                }
                 let id = message["id"].as_str().unwrap_or("").to_owned();
                 if let Some(usage) = message.get("usage").filter(|u| u.is_object()) {
                     match turn_index.get(&id) {
@@ -697,8 +1000,47 @@ fn plugin_names(init: &Value) -> Vec<String> {
         .collect()
 }
 
+/// init 줄의 `agents` 이름.
+fn agent_names(init: &Value) -> Vec<String> {
+    init["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|agent| {
+            agent
+                .as_str()
+                .or_else(|| agent["name"].as_str())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// 결과 줄 `modelUsage` 의 모델 ID(이름순).
+fn result_models(transcript: &Transcript) -> Vec<String> {
+    let mut models: Vec<String> = transcript
+        .result
+        .as_ref()
+        .and_then(|result| result["modelUsage"].as_object())
+        .map(|usage| usage.keys().cloned().collect())
+        .unwrap_or_default();
+    models.sort();
+    models
+}
+
 /// init 줄이 조건과 맞는지. 어긋난 것을 글로 돌려준다.
-fn isolation_problems(init: &Value, tools: Tools, tree: &Path, cli_version: &str) -> Vec<String> {
+///
+/// - 도구 목록이 정확히 [`Tools::expected_tools`] 다(`ToolSearch` 같은 것이 끼면 어긋난다).
+/// - MCP 서버: a·b-bash 는 없고, b-mcp 는 정확히 [`MCP_SERVER`] 하나가 `connected` 다.
+/// - `memory_paths` 가 없다(자동 메모리·CLAUDE.md 경로가 맥락에 실리지 않는다. 결정 021).
+/// - 권한 모드 `dontAsk`, 작업 폴더, CLI 판, 내장(`…@builtin`)이 아닌 플러그인 없음.
+///
+/// 그 밖의 칸(`agents`·`skills` 등)은 [`init_profile`] 지문과 [`RunLog::agents`] 로 기록만 한다.
+pub fn isolation_problems(
+    init: &Value,
+    tools: Tools,
+    tree: &Path,
+    cli_version: &str,
+) -> Vec<String> {
     let mut problems = Vec::new();
     let mut seen: Vec<&str> = init["tools"]
         .as_array()
@@ -713,8 +1055,34 @@ fn isolation_problems(init: &Value, tools: Tools, tree: &Path, cli_version: &str
             tools.expected_tools()
         ));
     }
-    if init["mcp_servers"].as_array().is_none_or(|s| !s.is_empty()) {
-        problems.push(format!("MCP 서버가 있다: {}", init["mcp_servers"]));
+    let servers = init["mcp_servers"].as_array();
+    let servers_ok = match (tools.uses_mcp(), servers) {
+        (_, None) => false,
+        (false, Some(servers)) => servers.is_empty(),
+        (true, Some(servers)) => {
+            servers.len() == 1
+                && servers[0]["name"] == MCP_SERVER
+                && servers[0]["status"] == "connected"
+        }
+    };
+    if !servers_ok {
+        problems.push(if tools.uses_mcp() {
+            format!(
+                "MCP 서버가 {MCP_SERVER}(connected) 하나가 아니다: {}",
+                init["mcp_servers"]
+            )
+        } else {
+            format!("MCP 서버가 있다: {}", init["mcp_servers"])
+        });
+    }
+    if init
+        .get("memory_paths")
+        .is_some_and(|paths| !paths.is_null())
+    {
+        problems.push(format!(
+            "memory_paths 가 있다(자동 메모리·메모리 파일이 실린다): {}",
+            init["memory_paths"]
+        ));
     }
     if init["permissionMode"] != "dontAsk" {
         problems.push(format!("권한 모드가 {} 다", init["permissionMode"]));
@@ -728,7 +1096,8 @@ fn isolation_problems(init: &Value, tools: Tools, tree: &Path, cli_version: &str
             init["claude_code_version"]
         ));
     }
-    // `--safe-mode` 는 설치한 플러그인을 끈다. 남는 것은 Claude Code 내장(`…@builtin`)뿐이어야 한다.
+    // 사용자 설정을 읽지 않으므로(`--setting-sources ""`) 설치한 플러그인은 켜지지 않는다. 남는 것은 Claude Code
+    // 내장(`…@builtin`)뿐이어야 한다.
     let outside: Vec<&str> = init["plugins"]
         .as_array()
         .into_iter()
@@ -782,8 +1151,8 @@ fn next_failure_number(out: &Path, id: &str) -> Result<usize> {
     Ok(next)
 }
 
-/// 시도의 출력을 `<id>.failed-<n>.*` 로 옮기고 조건·사유를 남긴다.
-fn record_failure(out: &Path, log: &RunLog, problem: &str) -> Result<String> {
+/// 시도의 출력을 `<id>.failed-<n>.*` 로 옮기고 조건·사유·원인 갈래를 남긴다.
+fn record_failure(out: &Path, log: &RunLog, problem: &str, kind: FailureKind) -> Result<String> {
     let n = next_failure_number(out, &log.id)?;
     let stem = format!("{}.failed-{n}", log.id);
     for ext in ["stream.jsonl", "stderr.txt"] {
@@ -794,6 +1163,7 @@ fn record_failure(out: &Path, log: &RunLog, problem: &str) -> Result<String> {
     }
     let mut failed = log.clone();
     failed.problem = problem.to_owned();
+    failed.failure_kind = kind.as_str().to_owned();
     write_json_atomic(&out.join(format!("{stem}.meta.json")), &failed)?;
     Ok(stem)
 }
@@ -804,23 +1174,56 @@ fn tail(path: &Path, bytes: usize) -> String {
     String::from_utf8_lossy(&text[start..]).trim().to_owned()
 }
 
+/// 이번 실행의 셈.
+#[derive(Default)]
+struct Counts {
+    ran: usize,
+    timed_out: usize,
+    failed: usize,
+    interrupted: usize,
+}
+
 struct Shared<'a> {
     queue: Mutex<VecDeque<(Planned, RunLog)>>,
     actual_model: Mutex<Option<String>>,
     stop: AtomicBool,
     errors: Mutex<Vec<anyhow::Error>>,
-    done: Mutex<(usize, usize, usize)>, // (끝난 수, 시간 초과, 실패한 시도)
+    counts: Mutex<Counts>,
     total: usize,
     needs: HashMap<&'a str, &'a str>,
 }
 
+/// 실패 기록을 남기고 셈에 넣는다. 다시 돌 갈래가 아니면 오류로 멈춘다.
+fn fail(
+    options: &RunOptions<'_>,
+    shared: &Shared<'_>,
+    log: &RunLog,
+    problem: &str,
+    kind: FailureKind,
+) -> Result<()> {
+    record_failure(options.out, log, problem, kind)?;
+    // 끊긴 시도는 여기로 오지 않는다(신호는 [`execute`], 남은 출력은 [`run`] 이 따로 센다).
+    shared.counts.lock().expect("잠금").failed += 1;
+    ensure!(
+        kind.retry(),
+        "{}: {problem} — 다시 돌아도 같을 갈래({})라 멈춘다",
+        log.id,
+        kind.as_str()
+    );
+    Ok(())
+}
+
 /// 실행 하나를 돌린다. 결과 없는 시도는 기록하고 다시 돈다.
 ///
-/// - 응답(assistant 턴)을 한 번 이상 받은 뒤 시간 제한을 넘기면 끝난 실행이다(에이전트 실패로 센다).
+/// - 응답(합성이 아닌 assistant 턴)을 한 번 이상 받은 뒤 시간 제한을 넘기면 끝난 실행이다(에이전트 실패로 센다).
 /// - 응답이 한 번도 없으면(시간 초과 포함, init 이 없어도) 기반 실패로 보고 다시 돈다. 에이전트가 시도한 적이
 ///   없는 실행을 도달 0·토큰 0 으로 세지 않으려는 것이다.
-/// - 결과 줄이 없거나, 오류 결과(`is_error`·`api_error_status`)면 다시 돈다.
+/// - 결과 줄이 없거나 서버 쪽 오류 결과(`is_error`·`api_error_status` 5xx·529)면 다시 돈다. 429·그 밖 4xx 는 기록하고
+///   멈춘다([`FailureKind`]).
 /// - init 줄 없이 결과 줄이 오거나 init 이 조건과 어긋나면 격리를 확인할 수 없으므로 멈춘다.
+/// - 조건 기록을 쓰기 전에 작업 폴더 지문(과 b-mcp 색인 파일)을 다시 잰다. 바뀌었으면 그 실행을 실패로 남기고 멈춘다
+///   (기록을 먼저 쓰면 바뀐 트리에서 돈 실행이 이어 갈 때 끝난 것으로 건너뛰어진다 — PR #5 리뷰 재현).
+/// - 시도 사이에 멈춤 신호가 서 있으면 새 시도를 띄우지 않는다([`Stopped`]).
 fn run_one(
     options: &RunOptions<'_>,
     shared: &Shared<'_>,
@@ -835,37 +1238,51 @@ fn run_one(
     let text = prompt(planned.tools, need);
     let mut last_problem = String::new();
     for _ in 0..options.attempts {
-        let (mut log, transcript) = execute(options, claude, planned, expected, &text)?;
+        if options.signalled() {
+            return Err(Stopped.into());
+        }
+        let (mut log, transcript) = match execute(options, claude, planned, expected, &text) {
+            Err(error) if is_stopped(&error) => {
+                // execute 가 끊긴 시도를 이미 실패 기록(끊김)으로 옮겼다.
+                shared.counts.lock().expect("잠금").interrupted += 1;
+                return Err(error);
+            }
+            done => done?,
+        };
+        log.result_models = result_models(&transcript);
         match &transcript.init {
             Some(init) => {
+                log.init_profile = init_profile(init);
+                log.plugins = plugin_names(init);
+                log.agents = agent_names(init);
                 let problems =
                     isolation_problems(init, planned.tools, options.tree, &expected.cli_version);
                 if !problems.is_empty() {
                     let problem = format!("격리 확인 실패: {}", problems.join("; "));
-                    record_failure(options.out, &log, &problem)?;
-                    bail!("{}: {problem}", log.id);
+                    fail(options, shared, &log, &problem, FailureKind::Isolation)?;
                 }
-                log.init_profile = init_profile(init);
-                log.plugins = plugin_names(init);
             }
             None if transcript.result.is_some() => {
                 let problem = "격리 확인 실패: init 줄 없이 결과 줄이 왔다";
-                record_failure(options.out, &log, problem)?;
-                bail!("{}: {problem}", log.id);
+                fail(options, shared, &log, problem, FailureKind::Isolation)?;
             }
             None => {}
         }
         let stderr_tail = || tail(&options.out.join(format!("{}.stderr.txt", log.id)), 400);
-        let problem = if transcript.init.is_none() || transcript.turns.is_empty() {
-            Some(format!(
-                "응답 없음({}, 종료 {:?}): {}",
-                if log.timed_out {
-                    "시간 초과"
-                } else {
-                    "끝남"
-                },
-                log.exit,
-                stderr_tail()
+        let failure = if transcript.init.is_none() || transcript.turns.is_empty() {
+            Some((
+                format!(
+                    "응답 없음({}, 종료 {:?}, 합성 메시지 {}): {}",
+                    if log.timed_out {
+                        "시간 초과"
+                    } else {
+                        "끝남"
+                    },
+                    log.exit,
+                    transcript.synthetic,
+                    stderr_tail()
+                ),
+                FailureKind::NoResponse,
             ))
         } else if log.timed_out {
             None
@@ -876,26 +1293,27 @@ fn run_one(
                 {
                     None
                 }
-                Some(result) => Some(format!(
-                    "오류 결과(api_error_status {}): {}",
-                    result["api_error_status"],
-                    result["result"]
-                        .as_str()
-                        .unwrap_or("")
-                        .chars()
-                        .take(300)
-                        .collect::<String>()
+                Some(result) => Some((
+                    format!(
+                        "오류 결과(api_error_status {}): {}",
+                        result["api_error_status"],
+                        result["result"]
+                            .as_str()
+                            .unwrap_or("")
+                            .chars()
+                            .take(300)
+                            .collect::<String>()
+                    ),
+                    error_result_kind(&result["api_error_status"]),
                 )),
-                None => Some(format!(
-                    "결과 줄이 없다(종료 {:?}): {}",
-                    log.exit,
-                    stderr_tail()
+                None => Some((
+                    format!("결과 줄이 없다(종료 {:?}): {}", log.exit, stderr_tail()),
+                    FailureKind::NoResult,
                 )),
             }
         };
-        if let Some(problem) = problem {
-            record_failure(options.out, &log, &problem)?;
-            shared.done.lock().expect("잠금").2 += 1;
+        if let Some((problem, kind)) = failure {
+            fail(options, shared, &log, &problem, kind)?;
             last_problem = problem;
             continue;
         }
@@ -909,11 +1327,25 @@ fn run_one(
                         log.actual_model
                     );
                     drop(model);
-                    record_failure(options.out, &log, &problem)?;
-                    bail!("{}: {problem}", log.id);
+                    fail(options, shared, &log, &problem, FailureKind::ModelMismatch)?;
                 }
                 Some(_) => {}
             }
+        }
+        let (tree_now, _, _) = notes::tree_fingerprint(options.tree)?;
+        if tree_now != options.tree_fingerprint {
+            let problem = format!(
+                "작업 폴더 {} 가 바뀌었다(--jobs 가 2 이상이면 함께 돈 실행일 수도 있다)",
+                options.tree.display()
+            );
+            fail(options, shared, &log, &problem, FailureKind::Changed)?;
+        }
+        if planned.tools.uses_mcp()
+            && let Some(mcp) = options.mcp
+            && let Some(changed) = mcp.changed_files()?
+        {
+            let problem = format!("b-mcp 색인 파일이 바뀌었다: {changed}");
+            fail(options, shared, &log, &problem, FailureKind::Changed)?;
         }
         write_json_atomic(&meta_path(options.out, &log.id), &log)?;
         return Ok(log);
@@ -945,6 +1377,12 @@ fn execute(
         .stdin(Stdio::piped())
         .stdout(Stdio::from(fs::File::create(&stream_path)?))
         .stderr(Stdio::from(fs::File::create(&stderr_path)?));
+    if planned.tools.uses_mcp() {
+        let mcp = options
+            .mcp
+            .context("b-mcp 조건에는 MCP 서버 준비가 필요하다")?;
+        command.arg("--mcp-config").arg(&mcp.config_file);
+    }
     #[cfg(unix)]
     {
         // 시간 초과·멈춤 신호 때 자식이 띄운 프로세스까지 그룹째 끝내려고 새 프로세스 그룹으로 띄운다.
@@ -972,14 +1410,14 @@ fn execute(
         }
     }
     let search = match planned.tools {
-        Tools::A => None,
-        Tools::B => Some(
+        Tools::BBash => Some(
             options
                 .search
-                .context("B 조건에는 검색 도구 준비가 필요하다")?,
+                .context("b-bash 조건에는 검색 도구 준비가 필요하다")?,
         ),
+        Tools::A | Tools::BMcp => None,
     };
-    set_child_env(
+    set_agent_env(
         &mut command,
         options.env_pass,
         search,
@@ -1000,14 +1438,24 @@ fn execute(
             break (Some(status), false);
         }
         if options.signalled() {
-            // 조건 기록 없이 남은 출력은 이어 갈 때 "끊긴 실행"으로 옮겨진다.
-            kill_group(&mut child);
-            let _ = child.wait();
-            bail!("{id}: 멈춤 신호를 받아 실행을 끝냈다");
+            // 끊긴 시도는 바로 실패 기록(끊김)으로 옮긴다. 이어 갈 때 다시 돈다.
+            let status = stop_group(&mut child);
+            let log = RunLog {
+                exit: status.and_then(|s| s.code()),
+                wall_secs: start.elapsed().as_secs_f64(),
+                started_unix,
+                ..expected.clone()
+            };
+            record_failure(
+                options.out,
+                &log,
+                &format!("{}로 끊겼다", signal_label()),
+                FailureKind::Interrupted,
+            )?;
+            return Err(Stopped.into());
         }
         if Instant::now() >= deadline {
-            kill_group(&mut child);
-            break (child.wait().ok(), true);
+            break (stop_group(&mut child), true);
         }
         std::thread::sleep(Duration::from_millis(200));
     };
@@ -1038,8 +1486,12 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
     ensure!(options.attempts >= 1, "--attempts 는 1 이상이다");
     ensure!(!options.arms.is_empty(), "조건이 없다");
     ensure!(
-        !options.arms.contains(&Tools::B) || options.search.is_some(),
-        "B 조건에는 검색 도구 준비가 필요하다"
+        !options.arms.contains(&Tools::BBash) || options.search.is_some(),
+        "b-bash 조건에는 검색 도구 준비가 필요하다"
+    );
+    ensure!(
+        !options.arms.contains(&Tools::BMcp) || options.mcp.is_some(),
+        "b-mcp 조건에는 MCP 서버 준비가 필요하다"
     );
     for (qid, need) in options.tasks {
         ensure!(
@@ -1066,9 +1518,27 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
         "{} 가 내보낸 뒤 바뀌었다",
         options.tree.display()
     );
+    // 상대 경로면 `ZDOTDIR` 이 자식의 작업 폴더(트리) 기준으로 풀려 없는 폴더가 된다(PR #5 재확인). 만든 뒤 절대 경로로.
     fs::create_dir_all(options.out)?;
-    let _lock = OutLock::acquire(options.out)?;
-    let zdotdir = options.out.join(EMPTY_ZDOTDIR);
+    let out = fs::canonicalize(options.out)
+        .with_context(|| format!("{} 를 풀지 못했다", options.out.display()))?;
+    let options = &RunOptions {
+        out: &out,
+        ..*options
+    };
+    let _lock = match options.lock {
+        Some(lock) => {
+            ensure!(
+                lock.out == out,
+                "받은 잠금({})이 출력 폴더 {} 의 것이 아니다",
+                lock.out.display(),
+                out.display()
+            );
+            None
+        }
+        None => Some(OutLock::acquire(&out)?),
+    };
+    let zdotdir = out.join(EMPTY_ZDOTDIR);
     fs::create_dir_all(&zdotdir)?;
     for name in ZSH_STARTUP_FILES {
         ensure!(
@@ -1078,9 +1548,9 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
         );
     }
     let claude = pin_claude(options.claude)?;
-    // 판 확인도 실험 호출(A 조건)과 같은 비운 환경으로 부른다(부모 환경이 claude 실행 파일에 가지 않게).
+    // 판 확인도 실험 호출(a 조건)과 같은 비운 환경으로 부른다(부모 환경이 claude 실행 파일에 가지 않게).
     let mut version = Command::new(&claude);
-    set_child_env(&mut version, options.env_pass, None, Some(&zdotdir))?;
+    set_agent_env(&mut version, options.env_pass, None, Some(&zdotdir))?;
     let cli_version = crate::judge::version_of(version);
     ensure!(
         cli_version != "?",
@@ -1092,6 +1562,8 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
         .iter()
         .map(|(name, _)| name.clone())
         .collect();
+    let env_values: BTreeMap<String, String> = options.env_pass.iter().cloned().collect();
+    let env_set = agent_env_label();
     let qids: Vec<String> = options.tasks.iter().map(|(qid, _)| qid.clone()).collect();
     let planned = plan(&qids, options.reps, options.arms, options.seed);
     let needs: HashMap<&str, &str> = options
@@ -1102,10 +1574,10 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
 
     // 폴더에 이미 있는 실행(계획 밖 포함)의 실제 모델은 하나여야 한다.
     let mut models = BTreeSet::new();
-    for entry in fs::read_dir(options.out)? {
+    for entry in fs::read_dir(&out)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
         if name.ends_with(".meta.json") && !name.contains(".failed-") {
-            let log = read_log(&options.out.join(&name))?;
+            let log = read_log(&out.join(&name))?;
             if !log.actual_model.is_empty() {
                 models.insert(log.actual_model);
             }
@@ -1118,7 +1590,7 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
 
     let mut queue = VecDeque::new();
     let mut skipped = 0;
-    let mut failed_before = 0;
+    let mut interrupted_before = 0;
     for item in &planned {
         let id = item.id();
         let text = prompt(item.tools, needs[item.qid.as_str()]);
@@ -1134,37 +1606,54 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
             tree: options.tree_fingerprint.to_owned(),
             search: match item.tools {
                 Tools::A => String::new(),
-                Tools::B => options
+                Tools::BBash => options
                     .search
                     .map(|s| s.condition.clone())
                     .unwrap_or_default(),
+                Tools::BMcp => options.mcp.map(|m| m.condition.clone()).unwrap_or_default(),
             },
             env_removed: Vec::new(),
             env_passed: env_passed.clone(),
+            env_values: env_values.clone(),
+            env_set: env_set.clone(),
             shell_startup: EMPTY_ZDOTDIR.to_owned(),
             timeout_secs: options.timeout.as_secs(),
+            jobs: options.jobs,
+            seed: options.seed,
             claude_path: claude.to_string_lossy().into_owned(),
             actual_model: String::new(),
+            result_models: Vec::new(),
             init_profile: String::new(),
             plugins: Vec::new(),
+            agents: Vec::new(),
+            mcp: match item.tools {
+                Tools::BMcp => options.mcp.map(|m| m.record.clone()),
+                Tools::A | Tools::BBash => None,
+            },
             timed_out: false,
             exit: None,
             wall_secs: 0.0,
             started_unix: 0,
             problem: String::new(),
+            failure_kind: String::new(),
         };
-        let meta = meta_path(options.out, &id);
+        let meta = meta_path(&out, &id);
         if meta.exists() {
             let log = read_log(&meta)?;
             let differences = log.condition_differences(&expected);
             if !differences.is_empty() {
-                let hint = if differences.contains(&"CLI 판") {
+                let hint = if !differences.contains(&"CLI 판") {
+                    String::new()
+                } else if log.claude_path.is_empty() {
+                    format!(
+                        " 이 폴더의 기록에는 claude 실행 파일 경로가 없다(옛 기록) — 그 판({})의 파일을 --claude 로 준다",
+                        log.cli_version
+                    )
+                } else {
                     format!(
                         " 이 폴더는 {} 로 돌았다 — 같은 판으로 이으려면 --claude 로 그 파일을 준다",
                         log.claude_path
                     )
-                } else {
-                    String::new()
                 };
                 bail!(
                     "{id} 가 다른 조건으로 이미 돌았다(다른 칸: {}) — 다른 --out 을 써라.{hint}",
@@ -1174,10 +1663,15 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
             skipped += 1;
             continue;
         }
-        // 조건 기록 없이 남은 출력은 끊긴 실행이다. 덮어쓰지 않고 실패 기록으로 옮긴다.
-        if options.out.join(format!("{id}.stream.jsonl")).exists() {
-            record_failure(options.out, &expected, "끊긴 실행(조건 기록 없음)")?;
-            failed_before += 1;
+        // 조건 기록 없이 남은 출력은 끊긴 실행(`kill -9` 등)이다. 덮어쓰지 않고 실패 기록으로 옮긴다.
+        if out.join(format!("{id}.stream.jsonl")).exists() {
+            record_failure(
+                &out,
+                &expected,
+                "끊긴 실행(조건 기록 없음)",
+                FailureKind::Interrupted,
+            )?;
+            interrupted_before += 1;
         }
         queue.push_back((item.clone(), expected));
     }
@@ -1188,7 +1682,10 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
         actual_model: Mutex::new(models.into_iter().next()),
         stop: AtomicBool::new(false),
         errors: Mutex::new(Vec::new()),
-        done: Mutex::new((0, 0, failed_before)),
+        counts: Mutex::new(Counts {
+            interrupted: interrupted_before,
+            ..Counts::default()
+        }),
         total,
         needs,
     };
@@ -1203,25 +1700,14 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
                     else {
                         break;
                     };
-                    // 실행이 끝날 때마다 작업 폴더가 그대로인지 본다(B 의 셸 명령이 쓰기를 했으면 바로 멈춘다).
-                    let checked = run_one(options, &shared, &claude, &item, &expected).and_then(|log| {
-                        let (tree_now, _, _) = notes::tree_fingerprint(options.tree)?;
-                        ensure!(
-                            tree_now == options.tree_fingerprint,
-                            "{} 가 끝난 뒤 작업 폴더 {} 가 바뀌었다(--jobs 가 2 이상이면 함께 돈 실행일 수도 있다)",
-                            log.id,
-                            options.tree.display()
-                        );
-                        Ok(log)
-                    });
-                    match checked {
+                    match run_one(options, &shared, &claude, &item, &expected) {
                         Ok(log) => {
-                            let mut done = shared.done.lock().expect("잠금");
-                            done.0 += 1;
-                            done.1 += usize::from(log.timed_out);
+                            let mut counts = shared.counts.lock().expect("잠금");
+                            counts.ran += 1;
+                            counts.timed_out += usize::from(log.timed_out);
                             eprintln!(
                                 "[{}/{}] {} {:.0}초{}",
-                                done.0,
+                                counts.ran,
                                 shared.total,
                                 log.id,
                                 log.wall_secs,
@@ -1232,7 +1718,11 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
                                 }
                             );
                         }
+                        // 끊긴 시도는 실패 기록(끊김)으로 남았다. 오류로 세지 않는다.
+                        Err(error) if is_stopped(&error) => break,
                         Err(error) => {
+                            // 다른 일꾼이 끝날 때까지 기다리지 않고 바로 알린다.
+                            eprintln!("오류: {}", format!("{error:#}").replace(['\n', '\r'], " "));
                             shared.stop.store(true, Ordering::SeqCst);
                             shared.errors.lock().expect("잠금").push(error);
                             break;
@@ -1243,17 +1733,26 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
         }
     });
     let errors = shared.errors.into_inner().expect("잠금");
-    let (ran, timed_out, failed_attempts) = shared.done.into_inner().expect("잠금");
+    let counts = shared.counts.into_inner().expect("잠금");
     if options.signalled() {
-        bail!(
-            "멈춤 신호를 받아 멈췄다({ran}개 끝남, {}개 남음) — 같은 명령으로 이어 간다. 끊긴 실행의 출력은 그때 <id>.failed-<n>.* 로 옮겨진다",
-            total - ran
-        );
+        // 신호 전후로 다른 일꾼이 진짜 오류로 멈췄으면 그것도 알린다(신호에 묻히지 않게).
+        let first_error = errors
+            .first()
+            .map(|error| format!(" 다른 일꾼의 첫 오류: {error:#}"))
+            .unwrap_or_default();
+        return Err(anyhow::Error::new(Stopped).context(format!(
+            "{}를 받아 멈췄다({}개 끝남, {}개 남음, 끊긴 시도 {}) — 같은 명령으로 이어 간다. 끊긴 시도는 <id>.failed-<n>.* 에 남았다.{first_error}",
+            signal_label(),
+            counts.ran,
+            total - counts.ran,
+            counts.interrupted
+        )));
     }
     if let Some(first) = errors.into_iter().next() {
         return Err(first.context(format!(
-            "실행을 멈췄다({ran}개 끝남, {}개 남음) — 원인을 고친 뒤 같은 명령으로 이어 간다",
-            total - ran
+            "실행을 멈췄다({}개 끝남, {}개 남음) — 원인을 고친 뒤 같은 명령으로 이어 간다",
+            counts.ran,
+            total - counts.ran
         )));
     }
     let (tree_after, _, _) = notes::tree_fingerprint(options.tree)?;
@@ -1263,19 +1762,29 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
         options.tree.display()
     );
     // 검색 도구가 끝까지 같은 사본·색인을 보았는지(사본이 바뀌었으면 `vault-search` 가 오류를 낸다).
-    if options.arms.contains(&Tools::B)
+    if options.arms.contains(&Tools::BBash)
         && let Some(search) = options.search
     {
         preflight_search(search, options.env_pass, "노트").context(
             "실험 끝의 vault-search 확인이 실패했다 — 실험 중에 사본이나 색인이 바뀌었을 수 있다",
         )?;
     }
+    if options.arms.contains(&Tools::BMcp)
+        && let Some(mcp) = options.mcp
+    {
+        if let Some(changed) = mcp.changed_files()? {
+            bail!("실험 중에 b-mcp 색인 파일이 바뀌었다: {changed}");
+        }
+        mcp.preflight(options.env_pass, "노트")
+            .context("실험 끝의 hapax mcp 확인이 실패했다")?;
+    }
     Ok(RunSummary {
         planned: planned.len(),
         skipped,
-        ran,
-        timed_out,
-        failed_attempts,
+        ran: counts.ran,
+        timed_out: counts.timed_out,
+        failed_attempts: counts.failed,
+        interrupted: counts.interrupted,
         cli_version,
         claude_path: claude.to_string_lossy().into_owned(),
         actual_model: shared
@@ -1284,13 +1793,17 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
             .expect("잠금")
             .unwrap_or_default(),
         env_passed,
+        env_set,
     })
 }
 
-/// 결과 글 마지막 ANSWER 줄의 경로 조각(최대 3개, 앞뒤 공백만 뗀 원문). 줄이 없으면 None.
+/// 결과 글 마지막 ANSWER 줄의 경로 조각(최대 3개, 앞뒤 공백만 뗀 원문). 줄이 없으면 None, 줄은 있는데 경로가
+/// 없으면 빈 목록(채점은 답 없음 `empty` 로 센다).
 ///
 /// 줄 앞 꾸밈(`*`·`` ` ``·`>`·`-`·`#`·`_`·`|`·공백)을 넘기고, `ANSWER:` 외에 `**ANSWER**:`·`ANSWER :`·전각 쌍점도
-/// 받는다(리뷰가 찾은 꼴. 첫 파일럿 채점에서는 0건이었다 — [`RunScore::answer_format`]).
+/// 받는다(리뷰가 찾은 꼴. 첫 파일럿 채점에서는 0건이었다 — [`RunScore::answer_format`]). 쌍점 바로 뒤의 `**`(굵게
+/// 닫기)는 떼지만 `_` 는 떼지 않는다 — `ANSWER:_inbox/a.md` 의 `_` 는 경로일 수 있다. 조각의 꾸밈은 [`resolve_answer`]
+/// 가 원문으로 못 찾을 때만 뗀다.
 pub fn parse_answer(text: &str) -> Option<Vec<String>> {
     let lead = |c: char| matches!(c, '*' | '`' | '>' | '-' | '#' | '_' | '|') || c.is_whitespace();
     let decoration_only = |s: &str| {
@@ -1310,8 +1823,9 @@ pub fn parse_answer(text: &str) -> Option<Vec<String>> {
         let Some(rest) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('：')) else {
             continue;
         };
+        // `**ANSWER:** …` 의 닫는 `**` 는 뗀다. `_` 는 떼지 않는다.
+        let rest = rest.trim_start_matches(|c: char| c == '*' || c.is_whitespace());
         let paths = rest
-            .trim_start_matches(['*', '_'])
             .split('|')
             .map(|path| path.trim().to_owned())
             .filter(|path| !decoration_only(path))
@@ -1322,7 +1836,7 @@ pub fn parse_answer(text: &str) -> Option<Vec<String>> {
     None
 }
 
-/// 트리의 파일 경로. NFC 로 맞춘 경로 → 원래 경로로도 찾는다.
+/// 트리의 파일 경로. 원래 경로 그대로 → NFC 로 맞춘 경로 순으로 찾는다.
 pub struct TreeFiles {
     exact: HashSet<String>,
     nfc: HashMap<String, String>,
@@ -1340,7 +1854,16 @@ impl TreeFiles {
         }
     }
 
+    /// 그대로 → `.md` 를 붙여 → NFC 로 → NFC 에 `.md` 를 붙여 찾는다. 원문을 먼저 보므로, 트리에 NFC·NFD 이름이 함께
+    /// 있어도 적힌 그대로의 파일이 맞는다.
     fn find(&self, path: &str) -> Option<String> {
+        let with_ext = format!("{path}.md");
+        if self.exact.contains(path) {
+            return Some(path.to_owned());
+        }
+        if self.exact.contains(&with_ext) {
+            return Some(with_ext);
+        }
         let nfc: String = path.nfc().collect();
         self.nfc
             .get(&nfc)
@@ -1349,23 +1872,76 @@ impl TreeFiles {
     }
 }
 
-/// `[글](경로)` 의 경로.
+/// `[글](경로)` 의 경로. 경로 안의 괄호는 짝을 맞춰 읽고(`a (1).md`), `<…>` 로 감싼 경로는 벗긴다.
 fn markdown_link_target(raw: &str) -> Option<&str> {
     let start = raw.find("](")? + 2;
-    let end = raw[start..].find(')')? + start;
-    Some(raw[start..end].trim())
+    let mut depth = 1usize;
+    for (offset, c) in raw[start..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let target = raw[start..start + offset].trim();
+                    return Some(
+                        target
+                            .strip_prefix('<')
+                            .and_then(|t| t.strip_suffix('>'))
+                            .unwrap_or(target),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
-/// ANSWER 경로 조각을 트리 기준 상대 경로로 맞춘다. 원문 그대로 → 꾸밈(`*`·`` ` ``·따옴표·대괄호·홑화살괄호)을 뗀
-/// 것 → 마크다운 링크의 경로 순으로 후보를 만든다. 후보마다 트리 절대 경로·`./` 를 떼고 NFC 로 맞춰, 그대로 또는
-/// `.md` 를 붙여 찾는다. 트리에 없으면 None.
+/// `%XX` 를 풀어 쓴 글(`%20` → 공백). `%` 가 없거나, 풀다 틀린 꼴을 만나거나, 푼 것이 UTF-8 이 아니면 None.
+fn percent_decode(text: &str) -> Option<String> {
+    if !text.contains('%') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// ANSWER 경로 조각을 트리 기준 상대 경로로 맞춘다. 후보는 원문 그대로 → 꾸밈(`*`·`` ` ``·따옴표·대괄호·홑화살괄호)을
+/// 뗀 것 → 거기에 `_` 까지 뗀 것 → 마크다운 링크의 경로 순이고, `%` 가 든 후보는 풀어 쓴 것도 뒤에 붙인다. 후보마다
+/// 트리 절대 경로·`./` 를 떼고 그대로·`.md` 를 붙여·NFC 로 찾는다([`TreeFiles::find`]). 트리에 없으면 None.
 fn resolve_answer(raw: &str, tree: &str, files: &TreeFiles) -> Option<String> {
-    let stripped = raw.trim_matches(|c: char| {
-        matches!(c, '*' | '`' | '"' | '\'' | '[' | ']' | '<' | '>') || c.is_whitespace()
-    });
-    [Some(raw), Some(stripped), markdown_link_target(raw)]
+    let decoration =
+        |c: char| matches!(c, '*' | '`' | '"' | '\'' | '[' | ']' | '<' | '>') || c.is_whitespace();
+    let stripped = raw.trim_matches(decoration);
+    let underscored = raw.trim_matches(|c: char| decoration(c) || c == '_');
+    let candidates: Vec<&str> = [
+        Some(raw),
+        Some(stripped),
+        Some(underscored),
+        markdown_link_target(raw),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let decoded: Vec<String> = candidates
+        .iter()
+        .filter_map(|c| percent_decode(c))
+        .collect();
+    candidates
         .into_iter()
-        .flatten()
+        .chain(decoded.iter().map(String::as_str))
         .find_map(|candidate| {
             let mut path = candidate
                 .strip_prefix(tree)
@@ -1546,6 +2122,93 @@ fn is_search_segment(segment: &Segment) -> bool {
     true
 }
 
+/// b-mcp 검색 도구 호출 하나의 입력.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SearchQuery {
+    /// `query` 인자(문자열이 아니면 JSON 글).
+    pub query: String,
+    /// `k` 인자(없으면 None — 서버 기본값 20).
+    pub k: Option<String>,
+    /// 거절·오류 없이 결과를 받았나.
+    pub ok: bool,
+}
+
+/// 질의가 "문장형"인지 가르는 규칙(결정 022 가 이 비율로 기본 팔을 다시 볼지 정한다). 셋 중 하나라도 맞으면 문장형이다.
+/// - `question_mark`: 물음표(`?`·`？`)가 있다.
+/// - `ending`: 끝(뒤쪽 공백·문장부호·닫는 따옴표·괄호를 뗀 뒤, NFC)이 [`QUESTION_ENDINGS`] 가운데 하나로 끝난다.
+/// - `long`: 공백으로 나눈 낱말이 [`SENTENCE_MIN_WORDS`] 개 이상이다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SentenceForm {
+    pub question_mark: bool,
+    pub ending: bool,
+    pub long: bool,
+}
+
+impl SentenceForm {
+    pub fn any(self) -> bool {
+        self.question_mark || self.ending || self.long
+    }
+
+    /// `queries.tsv` 칸: 맞은 규칙 글자(`q`·`e`·`l`)를 이은 것, 하나도 없으면 `-`.
+    fn label(self) -> String {
+        let mut label = String::new();
+        for (hit, letter) in [
+            (self.question_mark, 'q'),
+            (self.ending, 'e'),
+            (self.long, 'l'),
+        ] {
+            if hit {
+                label.push(letter);
+            }
+        }
+        if label.is_empty() {
+            label.push('-');
+        }
+        label
+    }
+}
+
+/// 의문 어미. `까` 는 `ㅂ니까`(`합니까`·`있습니까`)와 `ㄹ까`(`할까`)를 덮는다. 명사와 겹치는 것(`가요`(歌謠)·`인지`
+/// (認知)·`인가`(認可))과 `죠`·`니` 처럼 평서·명사 끝에도 흔한 것은 넣지 않았다.
+pub const QUESTION_ENDINGS: [&str; 6] = ["까", "까요", "나요", "는지", "는가", "냐"];
+/// 이만큼 이상의 낱말(공백 구분)이면 문장형으로 본다.
+pub const SENTENCE_MIN_WORDS: usize = 7;
+
+/// 질의의 낱말 수(공백 구분).
+pub fn query_words(query: &str) -> usize {
+    query.split_whitespace().count()
+}
+
+/// 질의가 문장형인지 규칙마다 본다([`SentenceForm`]).
+pub fn sentence_form(query: &str) -> SentenceForm {
+    let nfc: String = query.nfc().collect();
+    let tail = nfc.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '?' | '？'
+                    | '.'
+                    | '。'
+                    | '!'
+                    | '！'
+                    | '~'
+                    | '…'
+                    | '"'
+                    | '\''
+                    | ')'
+                    | '」'
+                    | '』'
+                    | '”'
+                    | '’'
+            )
+    });
+    SentenceForm {
+        question_mark: nfc.contains(['?', '？']),
+        ending: QUESTION_ENDINGS.iter().any(|ending| tail.ends_with(ending)),
+        long: query_words(&nfc) >= SENTENCE_MIN_WORDS,
+    }
+}
+
 /// 실행 하나의 지표.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunScore {
@@ -1556,9 +2219,10 @@ pub struct RunScore {
     pub timed_out: bool,
     /// 시간 초과인데 결과 줄은 있었나(답을 낸 뒤 늦게 끝난 실행. 사전 등록대로 실패로 센다).
     pub result_before_timeout: bool,
-    /// ANSWER 줄이 있었나.
+    /// 경로가 하나 이상 든 ANSWER 줄이 있었나.
     pub answered: bool,
-    /// ANSWER 를 읽은 규칙: `strict`(첫 파일럿 규칙과 같은 결과), `lenient`(넓힌 규칙에서만 이 결과), `none`(답 없음).
+    /// ANSWER 를 읽은 규칙: `strict`(첫 파일럿 규칙과 같은 결과), `lenient`(넓힌 규칙에서만 이 결과), `empty`(줄은
+    /// 있는데 경로가 없다), `none`(줄이 없다).
     pub answer_format: &'static str,
     /// ANSWER 원문 경로 조각(최대 3).
     pub answer: Vec<String>,
@@ -1586,16 +2250,21 @@ pub struct RunScore {
     /// 턴마다 usage 를 더한 처리 입력 토큰(결과 줄 합계와 대조용).
     pub turn_input_tokens: u64,
     pub turns: usize,
+    /// 턴으로 세지 않은 합성 메시지 수.
+    pub synthetic: usize,
     pub tool_calls: usize,
     pub tools_used: BTreeMap<String, usize>,
     pub tool_errors: usize,
     /// 결과 줄의 권한 거절 수.
     pub permission_denials: usize,
-    /// `vault-search` 조각이 든 Bash 호출 중 오류 없이 끝난 수와, 거절되거나 오류 난 수.
+    /// 검색 호출(b-bash: `vault-search` 조각이 든 Bash 호출, b-mcp: [`MCP_TOOL`] 호출) 가운데 오류 없이 끝난 수와,
+    /// 거절되거나 오류 난 수.
     pub search_calls: usize,
     pub search_failures: usize,
     /// 거절되지 않은 Bash 호출에서 `vault-search` 가 아닌 명령 조각 수(등록한 B 밖의 셸 사용).
     pub other_bash: usize,
+    /// b-mcp 검색 호출의 입력(나온 순서).
+    pub queries: Vec<SearchQuery>,
     pub wall_secs: f64,
     /// 명목 비용(결과 줄이 없으면 None).
     pub cost_usd: Option<f64>,
@@ -1634,8 +2303,9 @@ pub fn score_run(
     } else {
         (parse_answer(result_text), parse_answer_v1(result_text))
     };
-    let answered = answer.is_some();
+    let answer_line = answer.is_some();
     let answer = answer.unwrap_or_default();
+    let answered = !answer.is_empty();
     let paths: Vec<Option<String>> = answer
         .iter()
         .map(|raw| resolve_answer(raw, tree, files))
@@ -1645,8 +2315,10 @@ pub fn score_run(
             .map(|raw| resolve_answer_v1(raw, tree, files))
             .collect()
     });
-    let answer_format = if !answered {
+    let answer_format = if !answer_line {
         "none"
+    } else if !answered {
+        "empty"
     } else if strict_paths.as_ref() == Some(&paths) {
         "strict"
     } else {
@@ -1701,11 +2373,9 @@ pub fn score_run(
         .collect();
     let mut tools_used = BTreeMap::new();
     let (mut search_calls, mut search_failures, mut other_bash) = (0, 0, 0);
+    let mut queries = Vec::new();
     for (tool_id, name, input) in &transcript.tool_uses {
         *tools_used.entry(name.clone()).or_insert(0) += 1;
-        if name != "Bash" {
-            continue;
-        }
         let errored = transcript
             .tool_results
             .get(tool_id)
@@ -1717,6 +2387,27 @@ pub fn score_run(
         } else {
             !errored
         };
+        if name == MCP_TOOL {
+            let ok = ran && !errored;
+            if ok {
+                search_calls += 1;
+            } else {
+                search_failures += 1;
+            }
+            let text = |value: &Value| match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            queries.push(SearchQuery {
+                query: text(&input["query"]),
+                k: input.get("k").filter(|k| !k.is_null()).map(text),
+                ok,
+            });
+            continue;
+        }
+        if name != "Bash" {
+            continue;
+        }
         let segments = command_segments(input["command"].as_str().unwrap_or(""));
         let searches = segments.iter().filter(|s| is_search_segment(s)).count();
         if searches > 0 {
@@ -1753,6 +2444,7 @@ pub fn score_run(
         last_context: transcript.turns.last().map_or(0, |(_, u)| usage_input(u)),
         turn_input_tokens,
         turns: transcript.turns.len(),
+        synthetic: transcript.synthetic,
         tool_calls: transcript.tool_uses.len(),
         tools_used,
         tool_errors: transcript.tool_results.values().filter(|e| **e).count(),
@@ -1764,6 +2456,7 @@ pub fn score_run(
         search_calls,
         search_failures,
         other_bash,
+        queries,
         wall_secs: log.wall_secs,
         cost_usd,
         init_profile: transcript
@@ -1780,9 +2473,10 @@ pub fn score_run(
 }
 
 pub struct ScoreOptions<'a> {
-    /// `ab-run` 출력 폴더.
+    /// `ab-run` 출력 폴더(모델 하나 — 모델마다 다른 폴더로 돌리고 따로 채점한다).
     pub runs: &'a Path,
-    /// 판정(qrels). 여러 개면 합친다(같은 쌍의 등급이 다르면 오류).
+    /// 판정(qrels). 여러 개면 합친다. 같은 (qid, docid) 쌍이 두 파일에 있으면 오류다(개발·잠금 판정과 풀 밖 판정은
+    /// 쌍이 겹치지 않아야 한다).
     pub qrels: &'a [PathBuf],
     /// 내보낸 폴더의 트리(절대 경로)와 내보낼 때 잰 지문. 채점할 때 다시 재서 대조한다.
     pub tree: &'a Path,
@@ -1790,6 +2484,8 @@ pub struct ScoreOptions<'a> {
     /// 계획한 과제 id 와 반복 수. 과제 × 반복 × 두 조건이 다 차야 지표 파일을 쓴다.
     pub tasks: &'a [String],
     pub reps: usize,
+    /// 견줄 두 조건: 첫째가 a, 둘째가 B(b-mcp 또는 b-bash).
+    pub arms: [Tools; 2],
     /// 계획이 다 차지 않아도 지표 파일을 쓴다(중간 점검용).
     pub allow_partial: bool,
     pub out: &'a Path,
@@ -1801,31 +2497,101 @@ pub struct ArmSummary {
     pub timed_out: usize,
     /// 시간 초과인데 결과 줄이 있던 실행 수.
     pub result_before_timeout: usize,
+    /// 경로 없는 실행 수(ANSWER 줄이 없거나 비었다). 빈 줄은 `empty_answers` 에도 센다.
     pub unanswered: usize,
+    pub empty_answers: usize,
     /// 넓힌 ANSWER 규칙에서만 지금 결과로 읽힌 실행 수.
     pub lenient_answers: usize,
     pub missing_paths: usize,
-    /// 다시 돈 시도(`<id>.failed-<n>.meta.json`) 수.
+    /// 다시 돈(또는 멈춘) 실패 시도(`<id>.failed-<n>.meta.json`) 수. 끊긴 시도는 `interrupted_attempts` 에 따로 센다.
     pub failed_attempts: usize,
-    /// 지표별 실행 평균(값이 없는 실행 제외).
+    pub interrupted_attempts: usize,
+    /// 실패 시도의 원인 갈래별 수([`failure_kind`], 끊긴 시도 포함).
+    pub failed_by_kind: BTreeMap<String, usize>,
+    /// 지표별 실행 평균(값이 없는 실행 제외). 지표 파일을 쓴 채점에서, 쓴 지표만 낸다 — 판정이 덜 됐거나 계획이 덜 찬
+    /// 채점의 평균이 결과처럼 읽히지 않게.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub means: BTreeMap<String, f64>,
-    /// `vault-search` 를 한 번이라도 성공한 실행 비율.
+    /// 검색 도구를 한 번이라도 성공한 실행 비율.
     pub search_used: f64,
-    /// `vault-search` 를 시도라도 한 실행 비율.
+    /// 검색 도구를 시도라도 한 실행 비율.
     pub search_attempted: f64,
     pub search_failures: usize,
-    /// `vault-search` 가 아닌 Bash 명령 조각이 하나라도 실행된 실행 수와, 그 조각 수.
+    /// `vault-search` 가 아닌 Bash 명령 조각이 하나라도 실행된 실행 수와, 그 조각 수(b-bash).
     pub other_bash_runs: usize,
     pub other_bash: usize,
     pub permission_denials: usize,
+    /// 합성 메시지가 있던 실행 수(턴으로 세지 않았다).
+    pub synthetic_runs: usize,
+    /// b-mcp 검색 질의 집계(질의가 하나도 없으면 비어 있다).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queries: Option<QueryStats>,
     /// init 구성 지문별 실행 수.
     pub init_profiles: BTreeMap<String, usize>,
     /// 플러그인 이름 묶음별 실행 수.
     pub plugin_sets: BTreeMap<String, usize>,
 }
 
+/// b-mcp 검색 질의 집계(결정 022 의 입력). 거절·오류 난 호출의 질의도 넣는다(에이전트가 쓴 질의 꼴을 본다).
+#[derive(Debug, Default, Serialize)]
+pub struct QueryStats {
+    /// 검색 호출 수와 실행당 평균.
+    pub calls: usize,
+    pub calls_per_run: f64,
+    /// 질의 낱말 수(공백 구분)의 평균·중앙값.
+    pub words_mean: f64,
+    pub words_median: f64,
+    /// 문장형([`sentence_form`]) 질의 수와 비율.
+    pub sentence: usize,
+    pub sentence_ratio: f64,
+    /// 규칙별로 맞은 질의 수(한 질의가 여러 규칙에 맞을 수 있다): `question_mark`·`ending`·`long`.
+    pub sentence_rules: BTreeMap<String, usize>,
+    /// `k` 를 준 호출 수.
+    pub with_k: usize,
+}
+
+fn query_stats(runs: &[&RunScore]) -> Option<QueryStats> {
+    let queries: Vec<&SearchQuery> = runs.iter().flat_map(|s| &s.queries).collect();
+    if queries.is_empty() {
+        return None;
+    }
+    let words: Vec<f64> = queries
+        .iter()
+        .map(|q| query_words(&q.query) as f64)
+        .collect();
+    let forms: Vec<SentenceForm> = queries.iter().map(|q| sentence_form(&q.query)).collect();
+    let sentence = forms.iter().filter(|f| f.any()).count();
+    let mut rules = BTreeMap::new();
+    for (name, count) in [
+        (
+            "question_mark",
+            forms.iter().filter(|f| f.question_mark).count(),
+        ),
+        ("ending", forms.iter().filter(|f| f.ending).count()),
+        ("long", forms.iter().filter(|f| f.long).count()),
+    ] {
+        rules.insert(name.to_owned(), count);
+    }
+    Some(QueryStats {
+        calls: queries.len(),
+        calls_per_run: queries.len() as f64 / runs.len() as f64,
+        words_mean: mean(&words),
+        words_median: median(words).unwrap_or(0.0),
+        sentence,
+        sentence_ratio: sentence as f64 / queries.len() as f64,
+        sentence_rules: rules,
+        with_k: queries.iter().filter(|q| q.k.is_some()).count(),
+    })
+}
+
 #[derive(Debug, Serialize)]
 pub struct ScoreSummary {
+    /// 견준 두 조건(a, B).
+    pub conditions: [String; 2],
+    /// 이 폴더 실행의 `--model` 값과 실제 모델 ID(init 줄), 결과 줄 `modelUsage` 에 나온 모델 ID.
+    pub model: String,
+    pub actual_model: String,
+    pub result_models: BTreeSet<String>,
     pub runs: usize,
     pub tasks: usize,
     /// 두 조건 모두 실행이 있는 과제 수(짝 비교 단위).
@@ -1842,7 +2608,7 @@ pub struct ScoreSummary {
     /// 값이 없는 실행이 있어 두 조건 모두 쓰지 않은 지표와 사유.
     pub skipped_metrics: BTreeMap<String, String>,
     /// B 가 API 응답마다 더 싣는 고정 맥락: 과제마다 첫 턴 맥락의 (B 평균 − A 평균), 그 중앙값.
-    /// `input_tokens_net.b.tsv`(B 처리 입력 − 이 값 × 턴 수)를 낸다. 사후 보조 분석용이다.
+    /// `input_tokens_net.<B>.tsv`(B 처리 입력 − 이 값 × 턴 수)를 낸다. 사후 보조 분석용이다.
     pub b_fixed_overhead: Option<f64>,
     pub arms: BTreeMap<String, ArmSummary>,
 }
@@ -1864,8 +2630,26 @@ const METRICS: [Metric; 11] = [
     ("cost_usd", |s| s.cost_usd),
 ];
 
-/// 지표 파일이 아닌 덧붙인 출력(지난 채점의 것을 지울 때 함께 지운다).
-const EXTRA_OUTPUTS: [&str; 2] = ["search_used.b.tsv", "input_tokens_net.b.tsv"];
+/// 지표 파일이 아닌 덧붙인 출력의 이름 머리(`<머리>.<조건>.tsv`). 지난 채점의 것을 지울 때 함께 지운다.
+const EXTRA_OUTPUTS: [&str; 2] = ["search_used", "input_tokens_net"];
+/// 조건 이름이 붙은 지난 채점 출력인가(모든 조건 이름을 본다 — 조건을 바꿔 다시 채점해도 옛 파일이 남지 않게).
+fn is_metric_output(name: &str) -> bool {
+    let all = [Tools::A, Tools::BBash, Tools::BMcp];
+    METRICS
+        .iter()
+        .map(|(metric, _)| *metric)
+        .chain(EXTRA_OUTPUTS)
+        .any(|head| {
+            all.iter()
+                .any(|tools| name == format!("{head}.{}.tsv", tools.name()))
+        })
+        // 조건 이름이 `b` 하나이던 옛 채점의 출력.
+        || METRICS
+            .iter()
+            .map(|(metric, _)| *metric)
+            .chain(EXTRA_OUTPUTS)
+            .any(|head| name == format!("{head}.b.tsv"))
+}
 
 fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
@@ -1897,6 +2681,7 @@ fn check_single_condition(logs: &[RunLog]) -> Result<()> {
             ("트리".to_owned(), log.tree.clone()),
             ("넘긴 환경".to_owned(), log.env_passed.join(",")),
             ("지운 환경".to_owned(), log.env_removed.join(",")),
+            ("고정 환경".to_owned(), log.env_set.join(",")),
             ("셸 시작 파일".to_owned(), log.shell_startup.clone()),
             ("제한 시간".to_owned(), log.timeout_secs.to_string()),
             (format!("{arm} 플래그"), log.flags.clone()),
@@ -1918,24 +2703,40 @@ fn check_single_condition(logs: &[RunLog]) -> Result<()> {
     Ok(())
 }
 
-/// 실행 기록에 점수를 매겨 `runs.tsv`·`unjudged.tsv`·`missing.tsv`·`<지표>.<a|b>.tsv`·`summary.json` 을 쓴다.
-pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
-    ensure!(options.reps >= 1, "--reps 는 1 이상이다");
-    let mut grades: HashMap<(String, String), i32> = HashMap::new();
-    for path in options.qrels {
+/// 판정 파일들을 합친다. 같은 (qid, docid) 쌍이 두 파일에 있으면(등급이 같아도) 오류다.
+fn merge_qrels(paths: &[PathBuf]) -> Result<HashMap<(String, String), i32>> {
+    let mut grades: HashMap<(String, String), (i32, usize)> = HashMap::new();
+    for (index, path) in paths.iter().enumerate() {
         let qrels = Qrels::from_path(path)?;
         for (qid, judgments) in qrels.iter() {
             for (docid, &grade) in judgments {
                 let key = (qid.to_owned(), docid.clone());
-                if let Some(previous) = grades.insert(key, grade) {
-                    ensure!(
-                        previous == grade,
-                        "({qid}, {docid}) 의 등급이 판정 파일마다 다르다({previous}, {grade})"
+                if let Some((_, first)) = grades.insert(key, (grade, index)) {
+                    bail!(
+                        "({qid}, {docid}) 가 판정 파일 {} 와 {} 에 모두 있다 — 판정 파일끼리 쌍이 겹치면 어느 판정을 쓸지 정할 수 없다",
+                        paths[first].display(),
+                        path.display()
                     );
                 }
             }
         }
     }
+    Ok(grades
+        .into_iter()
+        .map(|(key, (grade, _))| (key, grade))
+        .collect())
+}
+
+/// 실행 기록에 점수를 매겨 `runs.tsv`·`unjudged.tsv`·`missing.tsv`·`queries.tsv`·`<지표>.<조건>.tsv`·`summary.json`
+/// 을 쓴다.
+pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
+    ensure!(options.reps >= 1, "--reps 는 1 이상이다");
+    let [arm_a, arm_b] = options.arms;
+    ensure!(
+        arm_a == Tools::A && arm_b != Tools::A,
+        "채점은 a 와 B 조건 하나(b-mcp·b-bash)를 견준다"
+    );
+    let grades = merge_qrels(options.qrels)?;
     let (tree_now, _, _) = notes::tree_fingerprint(options.tree)?;
     ensure!(
         tree_now == options.tree_fingerprint,
@@ -1957,14 +2758,14 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         .collect::<Result<_>>()?;
     names.sort();
     let mut logs = Vec::new();
-    let mut failed_attempts: BTreeMap<Tools, usize> = BTreeMap::new();
+    let mut failures: BTreeMap<Tools, Vec<RunLog>> = BTreeMap::new();
     for name in &names {
         if !name.ends_with(".meta.json") {
             continue;
         }
         let log = read_log(&options.runs.join(name))?;
         if name.contains(".failed-") {
-            *failed_attempts.entry(log.tools).or_insert(0) += 1;
+            failures.entry(log.tools).or_default().push(log);
             continue;
         }
         ensure!(
@@ -2006,6 +2807,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
     let opt = |v: Option<f64>| v.map_or("?".to_owned(), |v| v.to_string());
     let opt_u = |v: Option<u64>| v.map_or("?".to_owned(), |v| v.to_string());
     let mut missing_text = String::new();
+    let mut queries_text = String::new();
     let flat = |text: &str| text.replace(['\t', '\n', '\r'], " ");
     for (s, transcript) in &scores {
         writeln!(
@@ -2058,36 +2860,59 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
                 .and_then(|r| r["result"].as_str())
                 .unwrap_or("");
             let start = text.char_indices().rev().nth(199).map_or(0, |(i, _)| i);
-            writeln!(missing_text, "{}\tnone\t{}", s.id, flat(&text[start..]))?;
+            writeln!(
+                missing_text,
+                "{}\t{}\t{}",
+                s.id,
+                s.answer_format,
+                flat(&text[start..])
+            )?;
         }
         for (raw, path) in s.answer.iter().zip(&s.paths) {
             if path.is_none() {
                 writeln!(missing_text, "{}\tmissing\t{}", s.id, flat(raw))?;
             }
         }
+        // b-mcp 검색 질의(비공개 출력 — 질의 글은 과제에서 나온다).
+        for (n, q) in s.queries.iter().enumerate() {
+            writeln!(
+                queries_text,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                s.id,
+                s.qid,
+                s.rep,
+                n + 1,
+                q.k.as_deref().unwrap_or("-"),
+                q.ok,
+                query_words(&q.query),
+                sentence_form(&q.query).label(),
+                flat(&q.query)
+            )?;
+        }
     }
     fs::write(options.out.join("runs.tsv"), table)?;
-    let missing_path = options.out.join("missing.tsv");
-    if missing_text.is_empty() {
-        if missing_path.exists() {
-            fs::remove_file(&missing_path)?;
+    let write_or_remove = |name: &str, text: &str, header: &str| -> Result<()> {
+        let path = options.out.join(name);
+        if text.is_empty() {
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+        } else {
+            fs::write(&path, format!("{header}{text}"))?;
         }
-    } else {
-        fs::write(&missing_path, &missing_text)?;
+        Ok(())
+    };
+    write_or_remove("missing.tsv", &missing_text, "")?;
+    write_or_remove(
+        "queries.tsv",
+        &queries_text,
+        "id\tqid\trep\tn\tk\tok\twords\tsentence\tquery\n",
+    )?;
+    let mut unjudged_text = String::new();
+    for (qid, path) in &unjudged {
+        writeln!(unjudged_text, "{qid}\t{path}")?;
     }
-
-    let unjudged_path = options.out.join("unjudged.tsv");
-    if unjudged.is_empty() {
-        if unjudged_path.exists() {
-            fs::remove_file(&unjudged_path)?;
-        }
-    } else {
-        let mut text = String::new();
-        for (qid, path) in &unjudged {
-            writeln!(text, "{qid}\t{path}")?;
-        }
-        fs::write(&unjudged_path, text)?;
-    }
+    write_or_remove("unjudged.tsv", &unjudged_text, "")?;
 
     // 과제·조건별 실행 묶음과 계획 대조.
     let scores: Vec<RunScore> = scores.into_iter().map(|(s, _)| s).collect();
@@ -2098,7 +2923,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
     let mut incomplete = Vec::new();
     let planned: BTreeSet<&str> = options.tasks.iter().map(String::as_str).collect();
     for qid in options.tasks {
-        for tools in [Tools::A, Tools::B] {
+        for tools in options.arms {
             let n = groups.get(&(qid.clone(), tools)).map_or(0, Vec::len);
             if n != options.reps {
                 incomplete.push(format!("{qid} {}: {n}/{}", tools.name(), options.reps));
@@ -2106,7 +2931,9 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         }
     }
     for s in &scores {
-        if !planned.contains(s.qid.as_str()) {
+        if !options.arms.contains(&s.tools) {
+            incomplete.push(format!("{}: 계획 밖 조건 {}", s.id, s.tools.name()));
+        } else if !planned.contains(s.qid.as_str()) {
             incomplete.push(format!("{}: 계획 밖 과제", s.id));
         } else if s.rep > options.reps {
             incomplete.push(format!("{}: 계획 밖 반복", s.id));
@@ -2118,18 +2945,15 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         .iter()
         .copied()
         .filter(|qid| {
-            groups.contains_key(&((*qid).to_owned(), Tools::A))
-                && groups.contains_key(&((*qid).to_owned(), Tools::B))
+            groups.contains_key(&((*qid).to_owned(), arm_a))
+                && groups.contains_key(&((*qid).to_owned(), arm_b))
         })
         .collect();
     let reps: Vec<usize> = groups.values().map(Vec::len).collect();
     // 지난 채점의 지표 파일을 먼저 지운다. 이번에 못 쓰는 지표가 옛 값으로 남지 않게.
     for entry in fs::read_dir(options.out)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        let is_metric = METRICS.iter().any(|(metric, _)| {
-            name == format!("{metric}.a.tsv") || name == format!("{metric}.b.tsv")
-        }) || EXTRA_OUTPUTS.contains(&name.as_str());
-        if is_metric {
+        if is_metric_output(&name) {
             fs::remove_file(options.out.join(&name))?;
         }
     }
@@ -2141,7 +2965,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             let mut texts = [String::new(), String::new()];
             let mut without_value = 0;
             for qid in &paired {
-                for (slot, tools) in [Tools::A, Tools::B].into_iter().enumerate() {
+                for (slot, tools) in options.arms.into_iter().enumerate() {
                     let runs = &groups[&((*qid).to_owned(), tools)];
                     let values: Vec<f64> = runs.iter().filter_map(|s| value(s)).collect();
                     without_value += runs.len() - values.len();
@@ -2158,7 +2982,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
                 );
                 continue;
             }
-            for (slot, tools) in [Tools::A, Tools::B].into_iter().enumerate() {
+            for (slot, tools) in options.arms.into_iter().enumerate() {
                 fs::write(
                     options.out.join(format!("{metric}.{}.tsv", tools.name())),
                     &texts[slot],
@@ -2167,12 +2991,17 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         }
         let mut text = String::new();
         for qid in &paired {
-            let runs = &groups[&((*qid).to_owned(), Tools::B)];
+            let runs = &groups[&((*qid).to_owned(), arm_b)];
             let used = runs.iter().filter(|s| s.search_calls > 0).count();
             writeln!(text, "{qid}\t{}", used as f64 / runs.len() as f64)?;
         }
-        fs::write(options.out.join("search_used.b.tsv"), text)?;
-        // 사후 보조 분석: B 의 고정 맥락(Bash 도구 설명·안내 한 줄)을 응답마다 뺀 처리 입력.
+        fs::write(
+            options
+                .out
+                .join(format!("search_used.{}.tsv", arm_b.name())),
+            text,
+        )?;
+        // 사후 보조 분석: B 의 고정 맥락(도구 설명·안내 한 줄)을 응답마다 뺀 처리 입력.
         let task_mean = |qid: &str, tools: Tools, f: fn(&RunScore) -> f64| {
             mean(
                 &groups[&(qid.to_owned(), tools)]
@@ -2185,39 +3014,58 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             paired
                 .iter()
                 .map(|qid| {
-                    task_mean(qid, Tools::B, |s| s.first_context as f64)
-                        - task_mean(qid, Tools::A, |s| s.first_context as f64)
+                    task_mean(qid, arm_b, |s| s.first_context as f64)
+                        - task_mean(qid, arm_a, |s| s.first_context as f64)
                 })
                 .collect(),
         );
         if let Some(overhead) = b_fixed_overhead {
             let mut text = String::new();
             for qid in &paired {
-                let net: Vec<f64> = groups[&((*qid).to_owned(), Tools::B)]
+                let net: Vec<f64> = groups[&((*qid).to_owned(), arm_b)]
                     .iter()
                     .map(|s| s.input_tokens as f64 - overhead * s.turns as f64)
                     .collect();
                 writeln!(text, "{qid}\t{}", mean(&net))?;
             }
-            fs::write(options.out.join("input_tokens_net.b.tsv"), text)?;
+            fs::write(
+                options
+                    .out
+                    .join(format!("input_tokens_net.{}.tsv", arm_b.name())),
+                text,
+            )?;
         }
     }
 
     let mut arms = BTreeMap::new();
-    for tools in [Tools::A, Tools::B] {
+    for tools in [Tools::A, Tools::BBash, Tools::BMcp] {
         let runs: Vec<&RunScore> = scores.iter().filter(|s| s.tools == tools).collect();
         if runs.is_empty() {
             continue;
         }
         let fraction = |n: usize| n as f64 / runs.len() as f64;
+        let arm_failures = failures.get(&tools).map_or(&[][..], Vec::as_slice);
+        let mut failed_by_kind = BTreeMap::new();
+        for log in arm_failures {
+            *failed_by_kind
+                .entry(failure_kind(log).to_owned())
+                .or_insert(0) += 1;
+        }
+        let interrupted_attempts = failed_by_kind
+            .get(FailureKind::Interrupted.as_str())
+            .copied()
+            .unwrap_or(0);
         let mut summary = ArmSummary {
             runs: runs.len(),
             timed_out: runs.iter().filter(|s| s.timed_out).count(),
             result_before_timeout: runs.iter().filter(|s| s.result_before_timeout).count(),
             unanswered: runs.iter().filter(|s| !s.answered).count(),
+            empty_answers: runs.iter().filter(|s| s.answer_format == "empty").count(),
             lenient_answers: runs.iter().filter(|s| s.answer_format == "lenient").count(),
             missing_paths: runs.iter().map(|s| s.missing).sum(),
-            failed_attempts: failed_attempts.get(&tools).copied().unwrap_or(0),
+            failed_attempts: arm_failures.len() - interrupted_attempts,
+            interrupted_attempts,
+            failed_by_kind,
             means: BTreeMap::new(),
             search_used: fraction(runs.iter().filter(|s| s.search_calls > 0).count()),
             search_attempted: fraction(
@@ -2229,13 +3077,20 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             other_bash_runs: runs.iter().filter(|s| s.other_bash > 0).count(),
             other_bash: runs.iter().map(|s| s.other_bash).sum(),
             permission_denials: runs.iter().map(|s| s.permission_denials).sum(),
+            synthetic_runs: runs.iter().filter(|s| s.synthetic > 0).count(),
+            queries: query_stats(&runs),
             init_profiles: BTreeMap::new(),
             plugin_sets: BTreeMap::new(),
         };
-        for (metric, value) in METRICS {
-            let values: Vec<f64> = runs.iter().filter_map(|s| value(s)).collect();
-            if !values.is_empty() {
-                summary.means.insert(metric.to_owned(), mean(&values));
+        if metrics_written {
+            for (metric, value) in METRICS {
+                if skipped_metrics.contains_key(metric) {
+                    continue;
+                }
+                let values: Vec<f64> = runs.iter().filter_map(|s| value(s)).collect();
+                if !values.is_empty() {
+                    summary.means.insert(metric.to_owned(), mean(&values));
+                }
             }
         }
         for s in &runs {
@@ -2250,6 +3105,13 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         arms.insert(tools.name().to_owned(), summary);
     }
     let summary = ScoreSummary {
+        conditions: [arm_a.name().to_owned(), arm_b.name().to_owned()],
+        model: logs[0].model.clone(),
+        actual_model: logs[0].actual_model.clone(),
+        result_models: logs
+            .iter()
+            .flat_map(|log| log.result_models.iter().cloned())
+            .collect(),
         runs: scores.len(),
         tasks: tasks.len(),
         paired_tasks: paired.len(),
@@ -2284,6 +3146,8 @@ mod tests {
             "CLAUDE_EFFORT",
             "CLAUDE_CODE_PLUGIN_DIRS",
             "HAPAX_CACHE",
+            "HAPAX_CONFIG_DIR",
+            "ENABLE_TOOL_SEARCH",
             "ANTHROPIC_MODEL",
             "SSH_AUTH_SOCK",
             "DB_PASSWORD",
@@ -2298,64 +3162,106 @@ mod tests {
         );
     }
 
-    /// 가짜 claude: `mode` 파일대로 정상·응답 없음·일하다 시간 초과·오류 결과·출력 없음·init 어긋남·오래 머묾(`sleep`,
-    /// 자기와 자식의 pid 를 `pids` 에 적는다)을 흉내 내고, 받은 환경을 `env.log` 에 적는다.
+    #[cfg(unix)]
+    fn process_alive(pid: i32) -> bool {
+        // SAFETY: 신호 0 은 보내지 않고 있는지만 본다.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// 프로세스가 없거나 좀비다(손자는 init 이 거둘 때까지 잠깐 좀비로 남을 수 있다).
+    #[cfg(unix)]
+    fn gone(pid: i32) -> bool {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('Z')),
+            Err(_) => !process_alive(pid),
+        }
+    }
+
+    /// 가짜 claude: `mode` 파일대로 정상·응답 없음·일하다 시간 초과·오류 결과(529·429)·출력 없음·init 어긋남(도구·
+    /// 플러그인·메모리·MCP)·합성 메시지만·트리나 색인 고치기·오래 머묾(`sleep`, SIGTERM 을 무시하는 `stubborn`; 자기와
+    /// 자식의 pid 를 `pids` 에 적는다)을 흉내 내고, 받은 플래그·환경을 `env.log` 에 적는다. `--mcp-config` 파일이 있으면
+    /// MCP 서버 `hapax` 와 그 도구를 init 에 싣는다(진짜 claude 처럼).
     const FAKE_CLAUDE: &str = r##"#!/bin/sh
 d=$(dirname "$0")
-[ "$1" = "--version" ] && { echo "${HOME:-unset} ${DISABLE_AUTOUPDATER:-unset} ${ZDOTDIR:+zdot}" >> "$d/version.env"; cat "$d/version"; exit 0; }
-tools=""; perm=""; prev=""
+[ "$1" = "--version" ] && { echo "${HOME:-unset} ${DISABLE_AUTOUPDATER:-unset} ${ENABLE_TOOL_SEARCH:-unset} ${ZDOTDIR:+zdot}" >> "$d/version.env"; cat "$d/version"; exit 0; }
+tools=""; perm=""; mcp=""; settings=""; safe=nosafe; prev=""
 for a in "$@"; do
   case "$prev" in
     --tools) tools="$a" ;;
     --permission-mode) perm="$a" ;;
+    --mcp-config) mcp="$a" ;;
+    --settings) settings="$a" ;;
   esac
+  [ "$a" = "--safe-mode" ] && safe=safe
   prev="$a"
 done
 input=$(cat)
 mode=$(cat "$d/mode")
 if command -v vault-search >/dev/null 2>&1; then onpath=onpath; else onpath=offpath; fi
 if [ -d "${ZDOTDIR:-/nonexistent}" ]; then zdot=zdot; else zdot=nozdot; fi
-echo "$tools ${HOME:-unset} ${HAPAX_VAULT_CORPUS:-unset} ${DISABLE_AUTOUPDATER:-unset} $onpath $(printf '%s\n' "$input" | grep -c vault-search) $zdot" >> "$d/env.log"
+if [ -n "$mcp" ] && [ -f "$mcp" ]; then mcpcfg=mcp; else mcpcfg=nomcp; fi
+echo "$tools ${HOME:-unset} ${HAPAX_VAULT_CORPUS:-unset} ${DISABLE_AUTOUPDATER:-unset} ${ENABLE_TOOL_SEARCH:-unset} $onpath $(printf '%s\n' "$input" | grep -c vault-search) $(printf '%s\n' "$input" | grep -c mcp__hapax__search) $zdot $mcpcfg $safe $settings" >> "$d/env.log"
 [ "$mode" = crash ] && exit 1
 [ "$mode" = hang ] && { sleep 5; exit 0; }
 [ "$mode" = sleep ] && { sleep 30 & echo "$$ $!" > "$d/pids"; wait; exit 0; }
+[ "$mode" = stubborn ] && { trap '' TERM; sleep 30 & echo "$$ $!" > "$d/pids"; wait; exit 0; }
+[ "$mode" = touch ] && echo x >> a.md
+[ "$mode" = touchindex ] && echo x >> "$(dirname "$mcp")/index.idx"
 [ "$mode" = badtools ] && tools="Read,Write"
+[ "$mode" = toolsearch ] && tools="$tools,ToolSearch"
 plugins='[]'
 [ "$mode" = plugin ] && plugins='[{"name":"x","source":"x@local"}]'
+memory=''
+[ "$mode" = memory ] && memory=',"memory_paths":{"auto":"/x/memory"}'
 list=$(printf '%s' "$tools" | sed 's/[^,][^,]*/"&"/g')
-result='{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"result":"ANSWER: a.md","total_cost_usd":0.5,"num_turns":1,"usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4}}'
+servers='[]'
+if [ "$mcpcfg" = mcp ]; then
+  list="$list,\"mcp__hapax__search\""
+  servers='[{"name":"hapax","status":"connected"}]'
+  [ "$mode" = mcpfail ] && servers='[{"name":"hapax","status":"failed"}]'
+fi
+result='{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"result":"ANSWER: a.md","total_cost_usd":0.5,"num_turns":1,"modelUsage":{"claude-fake-1":{}},"usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4}}'
 [ "$mode" = noinit ] && { echo "$result"; exit 0; }
-printf '{"type":"system","subtype":"init","cwd":"%s","tools":[%s],"mcp_servers":[],"model":"%s","permissionMode":"%s","claude_code_version":"9.9.9","plugins":%s}\n' "$(pwd -P)" "$list" "$(cat "$d/model")" "$perm" "$plugins"
+printf '{"type":"system","subtype":"init","cwd":"%s","tools":[%s],"mcp_servers":%s,"model":"%s","permissionMode":"%s","claude_code_version":"9.9.9","plugins":%s,"agents":["statusline-setup"]%s}\n' "$(pwd -P)" "$list" "$servers" "$(cat "$d/model")" "$perm" "$plugins" "$memory"
 [ "$mode" = noturn ] && { echo "$result"; exit 0; }
-echo '{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":1},"content":[{"type":"text","text":"ANSWER: a.md"}]}}'
+[ "$mode" = synthetic ] && { echo '{"type":"assistant","message":{"id":"s1","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"API Error"}]}}'; sleep 5; exit 0; }
+echo '{"type":"assistant","message":{"id":"m1","model":"claude-fake-1","usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":1},"content":[{"type":"text","text":"ANSWER: a.md"}]}}'
 [ "$mode" = slowturn ] && { sleep 5; exit 0; }
 [ "$mode" = error ] && { printf '{"type":"result","subtype":"success","is_error":true,"api_error_status":529,"result":"API Error: 529"}\n'; exit 1; }
+[ "$mode" = ratelimit ] && { printf '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"API Error: 429"}\n'; exit 1; }
 echo "$result"
 "##;
 
+    /// 가짜 claude·검색 도구·MCP 서버와 작은 트리.
+    struct Fixture {
+        dir: PathBuf,
+        tree: PathBuf,
+        fingerprint: String,
+        claude: String,
+        search: SearchSetup,
+        mcp: crate::ab_mcp::McpSetup,
+        tasks: Vec<(String, String)>,
+        env_pass: Vec<(String, String)>,
+    }
+
     #[cfg(unix)]
-    #[test]
-    fn run_resumes_retries_and_guards_conditions() {
+    fn fixture(name: &str) -> Fixture {
         use crate::testutil::write_executable;
-        let dir = std::env::temp_dir().join(format!("hapax-ab-run-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hapax-ab-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("tree")).unwrap();
         fs::write(dir.join("tree/a.md"), "가\n").unwrap();
         let tree = fs::canonicalize(dir.join("tree")).unwrap();
         let (fingerprint, _, _) = notes::tree_fingerprint(&tree).unwrap();
-        // 실행 파일 둘은 다른 프로세스가 쓴다(이 프로세스가 쓰기 fd 를 열면 병렬 시험에서 ETXTBSY 가 날 수 있다).
+        // 실행 파일들은 다른 프로세스가 쓴다(이 프로세스가 쓰기 fd 를 열면 병렬 시험에서 ETXTBSY 가 날 수 있다).
         let script = dir.join("fake-claude");
         write_executable(&script, FAKE_CLAUDE);
         fs::write(dir.join("version"), "9.9.9 (Claude Code)\n").unwrap();
         fs::write(dir.join("model"), "claude-fake").unwrap();
-        let mode = |m: &str| fs::write(dir.join("mode"), m).unwrap();
-        let calls = || {
-            fs::read_to_string(dir.join("env.log"))
-                .unwrap_or_default()
-                .lines()
-                .count()
-        };
-        mode("ok");
+        fs::write(dir.join("mode"), "ok").unwrap();
         fs::create_dir_all(dir.join("bin")).unwrap();
         write_executable(&dir.join("bin/vault-search"), "#!/bin/sh\n");
         let search = SearchSetup {
@@ -2363,57 +3269,98 @@ echo "$result"
             condition: "s1".into(),
             env: vec![("HAPAX_VAULT_CORPUS".into(), "/c.json".into())],
         };
-        let tasks = vec![
-            ("p1".to_owned(), "첫 질문".to_owned()),
-            ("p2".to_owned(), "둘째 질문".to_owned()),
-        ];
-        let claude = script.to_string_lossy().into_owned();
-        // 부모 환경에서 PATH 만 넘긴다. HOME 은 부모에 있어도 자식에 가지 않아야 한다.
-        let env_pass = vec![("PATH".to_owned(), std::env::var("PATH").unwrap())];
-        let out = dir.join("out");
-        let base = RunOptions {
-            tree: &tree,
-            tree_fingerprint: &fingerprint,
-            tasks: &tasks,
-            reps: 1,
-            arms: &[Tools::A, Tools::B],
-            seed: 1,
-            model: "m",
-            claude: &claude,
-            timeout: Duration::from_secs(30),
-            jobs: 2,
-            attempts: 2,
-            out: &out,
-            search: Some(&search),
-            env_pass: &env_pass,
-            signal: None,
-        };
+        let mcp = crate::ab_mcp::McpSetup::fake(&dir.join("mcp"));
+        Fixture {
+            claude: script.to_string_lossy().into_owned(),
+            dir,
+            tree,
+            fingerprint,
+            search,
+            mcp,
+            tasks: vec![
+                ("p1".to_owned(), "첫 질문".to_owned()),
+                ("p2".to_owned(), "둘째 질문".to_owned()),
+            ],
+            // 부모 환경에서 PATH 만 넘긴다. HOME 은 부모에 있어도 자식에 가지 않아야 한다.
+            env_pass: vec![("PATH".to_owned(), std::env::var("PATH").unwrap())],
+        }
+    }
+
+    impl Fixture {
+        fn mode(&self, mode: &str) {
+            fs::write(self.dir.join("mode"), mode).unwrap();
+        }
+
+        fn calls(&self) -> Vec<String> {
+            fs::read_to_string(self.dir.join("env.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn options<'a>(&'a self, out: &'a Path, arms: &'a [Tools]) -> RunOptions<'a> {
+            RunOptions {
+                tree: &self.tree,
+                tree_fingerprint: &self.fingerprint,
+                tasks: &self.tasks,
+                reps: 1,
+                arms,
+                seed: 1,
+                model: "m",
+                claude: &self.claude,
+                timeout: Duration::from_secs(30),
+                jobs: 2,
+                attempts: 2,
+                out,
+                search: Some(&self.search),
+                mcp: Some(&self.mcp),
+                env_pass: &self.env_pass,
+                signal: None,
+                lock: None,
+            }
+        }
+    }
+
+    const ALL: [Tools; 3] = [Tools::A, Tools::BBash, Tools::BMcp];
+
+    #[cfg(unix)]
+    #[test]
+    fn run_resumes_and_guards_conditions() {
+        let fx = fixture("run");
+        let out = fx.dir.join("out");
+        let base = fx.options(&out, &ALL);
         let first = run(&base).unwrap();
-        assert_eq!((first.ran, first.skipped, first.timed_out), (4, 0, 0));
+        assert_eq!((first.ran, first.skipped, first.timed_out), (6, 0, 0));
         assert_eq!(first.actual_model, "claude-fake");
         assert_eq!(first.env_passed, ["PATH"]);
-        let mut seen: Vec<String> = fs::read_to_string(dir.join("env.log"))
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        assert_eq!(
+            first.env_set,
+            ["DISABLE_AUTOUPDATER=1", "ENABLE_TOOL_SEARCH=false"]
+        );
+        let mut seen = fx.calls();
         seen.sort();
-        // 넘기지 않은 HOME 은 없고, 검색 도구는 B 의 PATH·환경·프롬프트에만 있다. 자동 업데이트는 꺼져 있다.
+        // 넘기지 않은 HOME 은 없다. 자동 업데이트·도구 미루기는 꺼져 있다. 셸 시작 파일 폴더는 셋 다 받는다.
+        // `vault-search` 는 b-bash 의 PATH·환경·프롬프트에만, MCP 서버 설정과 그 안내는 b-mcp 에만 있다.
+        // `--safe-mode` 는 없고 자동 메모리를 끈다.
+        let line = |tools: &str, corpus: &str, path: &str, bash: u8, mcp: u8, cfg: &str| {
+            format!(
+                "{tools} unset {corpus} 1 false {path} {bash} {mcp} zdot {cfg} nosafe {AGENT_SETTINGS}"
+            )
+        };
+        let a = line("Read,Grep,Glob", "unset", "offpath", 0, 0, "nomcp");
+        let bmcp = line("Read,Grep,Glob", "unset", "offpath", 0, 1, "mcp");
+        let bbash = line("Read,Grep,Glob,Bash", "/c.json", "onpath", 1, 0, "nomcp");
         assert_eq!(
             seen,
-            [
-                "Read,Grep,Glob unset unset 1 offpath 0 zdot",
-                "Read,Grep,Glob unset unset 1 offpath 0 zdot",
-                "Read,Grep,Glob,Bash unset /c.json 1 onpath 1 zdot",
-                "Read,Grep,Glob,Bash unset /c.json 1 onpath 1 zdot",
-            ]
+            [&a, &a, &bmcp, &bmcp, &bbash, &bbash].map(String::clone)
         );
-        // 판 확인(`--version`)도 A 조건과 같은 비운 환경으로 부른다(PR #10 재확인).
+        // 판 확인(`--version`)도 실험과 같은 비운 환경으로 부른다(PR #10 재확인).
         assert_eq!(
-            fs::read_to_string(dir.join("version.env")).unwrap(),
-            "unset 1 zdot\n"
+            fs::read_to_string(fx.dir.join("version.env")).unwrap(),
+            "unset 1 false zdot\n"
         );
-        let log = read_log(&out.join("p1.r1.b.meta.json")).unwrap();
+        let log = read_log(&out.join("p1.r1.b-bash.meta.json")).unwrap();
         assert_eq!(
             (
                 log.search.as_str(),
@@ -2422,20 +3369,64 @@ echo "$result"
             ),
             ("s1", &["PATH".to_owned()][..], 30)
         );
+        assert!(log.mcp.is_none());
+        let log = read_log(&out.join("p1.r1.b-mcp.meta.json")).unwrap();
+        assert_eq!(log.search, fx.mcp.condition);
+        assert_eq!(log.mcp.as_ref(), Some(&fx.mcp.record));
+        assert!(
+            log.flags.ends_with("--mcp-config mcp.json"),
+            "{}",
+            log.flags
+        );
+        assert_eq!(log.result_models, ["claude-fake-1"]);
+        assert_eq!(log.agents, ["statusline-setup"]);
+        assert_eq!((log.jobs, log.seed), (2, 1));
+        assert_eq!(
+            log.env_values.get("PATH").map(String::as_str),
+            std::env::var("PATH").ok().as_deref()
+        );
+        assert_eq!(log.env_set, agent_env_label());
         assert_eq!(log.shell_startup, EMPTY_ZDOTDIR);
         assert!(out.join(EMPTY_ZDOTDIR).is_dir());
         assert_eq!(
             log.claude_path,
-            fs::canonicalize(&script).unwrap().to_string_lossy()
+            fs::canonicalize(&fx.claude).unwrap().to_string_lossy()
         );
         assert_eq!(log.init_profile.len(), 16);
-        assert!(!out.join("ab-run.lock").exists());
+        // 잠금 파일은 지우지 않는다(flock 은 프로세스가 끝나면 풀린다).
+        assert!(out.join("ab-run.lock").exists());
         // 다시 돌리면 부르지 않고 건너뛴다.
         let again = run(&base).unwrap();
-        assert_eq!((again.ran, again.skipped, calls()), (0, 4, 4));
+        assert_eq!((again.ran, again.skipped, fx.calls().len()), (0, 6, 6));
+
+        // 다른 ab-run 이 잡은 폴더에는 들어가지 않는다. 잡은 쪽이 잠금을 넘기면 들어간다. 놓으면 다시 잡을 수 있다.
+        let held = OutLock::acquire(&out).unwrap();
+        let error = run(&base).unwrap_err();
+        assert!(format!("{error:#}").contains("다른 ab-run"), "{error:#}");
+        let other = fx.dir.join("elsewhere");
+        fs::create_dir_all(&other).unwrap();
+        assert!(
+            run(&RunOptions {
+                lock: Some(&held),
+                ..fx.options(&other, &ALL)
+            })
+            .is_err()
+        );
+        assert_eq!(
+            run(&RunOptions {
+                lock: Some(&held),
+                ..base
+            })
+            .unwrap()
+            .skipped,
+            6
+        );
+        drop(held);
+        assert_eq!(run(&base).unwrap().skipped, 6);
+
         // ZDOTDIR 폴더에 셸 시작 파일이 생겼으면 돌지 않는다(시작 파일이 아닌 `.zcompdump` 는 괜찮다).
         fs::write(out.join(EMPTY_ZDOTDIR).join(".zcompdump"), "").unwrap();
-        assert_eq!(run(&base).unwrap().skipped, 4);
+        assert_eq!(run(&base).unwrap().skipped, 6);
         fs::write(out.join(EMPTY_ZDOTDIR).join(".zshenv"), "").unwrap();
         let error = run(&base).unwrap_err();
         assert!(
@@ -2462,46 +3453,75 @@ echo "$result"
             format!("{error:#}").contains("다른 칸: 제한 시간"),
             "{error:#}"
         );
-        // 셸 시작 파일을 막기 전(W2 파일럿)의 기록에는 이어 붙이지 않는다.
+        // 셸 시작 파일을 막기 전(W2 파일럿)·도구 미루기를 끄기 전의 기록에는 이어 붙이지 않는다.
         let meta = out.join("p1.r1.a.meta.json");
-        let mut old = read_log(&meta).unwrap();
+        let saved = read_log(&meta).unwrap();
+        let mut old = saved.clone();
         old.shell_startup.clear();
+        old.env_set = vec!["DISABLE_AUTOUPDATER=1".into()];
         write_json_atomic(&meta, &old).unwrap();
         let error = run(&base).unwrap_err();
         assert!(
-            format!("{error:#}").contains("다른 칸: 셸 시작 파일"),
+            format!("{error:#}").contains("다른 칸: 고정 환경·셸 시작 파일"),
             "{error:#}"
         );
-        old.shell_startup = EMPTY_ZDOTDIR.to_owned();
+        // 판이 다르고 실행 파일 경로가 없는 옛 기록이면 그렇다고 알린다.
+        let mut old = saved.clone();
+        old.cli_version = "1.0.0 (Claude Code)".into();
+        old.claude_path.clear();
         write_json_atomic(&meta, &old).unwrap();
+        let error = format!("{:#}", run(&base).unwrap_err());
+        assert!(
+            error.contains("경로가 없다(옛 기록)") && error.contains("1.0.0"),
+            "{error}"
+        );
+        write_json_atomic(&meta, &saved).unwrap();
         // 실제 모델이 바뀌면 새 실행을 기록하지 않고 멈춘다.
-        fs::write(dir.join("model"), "claude-other").unwrap();
+        fs::write(fx.dir.join("model"), "claude-other").unwrap();
         let error = run(&RunOptions { reps: 2, ..base }).unwrap_err();
         assert!(
             format!("{error:#}").contains("실제 모델 claude-other"),
             "{error:#}"
         );
-        fs::write(dir.join("model"), "claude-fake").unwrap();
+        fs::write(fx.dir.join("model"), "claude-fake").unwrap();
 
-        // 다른 ab-run 이 잡은 폴더에는 들어가지 않는다. 끝난 프로세스의 잠금은 치우고 들어간다.
-        fs::write(out.join("ab-run.lock"), format!("{}\n", std::process::id())).unwrap();
-        let error = run(&base).unwrap_err();
-        assert!(format!("{error:#}").contains("다른 ab-run"), "{error:#}");
-        let mut gone = Command::new("true").spawn().unwrap();
-        let gone_pid = gone.id();
-        gone.wait().unwrap();
-        fs::write(out.join("ab-run.lock"), format!("{gone_pid}\n")).unwrap();
-        assert_eq!(run(&base).unwrap().skipped, 4);
-        assert!(!out.join("ab-run.lock").exists());
+        // 상대 경로 --out 도 절대 경로로 풀어 자식에 준다(풀지 않으면 ZDOTDIR 이 트리 기준으로 풀려 없는 폴더가 된다).
+        // 시험의 작업 폴더는 패키지 폴더다. 루트까지 오르지 않는 상대 경로(작업 공간 target 아래)를 써야 트리에서
+        // 풀었을 때 다른 곳이 된다.
+        let target = Path::new("../../target");
+        if target.is_dir() {
+            let relative = target.join(format!("hapax-ab-rel-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&relative);
+            let before = fx.calls().len();
+            let ran = run(&fx.options(&relative, &[Tools::A])).unwrap();
+            assert_eq!(ran.ran, 2);
+            assert!(relative.join("p1.r1.a.meta.json").exists());
+            assert!(
+                fx.calls()[before..]
+                    .iter()
+                    .all(|line| line.contains(" zdot ")),
+                "{:?}",
+                &fx.calls()[before..]
+            );
+            fs::remove_dir_all(&relative).unwrap();
+        }
+        fs::remove_dir_all(&fx.dir).unwrap();
+    }
 
-        let one = |out: &'static str| RunOptions {
-            out: Box::leak(dir.join(out).into_boxed_path()),
-            arms: &[Tools::A],
-            tasks: &tasks[..1],
-            ..base
+    #[cfg(unix)]
+    #[test]
+    fn failures_are_classified_and_retried_by_kind() {
+        let fx = fixture("fail");
+        let one = |out: &str| RunOptions {
+            out: Box::leak(fx.dir.join(out).into_boxed_path()),
+            tasks: &fx.tasks[..1],
+            ..fx.options(Path::new(""), &[Tools::A])
+        };
+        let failed = |out: &str, n: usize| {
+            read_log(&fx.dir.join(format!("{out}/p1.r1.a.failed-{n}.meta.json"))).unwrap()
         };
         // 응답을 받은 뒤 시간을 넘긴 실행은 끝난 실행(실패)으로 친다.
-        mode("slowturn");
+        fx.mode("slowturn");
         let timed = run(&RunOptions {
             timeout: Duration::from_secs(1),
             ..one("slow")
@@ -2509,41 +3529,50 @@ echo "$result"
         .unwrap();
         assert_eq!((timed.ran, timed.timed_out), (1, 1));
         assert!(
-            read_log(&dir.join("slow/p1.r1.a.meta.json"))
+            read_log(&fx.dir.join("slow/p1.r1.a.meta.json"))
                 .unwrap()
                 .timed_out
         );
         // 응답이 한 번도 없는 시간 초과는 기반 실패로 다시 돌다가 멈춘다.
-        mode("hang");
+        fx.mode("hang");
         let error = run(&RunOptions {
             timeout: Duration::from_secs(1),
             ..one("hang")
         })
         .unwrap_err();
         assert!(format!("{error:#}").contains("2번 돌려도"), "{error:#}");
-        let failed = read_log(&dir.join("hang/p1.r1.a.failed-2.meta.json")).unwrap();
+        let log = failed("hang", 2);
         assert!(
-            failed.problem.contains("응답 없음(시간 초과"),
+            log.problem.contains("응답 없음(시간 초과"),
             "{}",
-            failed.problem
+            log.problem
         );
-        assert!(!dir.join("hang/p1.r1.a.meta.json").exists());
+        assert_eq!(failure_kind(&log), "no_response");
+        assert!(!fx.dir.join("hang/p1.r1.a.meta.json").exists());
+        // 합성 메시지(한도·API 오류 안내)는 응답이 아니다 — 그것뿐인 시간 초과는 끝난 실행이 아니라 다시 돈다.
+        fx.mode("synthetic");
+        let error = run(&RunOptions {
+            timeout: Duration::from_secs(1),
+            ..one("synthetic")
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("2번 돌려도"), "{error:#}");
+        let log = failed("synthetic", 1);
+        assert!(log.problem.contains("합성 메시지 1"), "{}", log.problem);
+        assert!(!fx.dir.join("synthetic/p1.r1.a.meta.json").exists());
 
-        // 오류 결과는 실패 기록으로 남기고 다시 돌다가 멈춘다. 고친 뒤 이으면 기록을 덮지 않는다.
-        let flaky = dir.join("flaky");
-        mode("error");
+        // 서버 쪽 오류 결과(529)는 실패 기록으로 남기고 다시 돌다가 멈춘다. 고친 뒤 이으면 기록을 덮지 않는다.
+        let flaky = fx.dir.join("flaky");
+        fx.mode("error");
         let error = run(&one("flaky")).unwrap_err();
         assert!(format!("{error:#}").contains("2번 돌려도"), "{error:#}");
-        let failed = read_log(&flaky.join("p1.r1.a.failed-2.meta.json")).unwrap();
-        assert!(
-            failed.problem.contains("API Error: 529"),
-            "{}",
-            failed.problem
-        );
+        let log = failed("flaky", 2);
+        assert!(log.problem.contains("API Error: 529"), "{}", log.problem);
+        assert_eq!(log.failure_kind, "error_result");
         assert!(!flaky.join("p1.r1.a.meta.json").exists());
         // 조건 기록 없이 출력만 남은 실패 번호(5)도 다시 쓰지 않는다.
         fs::write(flaky.join("p1.r1.a.failed-5.stream.jsonl"), "옛 출력\n").unwrap();
-        mode("crash");
+        fx.mode("crash");
         assert!(
             run(&RunOptions {
                 attempts: 1,
@@ -2551,17 +3580,12 @@ echo "$result"
             })
             .is_err()
         );
-        assert!(
-            read_log(&flaky.join("p1.r1.a.failed-6.meta.json"))
-                .unwrap()
-                .problem
-                .contains("응답 없음(끝남")
-        );
+        assert!(failed("flaky", 6).problem.contains("응답 없음(끝남"));
         assert_eq!(
             fs::read_to_string(flaky.join("p1.r1.a.failed-5.stream.jsonl")).unwrap(),
             "옛 출력\n"
         );
-        mode("noturn");
+        fx.mode("noturn");
         assert!(
             run(&RunOptions {
                 attempts: 1,
@@ -2569,108 +3593,168 @@ echo "$result"
             })
             .is_err()
         );
-        assert!(
-            read_log(&flaky.join("p1.r1.a.failed-7.meta.json"))
-                .unwrap()
-                .problem
-                .contains("응답 없음")
-        );
-        mode("ok");
+        assert!(failed("flaky", 7).problem.contains("응답 없음"));
+        fx.mode("ok");
         let fixed = run(&one("flaky")).unwrap();
         assert_eq!((fixed.ran, fixed.failed_attempts), (1, 0));
         assert!(flaky.join("p1.r1.a.failed-1.stream.jsonl").exists());
 
-        // 조건 기록 없이 남은 출력은 끊긴 실행으로 옮기고 다시 돈다.
-        let cut = dir.join("cut");
+        // 한도(429)는 다시 돌아도 같으므로 한 번에 멈춘다.
+        fx.mode("ratelimit");
+        let error = run(&one("limit")).unwrap_err();
+        assert!(format!("{error:#}").contains("rate_limit"), "{error:#}");
+        assert_eq!(failed("limit", 1).failure_kind, "rate_limit");
+        assert!(!fx.dir.join("limit/p1.r1.a.failed-2.meta.json").exists());
+
+        // 조건 기록 없이 남은 출력은 끊긴 실행으로 옮기고 다시 돈다. 끊긴 시도는 실패 시도로 세지 않는다.
+        fx.mode("ok");
+        let cut = fx.dir.join("cut");
         fs::create_dir_all(&cut).unwrap();
         fs::write(cut.join("p1.r1.a.stream.jsonl"), "{}\n").unwrap();
         let resumed = run(&one("cut")).unwrap();
-        assert_eq!((resumed.ran, resumed.failed_attempts), (1, 1));
-        assert!(
-            read_log(&cut.join("p1.r1.a.failed-1.meta.json"))
-                .unwrap()
-                .problem
-                .contains("끊긴 실행")
+        assert_eq!(
+            (resumed.ran, resumed.failed_attempts, resumed.interrupted),
+            (1, 0, 1)
         );
+        let log = failed("cut", 1);
+        assert!(log.problem.contains("끊긴 실행"));
+        assert_eq!(log.failure_kind, "interrupted");
 
-        // 멈춤 신호를 받으면 도는 실행을 그룹째(가짜 claude 와 그 자식) 끝내고 새 실행 없이 멈춘다. 잠금은 풀린다.
-        // 이어 가면 끊긴 실행의 출력을 실패 기록으로 옮기고 다시 돈다.
-        mode("sleep");
-        let signal = AtomicBool::new(false);
-        let error = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(20);
-                while !dir.join("pids").exists() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                std::thread::sleep(Duration::from_millis(200));
-                signal.store(true, Ordering::SeqCst);
-            });
-            run(&RunOptions {
-                signal: Some(&signal),
-                tasks: &tasks,
-                jobs: 1,
-                ..one("sig")
-            })
-            .unwrap_err()
-        });
-        assert!(format!("{error:#}").contains("멈춤 신호"), "{error:#}");
-        let pids: Vec<i32> = fs::read_to_string(dir.join("pids"))
-            .unwrap()
-            .split_whitespace()
-            .map(|pid| pid.parse().unwrap())
-            .collect();
-        assert_eq!(pids.len(), 2);
-        // 손자는 init 이 거둘 때까지 잠깐 좀비로 남을 수 있다.
-        let gone = |pid: i32| match fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat
-                .rsplit(')')
-                .next()
-                .is_some_and(|rest| rest.trim_start().starts_with('Z')),
-            Err(_) => !process_alive(pid),
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !pids.iter().all(|&pid| gone(pid)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(pids.iter().all(|&pid| gone(pid)), "{pids:?}");
-        let sig = dir.join("sig");
-        assert!(!sig.join("ab-run.lock").exists());
-        let started: Vec<String> = fs::read_dir(&sig)
-            .unwrap()
-            .filter_map(|entry| {
-                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-                name.ends_with(".stream.jsonl").then_some(name)
-            })
-            .collect();
-        // 신호 뒤에는 새 실행을 띄우지 않았다(과제 둘 가운데 하나만 시작했다).
-        assert_eq!(started.len(), 1, "{started:?}");
-        assert!(!fs::read_dir(&sig).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".meta.json")
-        }));
-        mode("ok");
-        let resumed = run(&RunOptions {
-            tasks: &tasks,
-            ..one("sig")
-        })
-        .unwrap();
-        assert_eq!((resumed.ran, resumed.failed_attempts), (2, 1));
-
-        // init 이 조건과 다르거나(도구·플러그인) 없으면 멈춘다.
+        // init 이 조건과 다르거나(도구·플러그인·메모리·도구 미루기) 없으면 한 번에 멈춘다.
         for (m, out, expected) in [
             ("badtools", "bad1", "격리 확인 실패: 도구"),
             ("plugin", "bad2", "내장이 아닌 플러그인"),
             ("noinit", "bad3", "init 줄 없이"),
+            ("memory", "bad4", "memory_paths 가 있다"),
+            ("toolsearch", "bad5", "ToolSearch"),
         ] {
-            mode(m);
+            fx.mode(m);
             let error = run(&one(out)).unwrap_err();
             assert!(format!("{error:#}").contains(expected), "{m}: {error:#}");
+            assert_eq!(failed(out, 1).failure_kind, "isolation", "{m}");
+            assert!(
+                !fx.dir
+                    .join(format!("{out}/p1.r1.a.failed-2.meta.json"))
+                    .exists(),
+                "{m}"
+            );
         }
-        fs::remove_dir_all(&dir).unwrap();
+        // b-mcp 의 서버가 붙지 않았으면 멈춘다.
+        fx.mode("mcpfail");
+        let error = run(&RunOptions {
+            arms: &[Tools::BMcp],
+            ..one("bad6")
+        })
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("MCP 서버가 hapax(connected) 하나가 아니다"),
+            "{error:#}"
+        );
+
+        // 실행이 b-mcp 색인을 바꾸면 조건 기록을 쓰지 않고 멈춘다.
+        fx.mode("touchindex");
+        let error = run(&RunOptions {
+            arms: &[Tools::BMcp],
+            ..one("index")
+        })
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("색인 파일이 바뀌었다"),
+            "{error:#}"
+        );
+        assert!(!fx.dir.join("index/p1.r1.b-mcp.meta.json").exists());
+        // 실행이 트리를 바꾸면 조건 기록을 쓰기 전에 알아챈다(기록을 먼저 쓰면 이어 갈 때 끝난 실행으로 건너뛴다).
+        fx.mode("touch");
+        let error = run(&one("touch")).unwrap_err();
+        assert!(format!("{error:#}").contains("가 바뀌었다"), "{error:#}");
+        assert!(!fx.dir.join("touch/p1.r1.a.meta.json").exists());
+        assert_eq!(failed("touch", 1).failure_kind, "changed");
+        fs::remove_dir_all(&fx.dir).unwrap();
+    }
+
+    /// 멈춤 신호를 받으면 도는 실행을 그룹째(가짜 claude 와 그 자식) 끝내고 새 실행·새 시도 없이 멈춘다. 끊긴 시도는
+    /// 바로 실패 기록(끊김)으로 남고, 이어 가면 다시 돈다. SIGTERM 을 무시하는 자식은 [`STOP_GRACE`] 뒤 SIGKILL 로 끝낸다.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_signal_ends_the_group_and_records_the_cut() {
+        let fx = fixture("sig");
+        for (mode, out) in [("sleep", "sig"), ("stubborn", "stubborn")] {
+            let _ = fs::remove_file(fx.dir.join("pids"));
+            fx.mode(mode);
+            let signal = AtomicBool::new(false);
+            let out_dir = fx.dir.join(out);
+            let (error, stop_took) = std::thread::scope(|scope| {
+                let flag = scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !fx.dir.join("pids").exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    signal.store(true, Ordering::SeqCst);
+                    Instant::now()
+                });
+                let error = run(&RunOptions {
+                    signal: Some(&signal),
+                    jobs: 1,
+                    arms: &[Tools::A],
+                    ..fx.options(&out_dir, &[Tools::A])
+                })
+                .unwrap_err();
+                let raised = flag.join().unwrap();
+                (error, raised.elapsed())
+            });
+            assert!(is_stopped(&error), "{mode}: {error:#}");
+            // 끊긴 시도는 실패 시도와 따로 센다.
+            assert!(
+                format!("{error:#}").contains("0개 끝남, 2개 남음, 끊긴 시도 1"),
+                "{error:#}"
+            );
+            // SIGTERM 을 무시하면 유예 뒤에 SIGKILL 로 끝낸다.
+            if mode == "stubborn" {
+                assert!(stop_took >= STOP_GRACE, "{stop_took:?}");
+            }
+            assert!(stop_took < Duration::from_secs(10), "{stop_took:?}");
+            let pids: Vec<i32> = fs::read_to_string(fx.dir.join("pids"))
+                .unwrap()
+                .split_whitespace()
+                .map(|pid| pid.parse().unwrap())
+                .collect();
+            assert_eq!(pids.len(), 2);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !pids.iter().all(|&pid| gone(pid)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(pids.iter().all(|&pid| gone(pid)), "{mode}: {pids:?}");
+            let names: Vec<String> = fs::read_dir(&out_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            // 신호 뒤에는 새 실행을 띄우지 않았다(과제 둘 가운데 하나만 시작했다). 끝난 실행 기록은 없다.
+            let started: Vec<&String> = names
+                .iter()
+                .filter(|name| name.ends_with(".stream.jsonl"))
+                .collect();
+            assert_eq!(started.len(), 1, "{started:?}");
+            assert!(started[0].contains(".failed-1."), "{started:?}");
+            assert!(
+                !names
+                    .iter()
+                    .any(|name| name.ends_with(".meta.json") && !name.contains(".failed-")),
+                "{names:?}"
+            );
+            let cut = names
+                .iter()
+                .find(|name| name.ends_with(".failed-1.meta.json"))
+                .unwrap();
+            let log = read_log(&out_dir.join(cut)).unwrap();
+            assert_eq!(log.failure_kind, "interrupted");
+            assert!(log.problem.contains("멈춤 신호"), "{}", log.problem);
+        }
+        // 이어 가면 끊긴 실행을 다시 돈다. 끊긴 시도는 실패 시도로 세지 않는다.
+        fx.mode("ok");
+        let resumed = run(&fx.options(&fx.dir.join("sig"), &[Tools::A])).unwrap();
+        assert_eq!((resumed.ran, resumed.failed_attempts), (2, 0));
+        fs::remove_dir_all(&fx.dir).unwrap();
     }
 
     #[test]
@@ -2679,6 +3763,48 @@ echo "$result"
         assert!(sh.is_absolute() && sh.is_file(), "{}", sh.display());
         assert_eq!(sh, fs::canonicalize(&sh).unwrap());
         assert!(pin_claude("hapax-no-such-command").is_err());
+    }
+
+    /// 파일럿 기록(`"tools": "b"`, 새 칸 없음)을 그대로 읽는다. 실패 원인 칸이 없으면 문구로 가른다.
+    #[test]
+    fn pilot_records_still_read() {
+        let mut value = serde_json::to_value(log("p1.r1.b", Tools::BBash)).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.insert("tools".into(), "b".into());
+        for key in [
+            "env_set",
+            "env_values",
+            "jobs",
+            "seed",
+            "agents",
+            "result_models",
+            "mcp",
+            "failure_kind",
+        ] {
+            object.remove(key);
+        }
+        object.insert(
+            "problem".into(),
+            "오류 결과(api_error_status 529): x".into(),
+        );
+        let old: RunLog = serde_json::from_value(value).unwrap();
+        assert_eq!(old.tools, Tools::BBash);
+        assert!(old.env_set.is_empty() && old.mcp.is_none());
+        assert_eq!(failure_kind(&old), "error_result");
+        let cut = RunLog {
+            problem: "끊긴 실행(조건 기록 없음)".into(),
+            ..old.clone()
+        };
+        assert_eq!(failure_kind(&cut), "interrupted");
+        // 새 기록에는 새 이름을 쓴다.
+        assert_eq!(
+            serde_json::to_value(Tools::BBash).unwrap(),
+            serde_json::json!("b-bash")
+        );
+        assert_eq!(
+            serde_json::to_value(Tools::BMcp).unwrap(),
+            serde_json::json!("b-mcp")
+        );
     }
 
     fn write_run(dir: &Path, id: &str, tools: Tools, answer: &str, tree: &str) {
@@ -2690,7 +3816,7 @@ echo "$result"
             serde_json::to_string(&log).unwrap(),
         )
         .unwrap();
-        let first = if tools == Tools::B { 700 } else { 500 };
+        let first = if tools == Tools::A { 500 } else { 700 };
         let turn = serde_json::json!({
             "type": "assistant",
             "message": {"id": "m1", "usage": {"input_tokens": first, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 1}, "content": []}
@@ -2734,10 +3860,11 @@ echo "$result"
             ),
         )
         .unwrap();
+        let b = Tools::BMcp;
         write_run(&runs, "p1.r1.a", Tools::A, "a.md", &fp);
-        write_run(&runs, "p1.r1.b", Tools::B, "b.md | ./a.md", &fp);
+        write_run(&runs, "p1.r1.b-mcp", b, "b.md | ./a.md", &fp);
         write_run(&runs, "p2.r1.a", Tools::A, "zz.md", &fp);
-        write_run(&runs, "p2.r1.b", Tools::B, "c", &fp);
+        write_run(&runs, "p2.r1.b-mcp", b, "c", &fp);
         let tasks = vec!["p1".to_owned(), "p2".to_owned()];
         let options = ScoreOptions {
             runs: &runs,
@@ -2746,53 +3873,75 @@ echo "$result"
             tree_fingerprint: &fp,
             tasks: &tasks,
             reps: 1,
+            arms: [Tools::A, b],
             allow_partial: false,
             out: &out,
         };
         let summary = score(&options).unwrap();
         assert!(summary.metrics_written && summary.complete);
+        assert_eq!(summary.conditions, ["a", "b-mcp"]);
+        assert_eq!(
+            (summary.model.as_str(), summary.actual_model.as_str()),
+            ("m", "claude-x")
+        );
         assert_eq!(
             (summary.paired_tasks, summary.reps_min, summary.reps_max),
             (2, 1, 1)
         );
         let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
         assert_eq!(read("reach.a.tsv"), "p1\t1\np2\t0\n");
-        assert_eq!(read("reach.b.tsv"), "p1\t0\np2\t1\n");
-        assert_eq!(read("any.b.tsv"), "p1\t1\np2\t1\n");
+        assert_eq!(read("reach.b-mcp.tsv"), "p1\t0\np2\t1\n");
+        assert_eq!(read("any.b-mcp.tsv"), "p1\t1\np2\t1\n");
         assert_eq!(read("top2.a.tsv"), "p1\t1\np2\t0\n");
         assert_eq!(read("input_tokens.a.tsv"), "p1\t10\np2\t10\n");
         assert_eq!(read("missing.tsv"), "p2.r1.a\tmissing\tzz.md\n");
         assert_eq!(summary.arms["a"].missing_paths, 1);
+        assert_eq!(summary.arms["a"].means["reach"], 0.5);
         // 첫 턴 맥락 차이(700 − 500)를 B 의 고정비로 보고, 처리 입력에서 턴마다 뺀다(사후 보조).
         assert_eq!(summary.b_fixed_overhead, Some(200.0));
-        assert_eq!(read("input_tokens_net.b.tsv"), "p1\t-190\np2\t-190\n");
-        // 반복이 늘어 풀 밖 답(p2 의 b.md)이 생기면 그 쌍을 적고, 옛 지표 파일을 남기지 않는다.
-        write_run(&runs, "p2.r2.b", Tools::B, "b.md", &fp);
+        assert_eq!(read("input_tokens_net.b-mcp.tsv"), "p1\t-190\np2\t-190\n");
+        // 반복이 늘어 풀 밖 답(p2 의 b.md)이 생기면 그 쌍을 적고, 옛 지표 파일과 평균을 남기지 않는다.
+        write_run(&runs, "p2.r2.b-mcp", b, "b.md", &fp);
         let summary = score(&options).unwrap();
         assert!(!summary.metrics_written && !summary.complete);
         assert_eq!(summary.unjudged_pairs, 1);
+        assert!(summary.arms["a"].means.is_empty());
         assert_eq!(read("unjudged.tsv"), "p2\tb.md\n");
-        assert!(!out.join("reach.a.tsv").exists() && !out.join("input_tokens_net.b.tsv").exists());
+        assert!(
+            !out.join("reach.a.tsv").exists() && !out.join("input_tokens_net.b-mcp.tsv").exists()
+        );
         // 그 쌍을 판정해 더해도 계획(반복 1)과 맞지 않으면 쓰지 않는다. 중간 점검으로 허락하면 쓴다.
         let extra = dir.join("extra.qrels");
         fs::write(&extra, format!("p2 0 {} 0\n", notes::docid("b.md"))).unwrap();
-        let both = [qrels.clone(), extra];
+        let both = [qrels.clone(), extra.clone()];
         let with_extra = ScoreOptions {
             qrels: &both,
             ..options
         };
         let summary = score(&with_extra).unwrap();
         assert!(!summary.metrics_written && !out.join("unjudged.tsv").exists());
-        assert_eq!(summary.incomplete, ["p2 b: 2/1", "p2.r2.b: 계획 밖 반복"]);
+        assert_eq!(
+            summary.incomplete,
+            ["p2 b-mcp: 2/1", "p2.r2.b-mcp: 계획 밖 반복"]
+        );
         let summary = score(&ScoreOptions {
             allow_partial: true,
             ..with_extra
         })
         .unwrap();
         assert!(summary.metrics_written);
-        assert_eq!(read("reach.b.tsv"), "p1\t0\np2\t0.5\n");
+        assert_eq!(read("reach.b-mcp.tsv"), "p1\t0\np2\t0.5\n");
         assert_eq!((summary.reps_min, summary.reps_max), (1, 2));
-        // 결과 줄이 없는 실행이 있으면 그 지표(출력 토큰·비용)는 두 조건 모두 쓰지 않는다.
+        // 같은 쌍이 두 판정 파일에 있으면 등급이 같아도 오류다.
+        let overlap = dir.join("overlap.qrels");
+        fs::write(&overlap, format!("p1 0 {} 2\n", notes::docid("a.md"))).unwrap();
+        let error = score(&ScoreOptions {
+            qrels: &[qrels.clone(), overlap],
+            ..options
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("모두 있다"), "{error:#}");
+        // 결과 줄이 없는 실행이 있으면 그 지표(출력 토큰·비용)는 두 조건 모두 쓰지 않고 평균도 내지 않는다.
         write_run(&runs, "p1.r2.a", Tools::A, "<시간 초과>", &fp);
         let summary = score(&ScoreOptions {
             allow_partial: true,
@@ -2801,12 +3950,36 @@ echo "$result"
         .unwrap();
         assert!(summary.skipped_metrics.contains_key("output_tokens"));
         assert!(summary.skipped_metrics.contains_key("cost_usd"));
+        assert!(!summary.arms["a"].means.contains_key("cost_usd"));
+        assert!(summary.arms["a"].means.contains_key("input_tokens"));
         assert!(
-            !out.join("output_tokens.a.tsv").exists() && !out.join("output_tokens.b.tsv").exists()
+            !out.join("output_tokens.a.tsv").exists()
+                && !out.join("output_tokens.b-mcp.tsv").exists()
         );
         assert!(out.join("input_tokens.a.tsv").exists());
         assert!(read("missing.tsv").contains("p1.r2.a\tnone\t"));
         fs::remove_file(runs.join("p1.r2.a.meta.json")).unwrap();
+        // 빈 ANSWER 는 답 없음(`empty`)으로 센다.
+        write_run(&runs, "p1.r2.a", Tools::A, "", &fp);
+        let summary = score(&ScoreOptions {
+            allow_partial: true,
+            ..with_extra
+        })
+        .unwrap();
+        assert_eq!(summary.arms["a"].empty_answers, 1);
+        assert!(read("missing.tsv").contains("p1.r2.a\tempty\t"));
+        fs::remove_file(runs.join("p1.r2.a.meta.json")).unwrap();
+        // 다른 B 조건(b-bash)의 실행은 계획 밖이다.
+        write_run(&runs, "p1.r1.b-bash", Tools::BBash, "a.md", &fp);
+        let summary = score(&with_extra).unwrap();
+        assert!(
+            summary
+                .incomplete
+                .contains(&"p1.r1.b-bash: 계획 밖 조건 b-bash".to_owned()),
+            "{:?}",
+            summary.incomplete
+        );
+        fs::remove_file(runs.join("p1.r1.b-bash.meta.json")).unwrap();
         // 트리가 내보낸 뒤 바뀌었거나, 조건이 섞인 기록은 받지 않는다.
         assert!(
             score(&ScoreOptions {
@@ -2831,24 +4004,128 @@ echo "$result"
     #[test]
     fn plan_is_complete_and_seeded() {
         let qids = vec!["p1".to_owned(), "p2".to_owned()];
-        let first = plan(&qids, 3, &[Tools::A, Tools::B], 7);
+        let first = plan(&qids, 3, &[Tools::A, Tools::BMcp], 7);
         assert_eq!(first.len(), 12);
         let ids: BTreeSet<String> = first.iter().map(Planned::id).collect();
         assert_eq!(ids.len(), 12);
-        assert!(ids.contains("p2.r3.b"));
-        assert_eq!(first, plan(&qids, 3, &[Tools::A, Tools::B], 7));
-        assert_ne!(first, plan(&qids, 3, &[Tools::A, Tools::B], 8));
+        assert!(ids.contains("p2.r3.b-mcp"));
+        assert_eq!(first, plan(&qids, 3, &[Tools::A, Tools::BMcp], 7));
+        assert_ne!(first, plan(&qids, 3, &[Tools::A, Tools::BMcp], 8));
+        // b-bash 는 파일럿의 B 와 같은 자리에 섞인다(조건 순서 a < b-bash).
+        let pilot = plan(&qids, 3, &[Tools::A, Tools::BBash], 7);
+        assert!(pilot.iter().zip(&first).all(|(p, m)| (
+            p.qid.as_str(),
+            p.rep,
+            p.tools == Tools::A
+        ) == (
+            m.qid.as_str(),
+            m.rep,
+            m.tools == Tools::A
+        )));
     }
 
     #[test]
-    fn only_b_hears_about_the_search_tool() {
+    fn only_b_hears_about_its_search_tool() {
         let a = prompt(Tools::A, " 질문 ");
-        let b = prompt(Tools::B, "질문");
+        let bash = prompt(Tools::BBash, "질문");
+        let mcp = prompt(Tools::BMcp, "질문");
         assert!(a.starts_with(INSTRUCTION) && a.ends_with("\n\n질문: 질문"));
-        assert!(!a.contains("vault-search"));
-        assert!(b.contains(SEARCH_NOTE) && b.ends_with("\n\n질문: 질문"));
-        assert!(flags_label(Tools::B).contains("--allowedTools \"Bash(vault-search:*)\""));
-        assert!(flags_label(Tools::A).contains("--setting-sources \"\" --effort high"));
+        assert!(!a.contains("vault-search") && !a.contains(MCP_TOOL));
+        assert!(bash.contains(SEARCH_NOTE) && bash.ends_with("\n\n질문: 질문"));
+        assert!(mcp.contains(MCP_SEARCH_NOTE) && !mcp.contains("vault-search"));
+        // 안내의 기본 개수는 서버의 기본 k 다.
+        assert_eq!(hapax_cli::query::DEFAULT_K, 20);
+        assert!(MCP_SEARCH_NOTE.contains("상위 20개"));
+        assert_eq!(
+            MCP_TOOL,
+            format!("mcp__{MCP_SERVER}__{}", hapax_cli::mcp::TOOL_NAME)
+        );
+        assert!(flags_label(Tools::BBash).contains("--allowedTools \"Bash(vault-search:*)\""));
+        assert!(flags_label(Tools::A).contains(
+            "--settings '{\"autoMemoryEnabled\":false}' --setting-sources \"\" --effort high --strict-mcp-config"
+        ));
+        assert!(!flags_label(Tools::A).contains("--safe-mode"));
+        assert!(flags_label(Tools::BMcp).ends_with(
+            "--tools Read,Grep,Glob --allowedTools mcp__hapax__search --mcp-config mcp.json"
+        ));
+    }
+
+    /// 도구 목록은 정확히 맞아야 한다. MCP 서버는 b-mcp 에만 `hapax` 하나(connected)다.
+    #[test]
+    fn init_checks_are_exact() {
+        let init = |tools: &[&str], servers: Value| {
+            serde_json::json!({
+                "cwd": "/t", "tools": tools, "mcp_servers": servers, "permissionMode": "dontAsk",
+                "claude_code_version": "9.9.9", "plugins": [], "agents": ["statusline-setup"],
+            })
+        };
+        let check = |init: &Value, tools: Tools| {
+            isolation_problems(init, tools, Path::new("/t"), "9.9.9 (Claude Code)")
+        };
+        let hapax = serde_json::json!([{"name": "hapax", "status": "connected"}]);
+        assert!(
+            check(
+                &init(&["Read", "Grep", "Glob"], Value::Array(vec![])),
+                Tools::A
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                &init(&["Glob", "Read", MCP_TOOL, "Grep"], hapax.clone()),
+                Tools::BMcp
+            )
+            .is_empty()
+        );
+        for (init, tools) in [
+            // 도구가 하나 모자라거나 더 있다.
+            (init(&["Read", "Grep"], Value::Array(vec![])), Tools::A),
+            (
+                init(
+                    &["Read", "Grep", "Glob", "ToolSearch"],
+                    Value::Array(vec![]),
+                ),
+                Tools::A,
+            ),
+            (init(&["Read", "Grep", "Glob"], hapax.clone()), Tools::BMcp),
+            (
+                init(&["Read", "Grep", "Glob", MCP_TOOL, "Bash"], hapax.clone()),
+                Tools::BMcp,
+            ),
+        ] {
+            let problems = check(&init, tools);
+            assert!(
+                problems.len() == 1 && problems[0].starts_with("도구"),
+                "{problems:?}"
+            );
+        }
+        for (servers, tools) in [
+            (hapax.clone(), Tools::A),
+            (Value::Array(vec![]), Tools::BMcp),
+            (
+                serde_json::json!([{"name": "hapax", "status": "failed"}]),
+                Tools::BMcp,
+            ),
+            (
+                serde_json::json!([{"name": "hapax", "status": "connected"}, {"name": "x", "status": "connected"}]),
+                Tools::BMcp,
+            ),
+            (Value::Null, Tools::A),
+        ] {
+            let mut init = init(&[], servers);
+            init["tools"] = serde_json::to_value(tools.expected_tools()).unwrap();
+            let problems = check(&init, tools);
+            assert!(
+                problems.len() == 1 && problems[0].starts_with("MCP 서버"),
+                "{tools:?} {problems:?}"
+            );
+        }
+        let mut memory = init(&["Read", "Grep", "Glob"], Value::Array(vec![]));
+        memory["memory_paths"] = serde_json::json!({"auto": "/x"});
+        assert_eq!(check(&memory, Tools::A).len(), 1);
+        memory["memory_paths"] = Value::Null;
+        assert!(check(&memory, Tools::A).is_empty());
+        assert_eq!(agent_names(&memory), ["statusline-setup"]);
     }
 
     #[test]
@@ -2868,20 +4145,49 @@ echo "$result"
             assert_eq!(parse_answer(line).unwrap(), vec!["x.md"], "{line}");
         }
         assert!(parse_answer("답이 없다\nANSWERS: x.md").is_none());
+        // 빈 줄·꾸밈뿐인 줄은 답 없음이다.
         assert_eq!(parse_answer("ANSWER:").unwrap(), Vec::<String>::new());
+        assert_eq!(parse_answer("ANSWER: ** | ").unwrap(), Vec::<String>::new());
+        // 쌍점 뒤 `_` 는 떼지 않는다(경로일 수 있다).
+        assert_eq!(
+            parse_answer("ANSWER:_inbox/a.md").unwrap(),
+            vec!["_inbox/a.md"]
+        );
         let nfd_name: String = "한.md".nfd().collect();
         let files = TreeFiles::new(
-            ["a/b.md", "c.md", "[회의] 기록.md", "한.md"]
-                .map(str::to_owned)
-                .to_vec(),
+            [
+                "a/b.md",
+                "c.md",
+                "[회의] 기록.md",
+                "한.md",
+                "_inbox/a.md",
+                "inbox/a.md",
+                "d/a (1).md",
+                "d/a b.md",
+                "d/a%20b.md",
+                "e/x y.md",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         );
         for (raw, expected) in [
             ("/t/tree/a/b.md", Some("a/b.md")),
             ("./c", Some("c.md")),
             ("`a/b.md`", Some("a/b.md")),
+            ("**a/b.md**", Some("a/b.md")),
             ("[회의] 기록.md", Some("[회의] 기록.md")),
             ("[b](a/b.md)", Some("a/b.md")),
             (nfd_name.as_str(), Some("한.md")),
+            // 원문이 트리에 있으면 꾸밈으로 보지 않는다.
+            ("_inbox/a.md", Some("_inbox/a.md")),
+            ("_c.md_", Some("c.md")),
+            // 링크 경로 안의 괄호·홑화살괄호·퍼센트 인코딩.
+            ("[a](d/a (1).md)", Some("d/a (1).md")),
+            ("[a](<d/a b.md>)", Some("d/a b.md")),
+            ("[x](e/x%20y.md)", Some("e/x y.md")),
+            // 퍼센트가 든 이름이 실제로 있으면 그대로가 먼저다.
+            ("d/a%20b.md", Some("d/a%20b.md")),
+            ("e/x%20y", Some("e/x y.md")),
             ("z.md", None),
         ] {
             assert_eq!(
@@ -2890,6 +4196,11 @@ echo "$result"
                 "{raw}"
             );
         }
+        // 트리에 NFC·NFD 이름이 함께 있으면 적힌 그대로의 파일이 맞는다.
+        let nfc_name = "한.md".to_owned();
+        let both = TreeFiles::new(vec![nfc_name.clone(), nfd_name.clone()]);
+        assert_eq!(both.find(&nfd_name).as_deref(), Some(nfd_name.as_str()));
+        assert_eq!(both.find(&nfc_name).as_deref(), Some(nfc_name.as_str()));
         // 첫 파일럿 규칙은 대괄호를 떼어 이 경로를 놓친다(넓힌 규칙과의 차이를 `answer_format` 으로 센다).
         assert_eq!(
             resolve_answer_v1(
@@ -2899,6 +4210,94 @@ echo "$result"
             ),
             None
         );
+    }
+
+    #[test]
+    fn sentence_form_rules() {
+        let form = |q: &str| sentence_form(q);
+        // 낱말 질의는 문장형이 아니다.
+        for query in [
+            "부산 여행",
+            "회의록 정리 방법",
+            "가요 순위",
+            "인지 부하",
+            "Rust lifetime",
+        ] {
+            assert!(!form(query).any(), "{query}");
+        }
+        assert!(form("부산 여행 언제 갔지?").question_mark);
+        assert!(form("부산 여행 언제 갔지？").question_mark);
+        for query in [
+            "회의를 어떻게 정리할까",
+            "여행 경비는 얼마였나요",
+            "이 설정을 왜 바꿨는지",
+            "무엇이 문제였습니까.",
+            "어디서 샀냐",
+        ] {
+            let f = form(query);
+            assert!(f.ending && !f.question_mark, "{query}");
+        }
+        let long = form("지난 달 회의에서 정한 배포 일정 관련 메모");
+        assert!(long.long && !long.ending && !long.question_mark);
+        assert!(!form("한 두 셋 넷 다섯 여섯").long);
+        assert!(form("한 두 셋 넷 다섯 여섯 일곱").long);
+        // NFD 로 적혀도 같다.
+        let nfd: String = "회의를 어떻게 정리할까".nfd().collect();
+        assert!(form(&nfd).ending);
+        assert_eq!(form("왜 그랬는지?").label(), "qe");
+        assert_eq!(form("부산").label(), "-");
+        assert_eq!(query_words("  a  b\tc "), 3);
+    }
+
+    /// b-mcp 검색 호출의 입력(질의·k)을 거절·오류와 함께 꺼내고, 집계는 호출·낱말·문장형 비율을 낸다.
+    #[test]
+    fn mcp_search_queries_are_extracted() {
+        let lines = [
+            r#"{"type":"system","subtype":"init","cwd":"/t/tree","tools":["Glob","Grep","Read","mcp__hapax__search"],"mcp_servers":[{"name":"hapax","status":"connected"}],"model":"claude-x","permissionMode":"dontAsk","claude_code_version":"9.9.9","plugins":[]}"#,
+            r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5},"content":[{"type":"tool_use","id":"t1","name":"mcp__hapax__search","input":{"query":"부산 여행"}},{"type":"tool_use","id":"t2","name":"mcp__hapax__search","input":{"query":"부산 여행 언제 갔나요?","k":5}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"1. a.md"},{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"검색 실패"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5},"content":[{"type":"tool_use","id":"t3","name":"mcp__hapax__search","input":{"query":"여행 경비 정리한 노트 어디에 있었는지 찾고 싶다"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t3","content":"1. a.md"}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"result":"ANSWER: a.md","total_cost_usd":0.1,"permission_denials":[],"usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":10}}"#,
+        ];
+        let transcript = parse_stream(&lines.join("\n"));
+        let files = TreeFiles::new(vec!["a.md".to_owned()]);
+        let score = score_run(
+            &log("p1.r1.b-mcp", Tools::BMcp),
+            &transcript,
+            "/t/tree",
+            &files,
+            &|_, _| Some(1),
+        );
+        assert_eq!((score.search_calls, score.search_failures), (2, 1));
+        assert_eq!(
+            score.queries,
+            [
+                SearchQuery {
+                    query: "부산 여행".into(),
+                    k: None,
+                    ok: true
+                },
+                SearchQuery {
+                    query: "부산 여행 언제 갔나요?".into(),
+                    k: Some("5".into()),
+                    ok: false
+                },
+                SearchQuery {
+                    query: "여행 경비 정리한 노트 어디에 있었는지 찾고 싶다".into(),
+                    k: None,
+                    ok: true
+                },
+            ]
+        );
+        assert_eq!(score.other_bash, 0);
+        let stats = query_stats(&[&score]).unwrap();
+        assert_eq!((stats.calls, stats.with_k, stats.sentence), (3, 1, 2));
+        assert_eq!(stats.words_median, 4.0);
+        assert!((stats.sentence_ratio - 2.0 / 3.0).abs() < 1e-12);
+        assert_eq!(stats.sentence_rules["question_mark"], 1);
+        assert_eq!(stats.sentence_rules["long"], 1);
+        assert_eq!(stats.sentence_rules["ending"], 1);
     }
 
     #[test]
@@ -2993,17 +4392,25 @@ echo "$result"
             search: String::new(),
             env_removed: Vec::new(),
             env_passed: vec!["PATH".into()],
+            env_values: BTreeMap::new(),
+            env_set: agent_env_label(),
             shell_startup: EMPTY_ZDOTDIR.into(),
             timeout_secs: 600,
+            jobs: 1,
+            seed: 1,
             claude_path: "/x/claude".into(),
             actual_model: "claude-x".into(),
+            result_models: Vec::new(),
             init_profile: "i".into(),
             plugins: Vec::new(),
+            agents: Vec::new(),
+            mcp: None,
             timed_out: false,
             exit: Some(0),
             wall_secs: 12.5,
             started_unix: 0,
             problem: String::new(),
+            failure_kind: String::new(),
         }
     }
 
@@ -3014,8 +4421,13 @@ echo "$result"
         assert_eq!(transcript.tool_uses.len(), 4);
         let init = transcript.init.as_ref().unwrap();
         assert!(
-            isolation_problems(init, Tools::B, Path::new("/t/tree"), "9.9.9 (Claude Code)")
-                .is_empty()
+            isolation_problems(
+                init,
+                Tools::BBash,
+                Path::new("/t/tree"),
+                "9.9.9 (Claude Code)"
+            )
+            .is_empty()
         );
         let problems = isolation_problems(
             init,
@@ -3027,13 +4439,8 @@ echo "$result"
         assert_eq!(plugin_names(init), ["p"]);
         let files = TreeFiles::new(vec!["a/b.md".to_owned()]);
         let graded = |qid: &str, path: &str| (qid == "p1" && path == "a/b.md").then_some(2);
-        let score = score_run(
-            &log("p1.r1.b", Tools::B),
-            &transcript,
-            "/t/tree",
-            &files,
-            &graded,
-        );
+        let b = log("p1.r1.b-bash", Tools::BBash);
+        let score = score_run(&b, &transcript, "/t/tree", &files, &graded);
         assert_eq!(score.grades, vec![Some(2), Some(0)]);
         assert_eq!(
             (score.reach, score.any, score.top2, score.missing),
@@ -3060,6 +4467,7 @@ echo "$result"
             ),
             (4, 1, 1, 2, 0, 1)
         );
+        assert!(score.queries.is_empty());
         assert_eq!(
             score.tools_used,
             BTreeMap::from([("Bash".to_owned(), 3), ("Read".to_owned(), 1)])
@@ -3067,16 +4475,10 @@ echo "$result"
         assert_eq!(score.cost_usd, Some(0.25));
         // 풀 밖 경로가 첫째면 도달률은 아직 모른다.
         let unjudged = |_: &str, _: &str| None;
-        let score = score_run(
-            &log("p1.r1.b", Tools::B),
-            &transcript,
-            "/t/tree",
-            &files,
-            &unjudged,
-        );
+        let score = score_run(&b, &transcript, "/t/tree", &files, &unjudged);
         assert_eq!((score.reach, score.any), (None, None));
         // 시간 초과면 결과 줄이 있어도 답이 없는 것으로 친다(사전 등록).
-        let mut timed = log("p1.r1.b", Tools::B);
+        let mut timed = b.clone();
         timed.timed_out = true;
         let score = score_run(&timed, &transcript, "/t/tree", &files, &graded);
         assert_eq!(
@@ -3091,5 +4493,12 @@ echo "$result"
             (380, None, None)
         );
         assert_eq!((score.other_bash, score.result_before_timeout), (1, false));
+        // 합성 메시지는 턴으로 세지 않는다.
+        let synthetic = parse_stream(&format!(
+            "{}\n{}",
+            stream(false),
+            r#"{"type":"assistant","message":{"id":"s1","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"API Error"}]}}"#
+        ));
+        assert_eq!((synthetic.turns.len(), synthetic.synthetic), (3, 1));
     }
 }

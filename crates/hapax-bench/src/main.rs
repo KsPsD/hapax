@@ -40,9 +40,9 @@
 //! ```sh
 //! hapax-bench notes-export --corpus corpus.json --out ~/.cache/hapax/ab/export   # 사본을 파일 트리로
 //! hapax-bench notes-query --corpus corpus.json --arm ws 검색어                    # 사람이 읽는 hit
-//! hapax-bench ab-run --export ~/.cache/hapax/ab/export --corpus corpus.json --tasks needs.tsv --out ab/runs
-//! hapax-bench ab-score --runs ab/runs --export ~/.cache/hapax/ab/export --qrels all.qrels --out ab/score
-//! hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv
+//! hapax-bench ab-run --export ~/.cache/hapax/ab/export --tasks needs.tsv --model haiku --out ab/runs   # a·b-mcp
+//! hapax-bench ab-score --runs ab/runs --export ~/.cache/hapax/ab/export --qrels all.qrels --tasks needs.tsv --out ab/score
+//! hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b-mcp.tsv
 //! ```
 //!
 //! `hapax` CLI 측정(새 프로세스 1회 왕복·재색인, 집계만 출력):
@@ -60,6 +60,7 @@
 //! ```
 
 mod ab;
+mod ab_mcp;
 mod arms;
 mod baseline;
 mod cli_incremental;
@@ -79,7 +80,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -357,29 +358,41 @@ enum Command {
         #[arg(long, default_value = "claude")]
         claude: String,
     },
-    /// 에이전트 과제 A/B 를 돌린다(A: Read·Grep·Glob, B: + `vault-search`). (과제, 반복, 조건)을 고정 시드로 섞고,
-    /// 실행마다 원래 stream-json·stderr·조건을 남긴다. 끊기면 같은 명령으로 이어 간다
+    /// 에이전트 과제 A/B 를 돌린다(a: Read·Grep·Glob, b-mcp: + `hapax mcp` 검색 도구, b-bash: + Bash `vault-search`).
+    /// (과제, 반복, 조건)을 고정 시드로 섞고, 실행마다 원래 stream-json·stderr·조건을 남긴다. 끊기면 같은 명령으로 이어
+    /// 간다. 멈춤 신호로 멈추면 종료 코드는 128 + 신호 번호다(SIGINT 130·SIGTERM 143)
     AbRun {
         /// `notes-export` 출력 폴더(tree/ 와 export.json). git 저장소 밖이어야 한다
         #[arg(long)]
         export: PathBuf,
-        /// 말뭉치 설정. B 의 검색 색인을 찾고, 내보낸 트리와 같은 사본인지 확인한다
+        /// 말뭉치 설정. b-bash 의 검색 색인을 찾고, 내보낸 트리와 같은 사본인지 확인한다(b-bash 에는 꼭 준다)
         #[arg(long)]
-        corpus: PathBuf,
-        /// 과제 TSV(과제 id 탭 정보 요구)
+        corpus: Option<PathBuf>,
+        /// 과제 TSV(과제 id 탭 정보 요구 — 평가셋의 needs.tsv). 프롬프트에는 정보 요구가 들어간다
         #[arg(long)]
         tasks: PathBuf,
+        /// 질의 TSV(평가셋의 topics.tsv). 주면 과제 id 가 같고, 정보 요구가 질의 글과 다른지 본다(질의를 프롬프트로
+        /// 잘못 넣지 않게)
+        #[arg(long)]
+        topics: Option<PathBuf>,
+        /// 나눔 TSV(qid 탭 나눔 …, 평가셋의 split.tsv). `--part` 와 같이 준다
+        #[arg(long)]
+        split: Option<PathBuf>,
+        /// 이 나눔의 과제만 돌린다(여러 번, 예: dev)
+        #[arg(long = "part")]
+        parts: Vec<String>,
         /// 이 과제만 돌린다(여러 번 줄 수 있다)
         #[arg(long = "qid")]
         qids: Vec<String>,
         #[arg(long, default_value_t = 3)]
         reps: usize,
-        /// 돌릴 조건(여러 번, 생략하면 a·b)
+        /// 돌릴 조건(여러 번, 생략하면 a·b-mcp)
         #[arg(long = "arm", value_enum)]
         arms: Vec<ab::Tools>,
         #[arg(long, default_value_t = 20_261_209)]
         seed: u64,
-        #[arg(long, default_value = "sonnet")]
+        /// 에이전트 모델(별칭). 모델마다 다른 --out 으로 돌린다(실제 모델 ID 는 init·결과 줄에서 기록한다)
+        #[arg(long, value_parser = ["haiku", "sonnet", "opus"])]
         model: String,
         /// 실행 하나의 제한 시간(초). 넘기면 그 실행은 실패로 센다
         #[arg(long, default_value_t = 600)]
@@ -387,17 +400,23 @@ enum Command {
         /// 동시에 돌릴 실행 수
         #[arg(long, default_value_t = 1)]
         jobs: usize,
-        /// 실행 하나의 총 시도 수(응답 없음·API 오류 등 결과 없는 시도 포함. 2 면 다시 한 번 돈다)
+        /// 실행 하나의 총 시도 수(응답 없음·서버 오류 등 결과 없는 시도 포함. 2 면 다시 한 번 돈다)
         #[arg(long, default_value_t = 2)]
         attempts: usize,
         #[arg(long, default_value = "claude")]
         claude: String,
+        /// b-mcp 서버로 쓸 `hapax` 실행 파일(기본: 이 실행 파일과 같은 폴더의 `hapax`). 출력 폴더 bin/hapax 로 복사한다
+        #[arg(long)]
+        hapax: Option<PathBuf>,
+        /// b-mcp 서버의 팔(기본: CLI 기본값 m-mixed)
+        #[arg(long, value_enum, default_value_t = CliArm::DEFAULT)]
+        hapax_arm: CliArm,
         /// 출력 폴더(비공개)
         #[arg(long)]
         out: PathBuf,
     },
-    /// A/B 실행 기록에 점수를 매긴다 → runs.tsv, <지표>.<a|b>.tsv(과제별 반복 평균), summary.json.
-    /// ANSWER 경로가 판정 풀 밖이면 unjudged.tsv 에 적고 지표 파일은 쓰지 않는다
+    /// A/B 실행 기록에 점수를 매긴다 → runs.tsv, <지표>.<조건>.tsv(과제별 반복 평균), queries.tsv, summary.json.
+    /// ANSWER 경로가 판정 풀 밖이면 unjudged.tsv 에 적고 지표 파일은 쓰지 않는다. 모델마다(`ab-run --out` 마다) 따로 매긴다
     AbScore {
         /// `ab-run` 출력 폴더
         #[arg(long)]
@@ -405,17 +424,25 @@ enum Command {
         /// `notes-export` 출력 폴더
         #[arg(long)]
         export: PathBuf,
-        /// 판정 qrels(여러 번 줄 수 있다 — 풀 밖 쌍을 따로 판정한 것을 더한다)
+        /// 판정 qrels(여러 번 — 개발·잠금 판정, 풀 밖 쌍을 따로 판정한 것을 합친다. 같은 쌍이 두 파일에 있으면 오류다)
         #[arg(long = "qrels", required = true)]
         qrels: Vec<PathBuf>,
         /// `ab-run` 에 준 과제 TSV. 과제 × 반복 × 두 조건이 다 차야 지표 파일을 쓴다
         #[arg(long)]
         tasks: PathBuf,
+        /// `ab-run` 과 같은 나눔 TSV·나눔(계획을 같게 고른다)
+        #[arg(long)]
+        split: Option<PathBuf>,
+        #[arg(long = "part")]
+        parts: Vec<String>,
         /// 이 과제만 계획으로 본다(`ab-run --qid` 와 같게, 여러 번 줄 수 있다)
         #[arg(long = "qid")]
         qids: Vec<String>,
         #[arg(long, default_value_t = 3)]
         reps: usize,
+        /// 견줄 조건: a 와 B 하나(생략하면 a·b-mcp. 파일럿을 다시 매기려면 --arm a --arm b-bash)
+        #[arg(long = "arm", value_enum)]
+        arms: Vec<ab::Tools>,
         /// 계획이 다 차지 않아도 지표 파일을 쓴다(중간 점검용)
         #[arg(long)]
         allow_partial: bool,
@@ -746,6 +773,88 @@ fn notes_condition(arm: Arm, morph: Option<&Morph>, snapshot: &str) -> Result<ba
     })
 }
 
+/// A/B 과제를 고른다: 과제 TSV(qid 탭 정보 요구)에서 `split`·`parts`(나눔 TSV 의 둘째 칸)와 `qids` 로 거른다.
+/// `topics` 를 주면 과제 id 가 질의 TSV 와 같고 정보 요구가 질의 글과 다른지 본다.
+fn select_tasks(
+    tasks: &Path,
+    topics: Option<&Path>,
+    split: Option<&Path>,
+    parts: &[String],
+    qids: &[String],
+) -> Result<Vec<(String, String)>> {
+    let mut tasks = pool::read_unique_pairs(tasks)?;
+    if let Some(topics) = topics {
+        let topics: BTreeMap<String, String> =
+            pool::read_unique_pairs(topics)?.into_iter().collect();
+        let task_ids: BTreeSet<&str> = tasks.iter().map(|(q, _)| q.as_str()).collect();
+        let topic_ids: BTreeSet<&str> = topics.keys().map(String::as_str).collect();
+        ensure!(
+            task_ids == topic_ids,
+            "과제 TSV 와 질의 TSV 의 과제 id 가 다르다(과제 {}개, 질의 {}개)",
+            task_ids.len(),
+            topic_ids.len()
+        );
+        let same: Vec<&str> = tasks
+            .iter()
+            .filter(|(qid, need)| {
+                topics
+                    .get(qid)
+                    .is_some_and(|query| query.trim() == need.trim())
+            })
+            .map(|(qid, _)| qid.as_str())
+            .collect();
+        ensure!(
+            same.is_empty(),
+            "정보 요구가 질의 글과 같은 과제가 {}개다 — --tasks 에 needs.tsv 를 줬는지 본다",
+            same.len()
+        );
+    }
+    ensure!(
+        parts.is_empty() || split.is_some(),
+        "--part 는 --split 과 같이 준다"
+    );
+    if let Some(split) = split {
+        ensure!(!parts.is_empty(), "--split 은 --part 와 같이 준다");
+        let text = fs::read_to_string(split)
+            .with_context(|| format!("{} 를 읽지 못했다", split.display()))?;
+        let mut part_of = BTreeMap::new();
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let mut cells = line.split('\t');
+            let (Some(qid), Some(part)) = (cells.next(), cells.next()) else {
+                bail!("{} 의 줄에 나눔 칸이 없다", split.display());
+            };
+            part_of.insert(qid.trim().to_owned(), part.trim().to_owned());
+        }
+        for part in parts {
+            ensure!(
+                part_of.values().any(|p| p == part),
+                "{} 에 나눔 {part:?} 가 없다",
+                split.display()
+            );
+        }
+        for (qid, _) in &tasks {
+            ensure!(
+                part_of.contains_key(qid),
+                "과제 {qid} 가 {} 에 없다",
+                split.display()
+            );
+        }
+        tasks.retain(|(qid, _)| part_of.get(qid).is_some_and(|p| parts.contains(p)));
+    }
+    if !qids.is_empty() {
+        let known: BTreeSet<&str> = tasks.iter().map(|(q, _)| q.as_str()).collect();
+        for qid in qids {
+            ensure!(
+                known.contains(qid.as_str()),
+                "과제 {qid} 가 (고른 나눔에) 없다"
+            );
+        }
+        tasks.retain(|(qid, _)| qids.contains(qid));
+    }
+    ensure!(!tasks.is_empty(), "고른 과제가 없다");
+    Ok(tasks)
+}
+
 fn main() -> Result<()> {
     if query::invoked_as_vault_search() {
         return vault_search();
@@ -1051,6 +1160,9 @@ fn main() -> Result<()> {
             export,
             corpus,
             tasks,
+            topics,
+            split,
+            parts,
             qids,
             reps,
             arms,
@@ -1060,58 +1172,89 @@ fn main() -> Result<()> {
             jobs,
             attempts,
             claude,
+            hapax,
+            hapax_arm,
             out,
         } => {
             ensure_private(&out)?;
             let export = fs::canonicalize(&export)
                 .with_context(|| format!("{} 가 없다", export.display()))?;
             let meta = notes::read_export_meta(&export)?;
-            let config = notes::CorpusConfig::from_path(&corpus)?;
-            ensure!(
-                meta.corpus == config.name,
-                "내보낸 트리의 말뭉치 {} 가 설정의 {} 와 다르다",
-                meta.corpus,
-                config.name
-            );
-            let snapshot =
-                notes::fingerprint(&notes_dir(&cache, &config).join(notes::SNAPSHOT_FILE))?;
-            ensure!(
-                meta.snapshot == snapshot,
-                "내보낸 트리의 사본과 지금 사본이 다르다 — 검색 색인과 트리가 어긋난다. 다시 내보내라"
-            );
-            let mut tasks = pool::read_unique_pairs(&tasks)?;
-            if !qids.is_empty() {
-                let known: BTreeSet<&str> = tasks.iter().map(|(q, _)| q.as_str()).collect();
-                for qid in &qids {
-                    ensure!(known.contains(qid.as_str()), "과제 {qid} 가 없다");
+            let tree = export.join(notes::EXPORT_TREE);
+            let snapshot = match &corpus {
+                Some(corpus) => {
+                    let config = notes::CorpusConfig::from_path(corpus)?;
+                    ensure!(
+                        meta.corpus == config.name,
+                        "내보낸 트리의 말뭉치 {} 가 설정의 {} 와 다르다",
+                        meta.corpus,
+                        config.name
+                    );
+                    let snapshot =
+                        notes::fingerprint(&notes_dir(&cache, &config).join(notes::SNAPSHOT_FILE))?;
+                    ensure!(
+                        meta.snapshot == snapshot,
+                        "내보낸 트리의 사본과 지금 사본이 다르다 — 검색 색인과 트리가 어긋난다. 다시 내보내라"
+                    );
+                    Some(snapshot)
                 }
-                tasks.retain(|(qid, _)| qids.contains(qid));
-            }
+                None => None,
+            };
+            let tasks = select_tasks(&tasks, topics.as_deref(), split.as_deref(), &parts, &qids)?;
             let mut arms = if arms.is_empty() {
-                vec![ab::Tools::A, ab::Tools::B]
+                vec![ab::Tools::A, ab::Tools::BMcp]
             } else {
                 arms
             };
             arms.sort();
             arms.dedup();
             let env_pass = ab::inherited_env_to_pass();
-            let search = if arms.contains(&ab::Tools::B) {
-                let condition = notes_condition(Arm::Ws, None, &snapshot)?;
+            // 준비(검색 도구 복사·색인)도 잠금 아래에서 한다. 두 ab-run 이 같은 폴더를 준비하다 엉키지 않게.
+            fs::create_dir_all(&out)?;
+            let out = fs::canonicalize(&out)?;
+            let lock = ab::OutLock::acquire(&out)?;
+            // 여기부터 Ctrl-C·창 닫기는 도는 claude 를 그룹째 끝내고 멈춘다(자식은 따로 프로세스 그룹이다).
+            for signal in ab::install_stop_signals()? {
+                eprintln!("참고: 신호 {signal} 는 물려받은 무시(SIG_IGN)를 그대로 둔다");
+            }
+            let search = if arms.contains(&ab::Tools::BBash) {
+                let corpus = corpus
+                    .as_ref()
+                    .context("b-bash 조건에는 --corpus 가 필요하다")?;
+                let snapshot = snapshot.as_deref().context("사본 지문이 없다")?;
+                let condition = notes_condition(Arm::Ws, None, snapshot)?;
                 let index = format!(
                     "{}/{}/{}",
                     condition.variant, condition.analyzer, condition.corpus
                 );
-                let setup = ab::prepare_search(&out, &corpus, &cache, &index, &snapshot)?;
+                let setup = ab::prepare_search(&out, corpus, &cache, &index, snapshot)?;
                 let probe = ab::preflight_search(&setup, &env_pass, "노트")?;
                 eprintln!("vault-search 시험 호출 통과({}줄)", probe.lines().count());
                 Some(setup)
             } else {
                 None
             };
-            // 여기부터 Ctrl-C·창 닫기는 도는 claude 를 그룹째 끝내고 멈춘다(자식은 따로 프로세스 그룹이다).
-            ab::install_stop_signals()?;
-            let summary = ab::run(&ab::RunOptions {
-                tree: &export.join(notes::EXPORT_TREE),
+            let mcp = if arms.contains(&ab::Tools::BMcp) {
+                let source = match hapax {
+                    Some(path) => resolve_path(&path)?,
+                    None => std::env::current_exe()
+                        .context("지금 실행 파일을 찾지 못했다")?
+                        .with_file_name("hapax"),
+                };
+                let setup = ab_mcp::prepare(&out, &tree, &source, hapax_arm, &env_pass)?;
+                setup.preflight(&env_pass, "노트")?;
+                eprintln!(
+                    "hapax mcp 시험 호출 통과(문서 {}, 팔 {}, 분석 {})",
+                    setup.record.docs,
+                    setup.record.arm,
+                    &setup.record.analysis[..16.min(setup.record.analysis.len())]
+                );
+                Some(setup)
+            } else {
+                None
+            };
+            let result = ab::run(&ab::RunOptions {
+                tree: &tree,
                 tree_fingerprint: &meta.tree,
                 tasks: &tasks,
                 reps,
@@ -1124,18 +1267,32 @@ fn main() -> Result<()> {
                 attempts,
                 out: &out,
                 search: search.as_ref(),
+                mcp: mcp.as_ref(),
                 env_pass: &env_pass,
                 signal: Some(&ab::STOP_SIGNAL),
-            })?;
-            println!("{}", serde_json::to_string(&summary)?);
+                lock: Some(&lock),
+            });
+            match result {
+                Ok(summary) => println!("{}", serde_json::to_string(&summary)?),
+                // 멈춤 신호로 멈췄으면 오류(1)가 아니라 그 신호의 종료 코드로 끝난다(셸·감독 도구가 구별하게).
+                Err(error) if ab::stop_signal().is_some() => {
+                    eprintln!("멈춤: {error:#}");
+                    drop(lock);
+                    std::process::exit(128 + ab::stop_signal().unwrap_or(0));
+                }
+                Err(error) => return Err(error),
+            }
         }
         Command::AbScore {
             runs,
             export,
             qrels,
             tasks,
+            split,
+            parts,
             qids,
             reps,
+            arms,
             allow_partial,
             out,
         } => {
@@ -1143,16 +1300,21 @@ fn main() -> Result<()> {
             let export = fs::canonicalize(&export)
                 .with_context(|| format!("{} 가 없다", export.display()))?;
             let meta = notes::read_export_meta(&export)?;
-            let mut planned: Vec<String> = pool::read_unique_pairs(&tasks)?
+            let planned: Vec<String> = select_tasks(&tasks, None, split.as_deref(), &parts, &qids)?
                 .into_iter()
                 .map(|(qid, _)| qid)
                 .collect();
-            if !qids.is_empty() {
-                for qid in &qids {
-                    ensure!(planned.contains(qid), "과제 {qid} 가 없다");
-                }
-                planned.retain(|qid| qids.contains(qid));
-            }
+            let mut arms = if arms.is_empty() {
+                vec![ab::Tools::A, ab::Tools::BMcp]
+            } else {
+                arms
+            };
+            arms.sort();
+            arms.dedup();
+            let arms: [ab::Tools; 2] = match arms[..] {
+                [ab::Tools::A, b] => [ab::Tools::A, b],
+                _ => bail!("--arm 은 a 와 B 조건 하나(b-mcp 또는 b-bash)다: {arms:?}"),
+            };
             let summary = ab::score(&ab::ScoreOptions {
                 runs: &runs,
                 qrels: &qrels,
@@ -1160,6 +1322,7 @@ fn main() -> Result<()> {
                 tree_fingerprint: &meta.tree,
                 tasks: &planned,
                 reps,
+                arms,
                 allow_partial,
                 out: &out,
             })?;
