@@ -95,7 +95,8 @@ $B/hapax status --corpus notes                        # arm 마다 색인 유무
 - hit 마다 절대 경로, 줄 범위, 헤딩 경로, 320자 이하 snippet 이 붙는다. 에이전트는 그 줄만 열어 보면 된다.
 - 기본값은 m-mixed 분석(형태소 + 복합어·활용형 원형), BM25 (k1 0.9, b 0.4), k 20, `--refresh auto` 다. `--arm ws`·`--arm m` 으로 바꿀 수 있다. `--refresh never` 는 옛 색인으로 답하고 낡은 정도(추가·변경·삭제 수)를 응답에 싣는다.
 - hit 마다 원본 파일의 sha256 을 색인 때와 견줘, 색인 뒤 바뀐 파일이면 `"stale": true` 를 단다.
-- 노트 말뭉치 셋(184–8,188 파일)에서 질의마다 새 프로세스로 띄운 1회 왕복 p95 는 기본값 m-mixed 136–816 ms, ws 15–120 ms 다(말뭉치가 그대로이고 페이지 캐시가 데워진 상태). 파일 내용이 바뀐 뒤 첫 질의는 바뀐 파일만 분석해 이전 색인과 병합한다. 가장 큰 말뭉치에서 파일 하나를 고치면 m-mixed 왕복이 p50 0.48 s, 최댓값 0.53 s 다(전체 재색인 8.1 s, 부하가 높던 회차에는 최댓값 1.16 s). ws·M 은 파일 100개까지 고쳐도 0.7 s 안이었다. 내용 없이 크기·mtime 만 바뀌면 재색인하지 않는다. M·M-mixed 는 바이너리의 페이지 캐시가 비어 있으면 사전 적재가 약 0.6–0.7 s 늘어 첫 질의가 1초 근처이거나 넘는다(m-mixed 는 가장 큰 말뭉치에서 1.05–1.08 s). 수치는 [results/w2-cli.md](results/w2-cli.md) 와 [results/w3-vault-lock.md](results/w3-vault-lock.md#cli-비용) 에 있다.
+- 노트 말뭉치 셋(184–8,188 파일)에서 질의마다 새 프로세스로 띄운 1회 왕복 p95 는 기본값 m-mixed 136–816 ms, ws 15–120 ms 다(말뭉치가 그대로이고 페이지 캐시가 데워진 상태). 가장 큰 말뭉치의 m-mixed 는 리뷰 재측정에서 841–896 ms 라 1 s 까지 여유가 0.1–0.2 s 뿐이다.
+- 파일 내용이 바뀐 뒤 첫 질의는 바뀐 파일만 분석해 이전 색인과 병합하고(가장 큰 말뭉치에서 전체 재색인은 기본 8 스레드로 8.1–8.9 s), 이어 hit 파일의 줄을 다시 분석해 snippet 을 만든다. **m-mixed 는 이 첫 질의가 질의에 따라 1 s 를 넘는다.** 가장 큰 말뭉치에서 파일 하나를 고친 뒤 노트 파일럿 질의 20개 × 3바퀴로 재면 p50 0.71 s, p95 1.11 s 이고 60회 가운데 7회가 1 s 를 넘었다(같은 측정의 ws 는 p95 0.65 s). snippet 이 가벼운 질의 하나(`hapax`)로 재면 p50 0.48 s, 최댓값 0.53 s 였다. ws·M 은 그 질의로 파일 100개까지 고쳐도 0.7 s 안이었다. 내용 없이 크기·mtime 만 바뀌면 재색인하지 않는다. M·M-mixed 는 바이너리의 페이지 캐시가 비어 있으면 사전 적재가 약 0.6–0.7 s 늘어 첫 질의가 1초 근처이거나 넘는다(m-mixed 는 가장 큰 말뭉치에서 1.05–1.08 s). 수치는 [results/w2-cli.md](results/w2-cli.md) 와 [results/w3-vault-lock.md](results/w3-vault-lock.md#cli-비용) 에 있다.
 - 응답 형식·신선도 규칙·snippet 고르는 법·캐시 배치는 [crates/hapax-cli/README.md](crates/hapax-cli/README.md) 에 있다.
 
 ## MCP: `hapax mcp`
@@ -106,7 +107,7 @@ $B/hapax status --corpus notes                        # arm 마다 색인 유무
 claude mcp add-json hapax '{"type":"stdio","command":"/path/to/hapax","args":["mcp","--corpus","notes"],"alwaysLoad":true}'
 ```
 
-서버 설정의 `"alwaysLoad": true` 는 Claude Code 가 시작할 때 이 서버의 연결을 기다리게 한다(5초 상한). `claude mcp add` 에는 이 선택지가 없다.
+서버 설정의 `"alwaysLoad": true` 는 Claude Code 가 시작할 때 이 서버의 연결을 기다리게 한다(5초 상한, Claude Code 문서 기준이고 직접 재지 않았다). `claude mcp add` 에는 이 선택지가 없다.
 
 도구 설명 원문: "이 노트 폴더를 색인한 BM25 검색이다. 상위 k 개 hit 의 점수, 파일 경로, 줄 범위, 헤딩 경로, snippet 을 낸다."
 
