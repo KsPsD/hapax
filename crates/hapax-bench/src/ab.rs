@@ -311,9 +311,15 @@ pub struct RunLog {
     pub jobs: usize,
     #[serde(default)]
     pub seed: u64,
-    /// 띄운 claude 실행 파일(판 파일 경로).
+    /// 띄운 claude 실행 파일. 지금은 출력 폴더에 복사한 `bin/claude`([`copy_claude`]), 옛 기록은 판 파일 경로다.
     #[serde(default)]
     pub claude_path: String,
+    /// 띄운 claude 실행 파일의 sha256. 이어 갈 때 다르면 멈춘다. 옛 기록에는 없다(빈 칸).
+    #[serde(default)]
+    pub claude_sha256: String,
+    /// 복사해 온 원래 판 파일(기록만 한다).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claude_source: String,
     /// init 줄의 실제 모델(init 이 없으면 빈 칸).
     pub actual_model: String,
     /// 결과 줄 `modelUsage` 의 모델 ID(이름순). 결과 줄이 없으면 비어 있다.
@@ -353,6 +359,10 @@ impl RunLog {
             ("플래그", self.flags == other.flags),
             ("프롬프트", self.prompt == other.prompt),
             ("CLI 판", self.cli_version == other.cli_version),
+            (
+                "claude 실행 파일",
+                self.claude_sha256 == other.claude_sha256,
+            ),
             ("트리", self.tree == other.tree),
             ("검색 도구", self.search == other.search),
             ("넘긴 환경", self.env_passed == other.env_passed),
@@ -625,6 +635,63 @@ pub fn preflight_search(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// `claude` 판 파일을 출력 폴더 `bin/claude` 로 복사해 그 경로와 sha256 을 돌려준다(`source` 는 [`pin_claude`] 로 푼
+/// 판 파일). 판 폴더는 최근 몇 판만 남으므로(다른 세션의 업데이트가 옛 판을 지운다), 며칠 걸리는 실험을 같은 바이트로
+/// 이으려고 복사본을 쓴다(PR #16 리뷰). 이미 있으면 바이트가 같아야 한다 — 다르면 멈춘다. 그 폴더를 잇는 길은
+/// `--claude <out>/bin/claude` 다.
+pub fn copy_claude(out: &Path, source: &Path) -> Result<(PathBuf, String)> {
+    let bin_dir = out.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let target = bin_dir.join("claude");
+    let source_sha = crate::ab_mcp::sha256_file(source)?;
+    if target.exists() {
+        // 복사본 그 자체를 받았으면(`--claude <out>/bin/claude`) 이미 같다.
+        if fs::canonicalize(&target)? != fs::canonicalize(source)? {
+            let existing = crate::ab_mcp::sha256_file(&target)?;
+            ensure!(
+                existing == source_sha,
+                "{} (sha256 {}) 가 --claude {} (sha256 {}) 와 다르다 — 이 폴더를 이어 가려면 --claude {} 를 준다",
+                target.display(),
+                &existing[..16],
+                source.display(),
+                &source_sha[..16],
+                target.display()
+            );
+        }
+    } else {
+        // 다른 프로세스(`cp`)가 쓴다: 이 프로세스가 쓰기 fd 를 여는 동안 다른 스레드가 자식을 띄우면 그 자식이 fd 를
+        // 물려받아, 곧바로 이 파일을 띄울 때 ETXTBSY 가 날 수 있다.
+        let partial = bin_dir.join("claude.partial");
+        let status = Command::new("cp")
+            .arg("--")
+            .arg(source)
+            .arg(&partial)
+            .stdin(Stdio::null())
+            .status()
+            .context("cp 를 띄우지 못했다")?;
+        ensure!(
+            status.success(),
+            "{} 를 복사하지 못했다({status})",
+            source.display()
+        );
+        ensure!(
+            crate::ab_mcp::sha256_file(&partial)? == source_sha,
+            "{} 복사본의 sha256 이 원본과 다르다(복사 중에 바뀌었다)",
+            source.display()
+        );
+        fs::rename(&partial, &target)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&target)?.permissions().mode();
+        if mode & 0o755 != 0o755 {
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok((fs::canonicalize(&target)?, source_sha))
+}
+
 /// `claude` 실행 파일을 판 파일 경로로 못 박는다. `/` 가 없으면 PATH 에서 찾는다. 심볼릭 링크(판 폴더를 가리키는
 /// `~/.local/bin/claude` 등)를 끝까지 풀어서, 실험 중에 다른 세션의 자동 업데이트가 링크를 바꿔도 같은 판을 쓴다.
 pub fn pin_claude(claude: &str) -> Result<PathBuf> {
@@ -800,6 +867,22 @@ fn is_stopped(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Stopped>().is_some()
 }
 
+/// 다른 일꾼이 멈춰서(그 오류는 그 일꾼이 남겼다) 새 시도를 띄우지 않고 물러났다는 표지. 오류로 세지 않는다.
+#[derive(Debug)]
+pub struct Halted;
+
+impl std::fmt::Display for Halted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("다른 일꾼이 멈춰 새 시도를 띄우지 않았다")
+    }
+}
+
+impl std::error::Error for Halted {}
+
+fn is_halted(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Halted>().is_some()
+}
+
 fn signal_label() -> String {
     match stop_signal() {
         #[cfg(unix)]
@@ -875,7 +958,10 @@ pub struct RunSummary {
     /// 멈춤 신호나 `kill -9` 로 끊긴 시도 수(이번 실행에서 옮긴 것).
     pub interrupted: usize,
     pub cli_version: String,
+    /// 띄운 claude(출력 폴더 `bin/claude`)와 그 sha256, 복사해 온 판 파일.
     pub claude_path: String,
+    pub claude_sha256: String,
+    pub claude_source: String,
     pub actual_model: String,
     pub env_passed: Vec<String>,
     pub env_set: Vec<String>,
@@ -986,6 +1072,19 @@ const INIT_PROFILE_KEYS: [&str; 12] = [
 fn init_profile(init: &Value) -> String {
     let picked: serde_json::Map<String, Value> = INIT_PROFILE_KEYS
         .iter()
+        .map(|key| ((*key).to_owned(), init[*key].clone()))
+        .collect();
+    short_sha(Value::Object(picked).to_string().as_bytes())
+}
+
+/// 조건마다 원래 다른 init 칸. [`init_core`] 는 이것을 빼고 잰다.
+const INIT_CONDITION_KEYS: [&str; 2] = ["tools", "mcp_servers"];
+
+/// [`init_profile`] 에서 도구·MCP 서버 칸을 뺀 지문. a 와 B 가 그 두 칸 말고 같은 구성으로 떴는지 채점 요약에서 본다.
+fn init_core(init: &Value) -> String {
+    let picked: serde_json::Map<String, Value> = INIT_PROFILE_KEYS
+        .iter()
+        .filter(|key| !INIT_CONDITION_KEYS.contains(key))
         .map(|key| ((*key).to_owned(), init[*key].clone()))
         .collect();
     short_sha(Value::Object(picked).to_string().as_bytes())
@@ -1218,12 +1317,12 @@ fn fail(
 /// - 응답(합성이 아닌 assistant 턴)을 한 번 이상 받은 뒤 시간 제한을 넘기면 끝난 실행이다(에이전트 실패로 센다).
 /// - 응답이 한 번도 없으면(시간 초과 포함, init 이 없어도) 기반 실패로 보고 다시 돈다. 에이전트가 시도한 적이
 ///   없는 실행을 도달 0·토큰 0 으로 세지 않으려는 것이다.
-/// - 결과 줄이 없거나 서버 쪽 오류 결과(`is_error`·`api_error_status` 5xx·529)면 다시 돈다. 429·그 밖 4xx 는 기록하고
-///   멈춘다([`FailureKind`]).
-/// - init 줄 없이 결과 줄이 오거나 init 이 조건과 어긋나면 격리를 확인할 수 없으므로 멈춘다.
+/// - 오류 결과 줄(`is_error` 이거나 `api_error_status` 가 있다)은 응답 수·시간 초과보다 먼저 그 상태로 가른다. 서버 쪽
+///   (5xx·529·상태 없음)이면 다시 돌고, 429·그 밖 4xx 는 기록하고 멈춘다([`FailureKind`]). 결과 줄이 없으면 다시 돈다.
+/// - init 줄 없이 (오류가 아닌) 결과 줄이 오거나 init 이 조건과 어긋나면 격리를 확인할 수 없으므로 멈춘다.
 /// - 조건 기록을 쓰기 전에 작업 폴더 지문(과 b-mcp 색인 파일)을 다시 잰다. 바뀌었으면 그 실행을 실패로 남기고 멈춘다
 ///   (기록을 먼저 쓰면 바뀐 트리에서 돈 실행이 이어 갈 때 끝난 것으로 건너뛰어진다 — PR #5 리뷰 재현).
-/// - 시도 사이에 멈춤 신호가 서 있으면 새 시도를 띄우지 않는다([`Stopped`]).
+/// - 시도 사이에 멈춤 신호가 서 있으면([`Stopped`]) 또는 다른 일꾼이 멈췄으면([`Halted`]) 새 시도를 띄우지 않는다.
 fn run_one(
     options: &RunOptions<'_>,
     shared: &Shared<'_>,
@@ -1241,6 +1340,10 @@ fn run_one(
         if options.signalled() {
             return Err(Stopped.into());
         }
+        // 다른 일꾼이 멈췄으면(격리 위반·한도 등) 새 시도를 띄우지 않는다 — 버려질 실행에 과금하지 않게(PR #16 리뷰).
+        if shared.stop.load(Ordering::SeqCst) {
+            return Err(Halted.into());
+        }
         let (mut log, transcript) = match execute(options, claude, planned, expected, &text) {
             Err(error) if is_stopped(&error) => {
                 // execute 가 끊긴 시도를 이미 실패 기록(끊김)으로 옮겼다.
@@ -1250,6 +1353,11 @@ fn run_one(
             done => done?,
         };
         log.result_models = result_models(&transcript);
+        // 오류 결과 줄(`is_error` 이거나 `api_error_status` 가 있다). 응답이 없어도 이 상태로 먼저 가른다 — 한도에 걸리면
+        // 첫 요청이 바로 429 를 받아 응답 없이 끝나는 일이 가장 흔하다(PR #16 리뷰: 그것이 `no_response` 로 다시 돌았다).
+        let error_result = transcript.result.as_ref().filter(|result| {
+            !(result["is_error"] == false && result["api_error_status"].is_null())
+        });
         match &transcript.init {
             Some(init) => {
                 log.init_profile = init_profile(init);
@@ -1262,14 +1370,31 @@ fn run_one(
                     fail(options, shared, &log, &problem, FailureKind::Isolation)?;
                 }
             }
-            None if transcript.result.is_some() => {
+            // 오류 결과뿐이면 에이전트가 돈 적이 없으니 그 상태로 가른다(아래).
+            None if transcript.result.is_some() && error_result.is_none() => {
                 let problem = "격리 확인 실패: init 줄 없이 결과 줄이 왔다";
                 fail(options, shared, &log, problem, FailureKind::Isolation)?;
             }
             None => {}
         }
         let stderr_tail = || tail(&options.out.join(format!("{}.stderr.txt", log.id)), 400);
-        let failure = if transcript.init.is_none() || transcript.turns.is_empty() {
+        let failure = if let Some(result) = error_result {
+            Some((
+                format!(
+                    "오류 결과(api_error_status {}, 응답 {}, 합성 메시지 {}): {}",
+                    result["api_error_status"],
+                    transcript.turns.len(),
+                    transcript.synthetic,
+                    result["result"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(300)
+                        .collect::<String>()
+                ),
+                error_result_kind(&result["api_error_status"]),
+            ))
+        } else if transcript.init.is_none() || transcript.turns.is_empty() {
             Some((
                 format!(
                     "응답 없음({}, 종료 {:?}, 합성 메시지 {}): {}",
@@ -1284,33 +1409,14 @@ fn run_one(
                 ),
                 FailureKind::NoResponse,
             ))
-        } else if log.timed_out {
+        } else if log.timed_out || transcript.result.is_some() {
+            // 결과 줄이 있으면 위에서 오류가 아님을 봤다.
             None
         } else {
-            match &transcript.result {
-                Some(result)
-                    if result["is_error"] == false && result["api_error_status"].is_null() =>
-                {
-                    None
-                }
-                Some(result) => Some((
-                    format!(
-                        "오류 결과(api_error_status {}): {}",
-                        result["api_error_status"],
-                        result["result"]
-                            .as_str()
-                            .unwrap_or("")
-                            .chars()
-                            .take(300)
-                            .collect::<String>()
-                    ),
-                    error_result_kind(&result["api_error_status"]),
-                )),
-                None => Some((
-                    format!("결과 줄이 없다(종료 {:?}): {}", log.exit, stderr_tail()),
-                    FailureKind::NoResult,
-                )),
-            }
+            Some((
+                format!("결과 줄이 없다(종료 {:?}): {}", log.exit, stderr_tail()),
+                FailureKind::NoResult,
+            ))
         };
         if let Some((problem, kind)) = failure {
             fail(options, shared, &log, &problem, kind)?;
@@ -1547,7 +1653,8 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
             zdotdir.display()
         );
     }
-    let claude = pin_claude(options.claude)?;
+    let claude_source = pin_claude(options.claude)?;
+    let (claude, claude_sha256) = copy_claude(&out, &claude_source)?;
     // 판 확인도 실험 호출(a 조건)과 같은 비운 환경으로 부른다(부모 환경이 claude 실행 파일에 가지 않게).
     let mut version = Command::new(&claude);
     set_agent_env(&mut version, options.env_pass, None, Some(&zdotdir))?;
@@ -1621,6 +1728,8 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
             jobs: options.jobs,
             seed: options.seed,
             claude_path: claude.to_string_lossy().into_owned(),
+            claude_sha256: claude_sha256.clone(),
+            claude_source: claude_source.to_string_lossy().into_owned(),
             actual_model: String::new(),
             result_models: Vec::new(),
             init_profile: String::new(),
@@ -1642,19 +1751,41 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
             let log = read_log(&meta)?;
             let differences = log.condition_differences(&expected);
             if !differences.is_empty() {
-                let hint = if !differences.contains(&"CLI 판") {
+                let mut hint = if !differences.contains(&"CLI 판")
+                    && !differences.contains(&"claude 실행 파일")
+                {
                     String::new()
                 } else if log.claude_path.is_empty() {
                     format!(
                         " 이 폴더의 기록에는 claude 실행 파일 경로가 없다(옛 기록) — 그 판({})의 파일을 --claude 로 준다",
                         log.cli_version
                     )
+                } else if log.claude_sha256.is_empty() {
+                    " 이 폴더의 기록에는 claude 실행 파일 sha256 이 없다(옛 기록) — 이어 갈 수 없다"
+                        .to_owned()
                 } else {
                     format!(
                         " 이 폴더는 {} 로 돌았다 — 같은 판으로 이으려면 --claude 로 그 파일을 준다",
                         log.claude_path
                     )
                 };
+                if differences.contains(&"넘긴 환경") {
+                    // 값은 적지 않는다(PATH 같은 값에 사적 경로가 든다).
+                    let before: BTreeSet<&String> = log.env_passed.iter().collect();
+                    let now: BTreeSet<&String> = expected.env_passed.iter().collect();
+                    let names = |set: BTreeSet<&&String>| {
+                        set.into_iter()
+                            .map(|name| name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    let _ = write!(
+                        hint,
+                        " 넘긴 환경 이름 — 이번에만 있다: [{}], 폴더 기록에만 있다: [{}] (같은 이름 집합의 셸에서 이어 간다).",
+                        names(now.difference(&before).collect()),
+                        names(before.difference(&now).collect())
+                    );
+                }
                 bail!(
                     "{id} 가 다른 조건으로 이미 돌았다(다른 칸: {}) — 다른 --out 을 써라.{hint}",
                     differences.join("·")
@@ -1718,8 +1849,8 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
                                 }
                             );
                         }
-                        // 끊긴 시도는 실패 기록(끊김)으로 남았다. 오류로 세지 않는다.
-                        Err(error) if is_stopped(&error) => break,
+                        // 끊긴 시도는 실패 기록(끊김)으로 남았다. 다른 일꾼이 멈춰 물러난 것도 오류로 세지 않는다.
+                        Err(error) if is_stopped(&error) || is_halted(&error) => break,
                         Err(error) => {
                             // 다른 일꾼이 끝날 때까지 기다리지 않고 바로 알린다.
                             eprintln!("오류: {}", format!("{error:#}").replace(['\n', '\r'], " "));
@@ -1787,6 +1918,8 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
         interrupted: counts.interrupted,
         cli_version,
         claude_path: claude.to_string_lossy().into_owned(),
+        claude_sha256,
+        claude_source: claude_source.to_string_lossy().into_owned(),
         actual_model: shared
             .actual_model
             .into_inner()
@@ -1922,11 +2055,20 @@ fn percent_decode(text: &str) -> Option<String> {
 /// 뗀 것 → 거기에 `_` 까지 뗀 것 → 마크다운 링크의 경로 순이고, `%` 가 든 후보는 풀어 쓴 것도 뒤에 붙인다. 후보마다
 /// 트리 절대 경로·`./` 를 떼고 그대로·`.md` 를 붙여·NFC 로 찾는다([`TreeFiles::find`]). 트리에 없으면 None.
 fn resolve_answer(raw: &str, tree: &str, files: &TreeFiles) -> Option<String> {
+    find_answer(
+        answer_candidates(raw).iter().map(String::as_str),
+        tree,
+        files,
+    )
+}
+
+/// [`resolve_answer`] 의 후보 열(원문 → 꾸밈 뗌 → `_` 도 뗌 → 링크 경로, 그 뒤에 `%` 를 풀어 쓴 것).
+fn answer_candidates(raw: &str) -> Vec<String> {
     let decoration =
         |c: char| matches!(c, '*' | '`' | '"' | '\'' | '[' | ']' | '<' | '>') || c.is_whitespace();
     let stripped = raw.trim_matches(decoration);
     let underscored = raw.trim_matches(|c: char| decoration(c) || c == '_');
-    let candidates: Vec<&str> = [
+    let candidates: Vec<String> = [
         Some(raw),
         Some(stripped),
         Some(underscored),
@@ -1934,24 +2076,56 @@ fn resolve_answer(raw: &str, tree: &str, files: &TreeFiles) -> Option<String> {
     ]
     .into_iter()
     .flatten()
+    .map(str::to_owned)
     .collect();
     let decoded: Vec<String> = candidates
         .iter()
         .filter_map(|c| percent_decode(c))
         .collect();
-    candidates
-        .into_iter()
-        .chain(decoded.iter().map(String::as_str))
-        .find_map(|candidate| {
-            let mut path = candidate
-                .strip_prefix(tree)
-                .unwrap_or(candidate)
-                .trim_start_matches('/');
-            while let Some(rest) = path.strip_prefix("./") {
-                path = rest;
-            }
-            files.find(path)
-        })
+    candidates.into_iter().chain(decoded).collect()
+}
+
+/// 후보마다 트리 절대 경로·`./` 를 떼고 [`TreeFiles::find`] 로 찾는다. 처음 맞은 것.
+fn find_answer<'a>(
+    mut candidates: impl Iterator<Item = &'a str>,
+    tree: &str,
+    files: &TreeFiles,
+) -> Option<String> {
+    candidates.find_map(|candidate| {
+        let mut path = candidate
+            .strip_prefix(tree)
+            .unwrap_or(candidate)
+            .trim_start_matches('/');
+        while let Some(rest) = path.strip_prefix("./") {
+            path = rest;
+        }
+        files.find(path)
+    })
+}
+
+/// 경로 끝의 줄 범위(`:12`·`:47-53`)를 뗀 것. 그런 꼬리가 없으면 None. b-mcp 검색 결과는 hit 마다 머리가
+/// `<경로>:<시작>-<끝>` 이라(hapax-cli 출력) 그대로 옮겨 적은 답이 나올 수 있다(PR #16 리뷰).
+fn strip_line_suffix(path: &str) -> Option<&str> {
+    let (head, tail) = path.rsplit_once(':')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let lines_ok = match tail.split_once('-') {
+        Some((start, end)) => digits(start) && digits(end),
+        None => digits(tail),
+    };
+    (lines_ok && !head.is_empty()).then_some(head)
+}
+
+/// [`resolve_answer`] 로 못 찾은 조각만: 후보마다 끝의 줄 범위([`strip_line_suffix`])를 떼고 찾는다. 두 조건에
+/// 공통이다. 이렇게 맞은 실행은 `lenient` 로 세고 [`RunScore::line_suffix`] 로 따로 센다.
+fn resolve_answer_without_lines(raw: &str, tree: &str, files: &TreeFiles) -> Option<String> {
+    let candidates = answer_candidates(raw);
+    find_answer(
+        candidates
+            .iter()
+            .filter_map(|c| strip_line_suffix(c.trim())),
+        tree,
+        files,
+    )
 }
 
 /// 첫 파일럿 채점 규칙(PR #5 첫 커밋). 넓힌 규칙과 결과가 같은지 대조하는 데만 쓴다.
@@ -2133,53 +2307,47 @@ pub struct SearchQuery {
     pub ok: bool,
 }
 
-/// 질의가 "문장형"인지 가르는 규칙(결정 022 가 이 비율로 기본 팔을 다시 볼지 정한다). 셋 중 하나라도 맞으면 문장형이다.
-/// - `question_mark`: 물음표(`?`·`？`)가 있다.
-/// - `ending`: 끝(뒤쪽 공백·문장부호·닫는 따옴표·괄호를 뗀 뒤, NFC)이 [`QUESTION_ENDINGS`] 가운데 하나로 끝난다.
-/// - `long`: 공백으로 나눈 낱말이 [`SENTENCE_MIN_WORDS`] 개 이상이다.
+/// 질의 표면의 의문 꼴(기술 통계만 낸다 — 문장형은 분석기로 재는 규칙 `f` 하나다, [`crate::ab_query`]).
+/// - `question_mark`(`q`): 물음표(`?`·`？`)가 있다.
+/// - `ending`(`e`): 끝(뒤쪽 공백·문장부호·닫는 따옴표·괄호를 뗀 뒤, NFC)이 [`QUESTION_ENDINGS`] 가운데 하나로 끝난다.
+///
+/// 낱말 수는 문장형 정의에 넣지 않는다(키워드 나열도 길 수 있다 — PR #16 스모크에서 7–8 낱말 키워드 나열 4/6).
+/// 분포로만 낸다([`QueryStats::words`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SentenceForm {
     pub question_mark: bool,
     pub ending: bool,
-    pub long: bool,
 }
 
-impl SentenceForm {
-    pub fn any(self) -> bool {
-        self.question_mark || self.ending || self.long
-    }
-
-    /// `queries.tsv` 칸: 맞은 규칙 글자(`q`·`e`·`l`)를 이은 것, 하나도 없으면 `-`.
-    fn label(self) -> String {
-        let mut label = String::new();
-        for (hit, letter) in [
-            (self.question_mark, 'q'),
-            (self.ending, 'e'),
-            (self.long, 'l'),
-        ] {
-            if hit {
-                label.push(letter);
-            }
+/// `queries.tsv` 칸: 맞은 규칙 글자(`f` 문장형·`q`·`e`)를 이은 것, 하나도 없으면 `-`.
+fn query_label(sentence: bool, form: SentenceForm) -> String {
+    let mut label = String::new();
+    for (hit, letter) in [
+        (sentence, 'f'),
+        (form.question_mark, 'q'),
+        (form.ending, 'e'),
+    ] {
+        if hit {
+            label.push(letter);
         }
-        if label.is_empty() {
-            label.push('-');
-        }
-        label
     }
+    if label.is_empty() {
+        label.push('-');
+    }
+    label
 }
 
-/// 의문 어미. `까` 는 `ㅂ니까`(`합니까`·`있습니까`)와 `ㄹ까`(`할까`)를 덮는다. 명사와 겹치는 것(`가요`(歌謠)·`인지`
-/// (認知)·`인가`(認可))과 `죠`·`니` 처럼 평서·명사 끝에도 흔한 것은 넣지 않았다.
+/// 표면 의문 어미(`e`). `까` 는 `ㅂ니까`(`합니까`·`있습니까`)와 `ㄹ까`(`할까`)를 덮는다. 명사와 겹치는 것(`가요`(歌謠)·
+/// `인지`(認知)·`인가`(認可))과 `죠`·`니` 처럼 평서·명사 끝에도 흔한 것은 넣지 않았다 — 그래서 `인가요` 를 놓친다.
+/// 그 꼴은 품사로 가르는 규칙 `f` 가 잡는다.
 pub const QUESTION_ENDINGS: [&str; 6] = ["까", "까요", "나요", "는지", "는가", "냐"];
-/// 이만큼 이상의 낱말(공백 구분)이면 문장형으로 본다.
-pub const SENTENCE_MIN_WORDS: usize = 7;
 
 /// 질의의 낱말 수(공백 구분).
 pub fn query_words(query: &str) -> usize {
     query.split_whitespace().count()
 }
 
-/// 질의가 문장형인지 규칙마다 본다([`SentenceForm`]).
+/// 질의 표면의 의문 꼴([`SentenceForm`]).
 pub fn sentence_form(query: &str) -> SentenceForm {
     let nfc: String = query.nfc().collect();
     let tail = nfc.trim_end_matches(|c: char| {
@@ -2205,7 +2373,6 @@ pub fn sentence_form(query: &str) -> SentenceForm {
     SentenceForm {
         question_mark: nfc.contains(['?', '？']),
         ending: QUESTION_ENDINGS.iter().any(|ending| tail.ends_with(ending)),
-        long: query_words(&nfc) >= SENTENCE_MIN_WORDS,
     }
 }
 
@@ -2232,6 +2399,12 @@ pub struct RunScore {
     pub grades: Vec<Option<i32>>,
     /// 트리에 없는 경로 수.
     pub missing: usize,
+    /// 끝의 줄 범위(`:12`·`:47-53`)를 떼어야 트리에서 찾은 경로 수([`resolve_answer_without_lines`]). 하나라도 있으면
+    /// `answer_format` 은 `lenient` 다.
+    pub line_suffix: usize,
+    /// 첫 경로 등급이 어디서 왔나: 판정 파일 번호(`--qrels` 순서, 1부터), `missing`(트리에 없어 0), `unjudged`(판정
+    /// 없음), `none`(답 없음). [`score`] 가 채운다([`score_run`] 은 빈 칸).
+    pub first_grade_source: String,
     /// 첫 경로 등급 ≥ 1. 첫 경로가 풀 밖이면 None.
     pub reach: Option<f64>,
     /// 하나라도 ≥ 1.
@@ -2270,6 +2443,8 @@ pub struct RunScore {
     pub cost_usd: Option<f64>,
     /// 출력의 init 줄 구성 지문(init 이 없으면 빈 문자열). 조건 기록에 없는 옛 실행도 출력에서 다시 잰다.
     pub init_profile: String,
+    /// 도구·MCP 서버 칸을 뺀 init 구성 지문([`init_core`]). 조건이 달라도 같아야 한다.
+    pub init_core: String,
     /// init 줄의 플러그인 이름.
     pub plugins: Vec<String>,
 }
@@ -2306,9 +2481,16 @@ pub fn score_run(
     let answer_line = answer.is_some();
     let answer = answer.unwrap_or_default();
     let answered = !answer.is_empty();
+    let mut line_suffix = 0;
     let paths: Vec<Option<String>> = answer
         .iter()
-        .map(|raw| resolve_answer(raw, tree, files))
+        .map(|raw| {
+            resolve_answer(raw, tree, files).or_else(|| {
+                let path = resolve_answer_without_lines(raw, tree, files)?;
+                line_suffix += 1;
+                Some(path)
+            })
+        })
         .collect();
     let strict_paths: Option<Vec<Option<String>>> = strict.map(|raws| {
         raws.iter()
@@ -2319,7 +2501,7 @@ pub fn score_run(
         "none"
     } else if !answered {
         "empty"
-    } else if strict_paths.as_ref() == Some(&paths) {
+    } else if strict_paths.as_ref() == Some(&paths) && line_suffix == 0 {
         "strict"
     } else {
         "lenient"
@@ -2434,6 +2616,8 @@ pub fn score_run(
         paths,
         grades,
         missing,
+        line_suffix,
+        first_grade_source: String::new(),
         reach,
         any,
         top2,
@@ -2464,6 +2648,7 @@ pub fn score_run(
             .as_ref()
             .map(init_profile)
             .unwrap_or_default(),
+        init_core: transcript.init.as_ref().map(init_core).unwrap_or_default(),
         plugins: transcript
             .init
             .as_ref()
@@ -2502,7 +2687,12 @@ pub struct ArmSummary {
     pub empty_answers: usize,
     /// 넓힌 ANSWER 규칙에서만 지금 결과로 읽힌 실행 수.
     pub lenient_answers: usize,
+    /// 그 가운데 경로 끝의 줄 범위를 떼어야 찾은 경로가 있는 실행 수([`RunScore::line_suffix`]).
+    pub line_suffix_answers: usize,
     pub missing_paths: usize,
+    /// 첫 경로 등급의 출처별 실행 수([`RunScore::first_grade_source`]: 판정 파일 번호·`missing`·`unjudged`·`none`).
+    /// 판정 파일마다 판정자가 다르면 조건마다 등급이 어느 판정자에게서 왔는지 본다.
+    pub first_grade_sources: BTreeMap<String, usize>,
     /// 다시 돈(또는 멈춘) 실패 시도(`<id>.failed-<n>.meta.json`) 수. 끊긴 시도는 `interrupted_attempts` 에 따로 센다.
     pub failed_attempts: usize,
     pub interrupted_attempts: usize,
@@ -2528,60 +2718,130 @@ pub struct ArmSummary {
     pub queries: Option<QueryStats>,
     /// init 구성 지문별 실행 수.
     pub init_profiles: BTreeMap<String, usize>,
+    /// 도구·MCP 서버 칸을 뺀 init 구성 지문([`init_core`])별 실행 수.
+    pub init_core_profiles: BTreeMap<String, usize>,
     /// 플러그인 이름 묶음별 실행 수.
     pub plugin_sets: BTreeMap<String, usize>,
 }
 
+/// 채점에 쓴 판정 파일(`--qrels` 순서, 번호는 1부터).
+#[derive(Debug, Serialize)]
+pub struct QrelsFile {
+    pub n: usize,
+    pub path: String,
+    /// 이 파일에서 온 (qid, 문서) 쌍 수.
+    pub pairs: usize,
+}
+
 /// b-mcp 검색 질의 집계(결정 022 의 입력). 거절·오류 난 호출의 질의도 넣는다(에이전트가 쓴 질의 꼴을 본다).
+///
+/// 문장형은 분석기 규칙 `f` 하나다([`crate::ab_query`]). 비율은 세 단위로 낸다 — 022 문턱에 어느 단위를 쓸지는 사전
+/// 등록에서 정한다: 호출(문장형 질의 / 질의), 실행(문장형 질의가 하나라도 있는 실행 / 질의가 하나라도 있는 실행),
+/// 과제(같은 꼴, 과제의 반복을 묶어서). 호출 단위는 검색을 많이 부르는 실행에 끌려간다.
 #[derive(Debug, Default, Serialize)]
 pub struct QueryStats {
-    /// 검색 호출 수와 실행당 평균.
+    /// 검색 호출 수와 실행당 평균(이 조건의 모든 실행으로 나눈다).
     pub calls: usize,
     pub calls_per_run: f64,
-    /// 질의 낱말 수(공백 구분)의 평균·중앙값.
+    /// 질의 낱말 수(공백 구분)의 평균·중앙값·분포(낱말 수 → 질의 수).
     pub words_mean: f64,
     pub words_median: f64,
-    /// 문장형([`sentence_form`]) 질의 수와 비율.
+    pub words: BTreeMap<usize, usize>,
+    /// 호출 단위: 문장형(규칙 `f`) 질의 수와 비율.
     pub sentence: usize,
     pub sentence_ratio: f64,
-    /// 규칙별로 맞은 질의 수(한 질의가 여러 규칙에 맞을 수 있다): `question_mark`·`ending`·`long`.
-    pub sentence_rules: BTreeMap<String, usize>,
+    /// 문장형 질의를 갈래별로(`ef`·`ec_question`, [`crate::ab_query::SentenceBranch`]).
+    pub sentence_branches: BTreeMap<String, usize>,
+    /// 실행 단위: 질의가 하나라도 있는 실행, 그 가운데 문장형 질의가 하나라도 있는 실행과 비율.
+    pub query_runs: usize,
+    pub sentence_runs: usize,
+    pub sentence_run_ratio: f64,
+    /// 과제 단위: 질의가 하나라도 있는 과제, 그 가운데 문장형 질의가 하나라도 있는 과제와 비율.
+    pub query_tasks: usize,
+    pub sentence_tasks: usize,
+    pub sentence_task_ratio: f64,
+    /// M-mixed 가 더한 원형이 하나라도 있는 질의 수(문장형이 아닌 것 포함 — 어간 + 선어말·체언 + 조사·복합 명사).
+    pub added_originals: usize,
+    /// 기술 통계(문장형 정의 밖): 물음표가 있는 질의(`q`), 표면이 의문 어미로 끝나는 질의(`e`, [`QUESTION_ENDINGS`]).
+    pub question_mark: usize,
+    pub ending: usize,
     /// `k` 를 준 호출 수.
     pub with_k: usize,
 }
 
-fn query_stats(runs: &[&RunScore]) -> Option<QueryStats> {
+fn ratio(n: usize, of: usize) -> f64 {
+    if of == 0 { 0.0 } else { n as f64 / of as f64 }
+}
+
+/// `analyses` 는 질의 글 → 분석([`crate::ab_query::QueryAnalyzer::analyze`]). 모든 질의가 들어 있어야 한다.
+fn query_stats(
+    runs: &[&RunScore],
+    analyses: &HashMap<String, crate::ab_query::QueryAnalysis>,
+) -> Result<Option<QueryStats>> {
     let queries: Vec<&SearchQuery> = runs.iter().flat_map(|s| &s.queries).collect();
     if queries.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let words: Vec<f64> = queries
-        .iter()
-        .map(|q| query_words(&q.query) as f64)
-        .collect();
-    let forms: Vec<SentenceForm> = queries.iter().map(|q| sentence_form(&q.query)).collect();
-    let sentence = forms.iter().filter(|f| f.any()).count();
-    let mut rules = BTreeMap::new();
-    for (name, count) in [
-        (
-            "question_mark",
-            forms.iter().filter(|f| f.question_mark).count(),
-        ),
-        ("ending", forms.iter().filter(|f| f.ending).count()),
-        ("long", forms.iter().filter(|f| f.long).count()),
-    ] {
-        rules.insert(name.to_owned(), count);
+    let analysis = |query: &str| {
+        analyses
+            .get(query)
+            .with_context(|| format!("질의 분석이 없다: {query:?}"))
+    };
+    let mut words_hist = BTreeMap::new();
+    let mut words = Vec::with_capacity(queries.len());
+    let (mut sentence, mut added_originals, mut question_mark, mut ending) = (0, 0, 0, 0);
+    let mut branches = BTreeMap::new();
+    for q in &queries {
+        let n = query_words(&q.query);
+        words.push(n as f64);
+        *words_hist.entry(n).or_insert(0) += 1;
+        let found = analysis(&q.query)?;
+        if let Some(branch) = found.sentence {
+            sentence += 1;
+            *branches.entry(branch.as_str().to_owned()).or_insert(0) += 1;
+        }
+        added_originals += usize::from(!found.added.is_empty());
+        let form = sentence_form(&q.query);
+        question_mark += usize::from(form.question_mark);
+        ending += usize::from(form.ending);
     }
-    Some(QueryStats {
+    let (mut query_runs, mut sentence_runs) = (0, 0);
+    let mut tasks: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+    for run in runs {
+        if run.queries.is_empty() {
+            continue;
+        }
+        let mut any = false;
+        for q in &run.queries {
+            any |= analysis(&q.query)?.sentence.is_some();
+        }
+        query_runs += 1;
+        sentence_runs += usize::from(any);
+        let task = tasks.entry(run.qid.as_str()).or_default();
+        task.0 = true;
+        task.1 |= any;
+    }
+    let sentence_tasks = tasks.values().filter(|(_, any)| *any).count();
+    Ok(Some(QueryStats {
         calls: queries.len(),
         calls_per_run: queries.len() as f64 / runs.len() as f64,
         words_mean: mean(&words),
         words_median: median(words).unwrap_or(0.0),
+        words: words_hist,
         sentence,
-        sentence_ratio: sentence as f64 / queries.len() as f64,
-        sentence_rules: rules,
+        sentence_ratio: ratio(sentence, queries.len()),
+        sentence_branches: branches,
+        query_runs,
+        sentence_runs,
+        sentence_run_ratio: ratio(sentence_runs, query_runs),
+        query_tasks: tasks.len(),
+        sentence_tasks,
+        sentence_task_ratio: ratio(sentence_tasks, tasks.len()),
+        added_originals,
+        question_mark,
+        ending,
         with_k: queries.iter().filter(|q| q.k.is_some()).count(),
-    })
+    }))
 }
 
 #[derive(Debug, Serialize)]
@@ -2592,6 +2852,12 @@ pub struct ScoreSummary {
     pub model: String,
     pub actual_model: String,
     pub result_models: BTreeSet<String>,
+    /// 실행에 쓴 claude 실행 파일의 sha256(조건 기록. 옛 기록에는 없어 빈 칸).
+    pub claude_sha256: String,
+    /// 판정 파일과 번호([`ArmSummary::first_grade_sources`] 의 번호).
+    pub qrels: Vec<QrelsFile>,
+    /// 도구·MCP 서버 칸을 뺀 init 구성 지문의 집합이 견준 두 조건에서 같은가(두 칸 말고는 같은 구성으로 떴는가).
+    pub init_core_shared: bool,
     pub runs: usize,
     pub tasks: usize,
     /// 두 조건 모두 실행이 있는 과제 수(짝 비교 단위).
@@ -2678,6 +2944,7 @@ fn check_single_condition(logs: &[RunLog]) -> Result<()> {
             ("모델".to_owned(), log.model.clone()),
             ("실제 모델".to_owned(), log.actual_model.clone()),
             ("CLI 판".to_owned(), log.cli_version.clone()),
+            ("claude sha256".to_owned(), log.claude_sha256.clone()),
             ("트리".to_owned(), log.tree.clone()),
             ("넘긴 환경".to_owned(), log.env_passed.join(",")),
             ("지운 환경".to_owned(), log.env_removed.join(",")),
@@ -2703,8 +2970,8 @@ fn check_single_condition(logs: &[RunLog]) -> Result<()> {
     Ok(())
 }
 
-/// 판정 파일들을 합친다. 같은 (qid, docid) 쌍이 두 파일에 있으면(등급이 같아도) 오류다.
-fn merge_qrels(paths: &[PathBuf]) -> Result<HashMap<(String, String), i32>> {
+/// 판정 파일들을 합친다: (qid, docid) → (등급, 파일 번호 0부터). 같은 쌍이 두 파일에 있으면(등급이 같아도) 오류다.
+fn merge_qrels(paths: &[PathBuf]) -> Result<HashMap<(String, String), (i32, usize)>> {
     let mut grades: HashMap<(String, String), (i32, usize)> = HashMap::new();
     for (index, path) in paths.iter().enumerate() {
         let qrels = Qrels::from_path(path)?;
@@ -2721,10 +2988,7 @@ fn merge_qrels(paths: &[PathBuf]) -> Result<HashMap<(String, String), i32>> {
             }
         }
     }
-    Ok(grades
-        .into_iter()
-        .map(|(key, (grade, _))| (key, grade))
-        .collect())
+    Ok(grades)
 }
 
 /// 실행 기록에 점수를 매겨 `runs.tsv`·`unjudged.tsv`·`missing.tsv`·`queries.tsv`·`<지표>.<조건>.tsv`·`summary.json`
@@ -2748,11 +3012,12 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         .tree
         .to_str()
         .context("트리 경로가 UTF-8 이 아니다")?;
-    let grade = |qid: &str, relative: &str| -> Option<i32> {
+    let graded = |qid: &str, relative: &str| -> Option<(i32, usize)> {
         grades
             .get(&(qid.to_owned(), notes::docid(relative)))
             .copied()
     };
+    let grade = |qid: &str, relative: &str| graded(qid, relative).map(|(grade, _)| grade);
     let mut names: Vec<String> = fs::read_dir(options.runs)?
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_>>()?;
@@ -2791,7 +3056,13 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         )
         .into_owned();
         let transcript = parse_stream(&text);
-        let score = score_run(log, &transcript, tree, &files, &grade);
+        let mut score = score_run(log, &transcript, tree, &files, &grade);
+        score.first_grade_source = match score.paths.first() {
+            None => "none".to_owned(),
+            Some(None) => "missing".to_owned(),
+            Some(Some(path)) => graded(&score.qid, path)
+                .map_or("unjudged".to_owned(), |(_, file)| (file + 1).to_string()),
+        };
         for (path, g) in score.paths.iter().zip(&score.grades) {
             if let (Some(path), None) = (path, g) {
                 unjudged.insert((score.qid.clone(), path.clone()));
@@ -2800,9 +3071,22 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         scores.push((score, transcript));
     }
     fs::create_dir_all(options.out)?;
+    // b-mcp 질의 꼴(규칙 `f`): 질의가 있을 때만 분석기(ko-dic 사전)를 싣는다.
+    let mut analyses: HashMap<String, crate::ab_query::QueryAnalysis> = HashMap::new();
+    if scores.iter().any(|(s, _)| !s.queries.is_empty()) {
+        let analyzer = crate::ab_query::QueryAnalyzer::new()?;
+        for (s, _) in &scores {
+            for q in &s.queries {
+                if !analyses.contains_key(&q.query) {
+                    analyses.insert(q.query.clone(), analyzer.analyze(&q.query)?);
+                }
+            }
+        }
+    }
 
+    // 새 칸(`line_suffix`·`first_grade_source`·`init_core`)은 끝에 붙인다(앞 칸의 자리는 그대로).
     let mut table = String::from(
-        "id\tqid\trep\ttools\ttimed_out\tresult_before_timeout\tanswered\tanswer_format\tgrades\tmissing\treach\tany\ttop2\tinput_tokens\toutput_tokens\tthinking_tokens\tfirst_context\tlast_context\tturn_input_tokens\tturns\ttool_calls\ttools_used\ttool_errors\tpermission_denials\tsearch_calls\tsearch_failures\tother_bash\twall_secs\tcost_usd\tinit_profile\n",
+        "id\tqid\trep\ttools\ttimed_out\tresult_before_timeout\tanswered\tanswer_format\tgrades\tmissing\treach\tany\ttop2\tinput_tokens\toutput_tokens\tthinking_tokens\tfirst_context\tlast_context\tturn_input_tokens\tturns\ttool_calls\ttools_used\ttool_errors\tpermission_denials\tsearch_calls\tsearch_failures\tother_bash\twall_secs\tcost_usd\tinit_profile\tline_suffix\tfirst_grade_source\tinit_core\n",
     );
     let opt = |v: Option<f64>| v.map_or("?".to_owned(), |v| v.to_string());
     let opt_u = |v: Option<u64>| v.map_or("?".to_owned(), |v| v.to_string());
@@ -2812,7 +3096,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
     for (s, transcript) in &scores {
         writeln!(
             table,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             s.id,
             s.qid,
             s.rep,
@@ -2850,7 +3134,10 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             s.other_bash,
             s.wall_secs,
             opt(s.cost_usd),
-            s.init_profile
+            s.init_profile,
+            s.line_suffix,
+            s.first_grade_source,
+            s.init_core
         )?;
         // 답이 없거나 트리에 없는 경로는 원문을 남겨 형식 탓인지 눈으로 볼 수 있게 한다(비공개 출력).
         if !s.answered {
@@ -2873,11 +3160,13 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
                 writeln!(missing_text, "{}\tmissing\t{}", s.id, flat(raw))?;
             }
         }
-        // b-mcp 검색 질의(비공개 출력 — 질의 글은 과제에서 나온다).
+        // b-mcp 검색 질의(비공개 출력 — 질의 글은 과제에서 나온다). `added` 는 M-mixed 가 더한 원형과 품사 태그다.
         for (n, q) in s.queries.iter().enumerate() {
+            let analysis = &analyses[&q.query];
+            let added: Vec<String> = analysis.added.iter().map(|a| a.label()).collect();
             writeln!(
                 queries_text,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 s.id,
                 s.qid,
                 s.rep,
@@ -2885,7 +3174,12 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
                 q.k.as_deref().unwrap_or("-"),
                 q.ok,
                 query_words(&q.query),
-                sentence_form(&q.query).label(),
+                query_label(analysis.sentence.is_some(), sentence_form(&q.query)),
+                if added.is_empty() {
+                    "-".to_owned()
+                } else {
+                    flat(&added.join(","))
+                },
                 flat(&q.query)
             )?;
         }
@@ -2906,7 +3200,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
     write_or_remove(
         "queries.tsv",
         &queries_text,
-        "id\tqid\trep\tn\tk\tok\twords\tsentence\tquery\n",
+        "id\tqid\trep\tn\tk\tok\twords\tsentence\tadded\tquery\n",
     )?;
     let mut unjudged_text = String::new();
     for (qid, path) in &unjudged {
@@ -3062,7 +3356,9 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             unanswered: runs.iter().filter(|s| !s.answered).count(),
             empty_answers: runs.iter().filter(|s| s.answer_format == "empty").count(),
             lenient_answers: runs.iter().filter(|s| s.answer_format == "lenient").count(),
+            line_suffix_answers: runs.iter().filter(|s| s.line_suffix > 0).count(),
             missing_paths: runs.iter().map(|s| s.missing).sum(),
+            first_grade_sources: BTreeMap::new(),
             failed_attempts: arm_failures.len() - interrupted_attempts,
             interrupted_attempts,
             failed_by_kind,
@@ -3078,8 +3374,9 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             other_bash: runs.iter().map(|s| s.other_bash).sum(),
             permission_denials: runs.iter().map(|s| s.permission_denials).sum(),
             synthetic_runs: runs.iter().filter(|s| s.synthetic > 0).count(),
-            queries: query_stats(&runs),
+            queries: query_stats(&runs, &analyses)?,
             init_profiles: BTreeMap::new(),
+            init_core_profiles: BTreeMap::new(),
             plugin_sets: BTreeMap::new(),
         };
         if metrics_written {
@@ -3098,11 +3395,38 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
                 .init_profiles
                 .entry(s.init_profile.clone())
                 .or_insert(0) += 1;
+            *summary
+                .init_core_profiles
+                .entry(s.init_core.clone())
+                .or_insert(0) += 1;
+            *summary
+                .first_grade_sources
+                .entry(s.first_grade_source.clone())
+                .or_insert(0) += 1;
         }
         for s in &runs {
             *summary.plugin_sets.entry(s.plugins.join(",")).or_insert(0) += 1;
         }
         arms.insert(tools.name().to_owned(), summary);
+    }
+    let cores = |tools: Tools| -> BTreeSet<&String> {
+        arms.get(tools.name())
+            .map(|arm| arm.init_core_profiles.keys().collect())
+            .unwrap_or_default()
+    };
+    let init_core_shared = cores(arm_a) == cores(arm_b);
+    let mut qrels_files: Vec<QrelsFile> = options
+        .qrels
+        .iter()
+        .enumerate()
+        .map(|(i, path)| QrelsFile {
+            n: i + 1,
+            path: path.display().to_string(),
+            pairs: 0,
+        })
+        .collect();
+    for (_, file) in grades.values() {
+        qrels_files[*file].pairs += 1;
     }
     let summary = ScoreSummary {
         conditions: [arm_a.name().to_owned(), arm_b.name().to_owned()],
@@ -3112,6 +3436,9 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             .iter()
             .flat_map(|log| log.result_models.iter().cloned())
             .collect(),
+        claude_sha256: logs[0].claude_sha256.clone(),
+        qrels: qrels_files,
+        init_core_shared,
         runs: scores.len(),
         tasks: tasks.len(),
         paired_tasks: paired.len(),
@@ -3184,8 +3511,9 @@ mod tests {
     /// 플러그인·메모리·MCP)·합성 메시지만·트리나 색인 고치기·오래 머묾(`sleep`, SIGTERM 을 무시하는 `stubborn`; 자기와
     /// 자식의 pid 를 `pids` 에 적는다)을 흉내 내고, 받은 플래그·환경을 `env.log` 에 적는다. `--mcp-config` 파일이 있으면
     /// MCP 서버 `hapax` 와 그 도구를 init 에 싣는다(진짜 claude 처럼).
+    /// `@DIR@` 는 시험 폴더로 바꾼다(실행기는 이 파일을 출력 폴더 `bin/claude` 로 복사해 띄우므로 `$0` 의 폴더가 아니다).
     const FAKE_CLAUDE: &str = r##"#!/bin/sh
-d=$(dirname "$0")
+d='@DIR@'
 [ "$1" = "--version" ] && { echo "${HOME:-unset} ${DISABLE_AUTOUPDATER:-unset} ${ENABLE_TOOL_SEARCH:-unset} ${ZDOTDIR:+zdot}" >> "$d/version.env"; cat "$d/version"; exit 0; }
 tools=""; perm=""; mcp=""; settings=""; safe=nosafe; prev=""
 for a in "$@"; do
@@ -3211,6 +3539,10 @@ echo "$tools ${HOME:-unset} ${HAPAX_VAULT_CORPUS:-unset} ${DISABLE_AUTOUPDATER:-
 [ "$mode" = touch ] && echo x >> a.md
 [ "$mode" = touchindex ] && echo x >> "$(dirname "$mcp")/index.idx"
 [ "$mode" = badtools ] && tools="Read,Write"
+# halt: 첫 과제는 도구가 어긋나(바로 멈춤), 다른 과제는 2초 뒤 529 를 받는다(다시 돌 수 있는 실패).
+if [ "$mode" = halt ]; then
+  case "$input" in *첫*) tools="Read,Write" ;; *) sleep 2 ;; esac
+fi
 [ "$mode" = toolsearch ] && tools="$tools,ToolSearch"
 plugins='[]'
 [ "$mode" = plugin ] && plugins='[{"name":"x","source":"x@local"}]'
@@ -3225,15 +3557,21 @@ if [ "$mcpcfg" = mcp ]; then
 fi
 result='{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"result":"ANSWER: a.md","total_cost_usd":0.5,"num_turns":1,"modelUsage":{"claude-fake-1":{}},"usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4}}'
 [ "$mode" = noinit ] && { echo "$result"; exit 0; }
+[ "$mode" = auth0 ] && { printf '{"type":"result","subtype":"success","is_error":true,"api_error_status":401,"result":"Invalid API key"}\n'; exit 1; }
 printf '{"type":"system","subtype":"init","cwd":"%s","tools":[%s],"mcp_servers":%s,"model":"%s","permissionMode":"%s","claude_code_version":"9.9.9","plugins":%s,"agents":["statusline-setup"]%s}\n' "$(pwd -P)" "$list" "$servers" "$(cat "$d/model")" "$perm" "$plugins" "$memory"
 [ "$mode" = noturn ] && { echo "$result"; exit 0; }
+[ "$mode" = ratelimit0 ] && { echo '{"type":"assistant","message":{"id":"s1","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"API Error: 429"}]}}'; printf '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"API Error: 429 rate limited"}\n'; exit 1; }
 [ "$mode" = synthetic ] && { echo '{"type":"assistant","message":{"id":"s1","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"API Error"}]}}'; sleep 5; exit 0; }
 echo '{"type":"assistant","message":{"id":"m1","model":"claude-fake-1","usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":1},"content":[{"type":"text","text":"ANSWER: a.md"}]}}'
 [ "$mode" = slowturn ] && { sleep 5; exit 0; }
-[ "$mode" = error ] && { printf '{"type":"result","subtype":"success","is_error":true,"api_error_status":529,"result":"API Error: 529"}\n'; exit 1; }
+[ "$mode" = error ] || [ "$mode" = halt ] && { printf '{"type":"result","subtype":"success","is_error":true,"api_error_status":529,"result":"API Error: 529"}\n'; exit 1; }
 [ "$mode" = ratelimit ] && { printf '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"API Error: 429"}\n'; exit 1; }
 echo "$result"
 "##;
+
+    fn fake_claude(dir: &Path) -> String {
+        FAKE_CLAUDE.replace("@DIR@", &dir.to_string_lossy())
+    }
 
     /// 가짜 claude·검색 도구·MCP 서버와 작은 트리.
     struct Fixture {
@@ -3258,7 +3596,7 @@ echo "$result"
         let (fingerprint, _, _) = notes::tree_fingerprint(&tree).unwrap();
         // 실행 파일들은 다른 프로세스가 쓴다(이 프로세스가 쓰기 fd 를 열면 병렬 시험에서 ETXTBSY 가 날 수 있다).
         let script = dir.join("fake-claude");
-        write_executable(&script, FAKE_CLAUDE);
+        write_executable(&script, &fake_claude(&dir));
         fs::write(dir.join("version"), "9.9.9 (Claude Code)\n").unwrap();
         fs::write(dir.join("model"), "claude-fake").unwrap();
         fs::write(dir.join("mode"), "ok").unwrap();
@@ -3388,9 +3726,19 @@ echo "$result"
         assert_eq!(log.env_set, agent_env_label());
         assert_eq!(log.shell_startup, EMPTY_ZDOTDIR);
         assert!(out.join(EMPTY_ZDOTDIR).is_dir());
+        // claude 는 출력 폴더 `bin/claude` 로 복사해 띄운다(판 폴더가 지워져도 같은 바이트로 잇는다).
+        let copied = fs::canonicalize(out.join("bin/claude")).unwrap();
+        assert_eq!(log.claude_path, copied.to_string_lossy());
+        let source_sha = crate::ab_mcp::sha256_file(Path::new(&fx.claude)).unwrap();
+        assert_eq!(log.claude_sha256, source_sha);
+        assert_eq!(crate::ab_mcp::sha256_file(&copied).unwrap(), source_sha);
         assert_eq!(
-            log.claude_path,
+            log.claude_source,
             fs::canonicalize(&fx.claude).unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            (first.claude_sha256.as_str(), first.claude_path.as_str()),
+            (source_sha.as_str(), log.claude_path.as_str())
         );
         assert_eq!(log.init_profile.len(), 16);
         // 잠금 파일은 지우지 않는다(flock 은 프로세스가 끝나면 풀린다).
@@ -3423,6 +3771,33 @@ echo "$result"
         );
         drop(held);
         assert_eq!(run(&base).unwrap().skipped, 6);
+
+        // 다른 바이트의 --claude 로는 잇지 않는다(복사본과 다르다). 복사본을 주면 잇는다.
+        let other_claude = fx.dir.join("fake-claude-2");
+        crate::testutil::write_executable(
+            &other_claude,
+            &format!("{}# 다른 판\n", fake_claude(&fx.dir)),
+        );
+        let other_claude = other_claude.to_string_lossy().into_owned();
+        let error = run(&RunOptions {
+            claude: &other_claude,
+            ..base
+        })
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("이 폴더를 이어 가려면 --claude"),
+            "{error:#}"
+        );
+        let copied = copied.to_string_lossy().into_owned();
+        assert_eq!(
+            run(&RunOptions {
+                claude: &copied,
+                ..base
+            })
+            .unwrap()
+            .skipped,
+            6
+        );
 
         // ZDOTDIR 폴더에 셸 시작 파일이 생겼으면 돌지 않는다(시작 파일이 아닌 `.zcompdump` 는 괜찮다).
         fs::write(out.join(EMPTY_ZDOTDIR).join(".zcompdump"), "").unwrap();
@@ -3473,6 +3848,29 @@ echo "$result"
         let error = format!("{:#}", run(&base).unwrap_err());
         assert!(
             error.contains("경로가 없다(옛 기록)") && error.contains("1.0.0"),
+            "{error}"
+        );
+        // 기록의 claude sha256 이 다르면(복사본을 바꿔 넣었다) 멈춘다. sha256 이 없는 옛 기록이면 그렇다고 알린다.
+        let mut old = saved.clone();
+        old.claude_sha256 = "0".repeat(64);
+        write_json_atomic(&meta, &old).unwrap();
+        let error = format!("{:#}", run(&base).unwrap_err());
+        assert!(error.contains("다른 칸: claude 실행 파일"), "{error}");
+        old.claude_sha256.clear();
+        write_json_atomic(&meta, &old).unwrap();
+        let error = format!("{:#}", run(&base).unwrap_err());
+        assert!(error.contains("sha256 이 없다(옛 기록)"), "{error}");
+        // 넘긴 환경이 다르면 어느 이름이 다른지 적는다(값은 적지 않는다).
+        let mut old = saved.clone();
+        old.env_passed = vec!["LANG".into(), "PATH".into()];
+        old.env_values.insert("LANG".into(), "비밀-값-ko_KR".into());
+        write_json_atomic(&meta, &old).unwrap();
+        let error = format!("{:#}", run(&base).unwrap_err());
+        assert!(
+            error.contains("다른 칸: 넘긴 환경")
+                && error.contains("이번에만 있다: []")
+                && error.contains("폴더 기록에만 있다: [LANG]")
+                && !error.contains("비밀-값"),
             "{error}"
         );
         write_json_atomic(&meta, &saved).unwrap();
@@ -3605,6 +4003,63 @@ echo "$result"
         assert!(format!("{error:#}").contains("rate_limit"), "{error:#}");
         assert_eq!(failed("limit", 1).failure_kind, "rate_limit");
         assert!(!fx.dir.join("limit/p1.r1.a.failed-2.meta.json").exists());
+        // 첫 요청이 429 를 받으면(응답 없이 합성 메시지와 오류 결과뿐) 응답 없음이 아니라 한도로 가른다 — 한 번에
+        // 멈춘다. 결과 줄만 있는 401 도 격리 위반이 아니라 그 상태(그 밖 4xx)로 가른다. 문제 글에 상태와 결과 글을 적는다.
+        for (m, out, kind, texts) in [
+            (
+                "ratelimit0",
+                "limit0",
+                "rate_limit",
+                &[
+                    "api_error_status 429",
+                    "응답 0",
+                    "합성 메시지 1",
+                    "API Error: 429 rate limited",
+                ][..],
+            ),
+            (
+                "auth0",
+                "auth0",
+                "client_error",
+                &["api_error_status 401", "Invalid API key"],
+            ),
+        ] {
+            fx.mode(m);
+            let error = run(&one(out)).unwrap_err();
+            assert!(format!("{error:#}").contains(kind), "{m}: {error:#}");
+            let log = failed(out, 1);
+            assert_eq!(log.failure_kind, kind, "{m}");
+            for text in texts {
+                assert!(log.problem.contains(text), "{m}: {}", log.problem);
+            }
+            assert!(
+                !fx.dir
+                    .join(format!("{out}/p1.r1.a.failed-2.meta.json"))
+                    .exists(),
+                "{m}"
+            );
+        }
+
+        // 한 일꾼이 멈추면(격리 위반) 다른 일꾼은 다시 돌 수 있는 실패(529) 뒤에도 새 시도를 띄우지 않는다.
+        fx.mode("halt");
+        let before = fx.calls().len();
+        let error = run(&RunOptions {
+            tasks: &fx.tasks,
+            jobs: 2,
+            ..one("halt")
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("격리 확인 실패"), "{error:#}");
+        let halt = |name: &str| fx.dir.join(format!("halt/{name}")).exists();
+        assert!(halt("p1.r1.a.failed-1.meta.json") && halt("p2.r1.a.failed-1.meta.json"));
+        assert_eq!(
+            read_log(&fx.dir.join("halt/p2.r1.a.failed-1.meta.json"))
+                .unwrap()
+                .failure_kind,
+            "error_result"
+        );
+        assert!(!halt("p2.r1.a.failed-2.meta.json") && !halt("p1.r1.a.failed-2.meta.json"));
+        assert_eq!(fx.calls().len() - before, 2);
 
         // 조건 기록 없이 남은 출력은 끊긴 실행으로 옮기고 다시 돈다. 끊긴 시도는 실패 시도로 세지 않는다.
         fx.mode("ok");
@@ -3817,6 +4272,17 @@ echo "$result"
         )
         .unwrap();
         let first = if tools == Tools::A { 500 } else { 700 };
+        // init 은 조건마다 도구·MCP 서버만 다르다.
+        let servers = if tools == Tools::BMcp {
+            serde_json::json!([{"name": MCP_SERVER, "status": "connected"}])
+        } else {
+            serde_json::json!([])
+        };
+        let init = serde_json::json!({
+            "type": "system", "subtype": "init", "cwd": "/t", "tools": tools.expected_tools(),
+            "mcp_servers": servers, "model": "claude-x", "permissionMode": "dontAsk",
+            "claude_code_version": "9.9.9", "plugins": [],
+        });
         let turn = serde_json::json!({
             "type": "assistant",
             "message": {"id": "m1", "usage": {"input_tokens": first, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 1}, "content": []}
@@ -3833,7 +4299,7 @@ echo "$result"
         };
         fs::write(
             dir.join(format!("{id}.stream.jsonl")),
-            format!("{turn}\n{result}"),
+            format!("{init}\n{turn}\n{result}"),
         )
         .unwrap();
     }
@@ -3897,6 +4363,44 @@ echo "$result"
         assert_eq!(read("missing.tsv"), "p2.r1.a\tmissing\tzz.md\n");
         assert_eq!(summary.arms["a"].missing_paths, 1);
         assert_eq!(summary.arms["a"].means["reach"], 0.5);
+        // 첫 경로 등급의 출처: 판정 파일 번호(1), 트리에 없음.
+        let sources = |summary: &ScoreSummary, arm: &str| {
+            summary.arms[arm]
+                .first_grade_sources
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sources(&summary, "a"),
+            [("1".to_owned(), 1), ("missing".to_owned(), 1)]
+        );
+        assert_eq!(sources(&summary, "b-mcp"), [("1".to_owned(), 2)]);
+        assert_eq!(
+            (
+                summary.qrels.len(),
+                summary.qrels[0].n,
+                summary.qrels[0].pairs
+            ),
+            (1, 1, 3)
+        );
+        assert!(
+            read("runs.tsv")
+                .lines()
+                .next()
+                .unwrap()
+                .ends_with("\tline_suffix\tfirst_grade_source\tinit_core")
+        );
+        // 도구·MCP 서버 칸 말고는 같은 init 이다(구성 지문은 조건마다 다르고, 그 두 칸을 뺀 지문은 같다).
+        assert!(summary.init_core_shared);
+        assert_ne!(
+            summary.arms["a"].init_profiles.keys().collect::<Vec<_>>(),
+            summary.arms["b-mcp"]
+                .init_profiles
+                .keys()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(summary.arms["a"].init_core_profiles.len(), 1);
         // 첫 턴 맥락 차이(700 − 500)를 B 의 고정비로 보고, 처리 입력에서 턴마다 뺀다(사후 보조).
         assert_eq!(summary.b_fixed_overhead, Some(200.0));
         assert_eq!(read("input_tokens_net.b-mcp.tsv"), "p1\t-190\np2\t-190\n");
@@ -3905,6 +4409,10 @@ echo "$result"
         let summary = score(&options).unwrap();
         assert!(!summary.metrics_written && !summary.complete);
         assert_eq!(summary.unjudged_pairs, 1);
+        assert_eq!(
+            sources(&summary, "b-mcp"),
+            [("1".to_owned(), 2), ("unjudged".to_owned(), 1)]
+        );
         assert!(summary.arms["a"].means.is_empty());
         assert_eq!(read("unjudged.tsv"), "p2\tb.md\n");
         assert!(
@@ -3931,6 +4439,19 @@ echo "$result"
         .unwrap();
         assert!(summary.metrics_written);
         assert_eq!(read("reach.b-mcp.tsv"), "p1\t0\np2\t0.5\n");
+        // 더한 판정 파일(2)에서 온 등급을 따로 센다.
+        assert_eq!(
+            sources(&summary, "b-mcp"),
+            [("1".to_owned(), 2), ("2".to_owned(), 1)]
+        );
+        assert_eq!(
+            summary
+                .qrels
+                .iter()
+                .map(|f| (f.n, f.pairs))
+                .collect::<Vec<_>>(),
+            [(1, 3), (2, 1)]
+        );
         assert_eq!((summary.reps_min, summary.reps_max), (1, 2));
         // 같은 쌍이 두 판정 파일에 있으면 등급이 같아도 오류다.
         let overlap = dir.join("overlap.qrels");
@@ -3968,6 +4489,7 @@ echo "$result"
         .unwrap();
         assert_eq!(summary.arms["a"].empty_answers, 1);
         assert!(read("missing.tsv").contains("p1.r2.a\tempty\t"));
+        assert_eq!(summary.arms["a"].first_grade_sources["none"], 1);
         fs::remove_file(runs.join("p1.r2.a.meta.json")).unwrap();
         // 다른 B 조건(b-bash)의 실행은 계획 밖이다.
         write_run(&runs, "p1.r1.b-bash", Tools::BBash, "a.md", &fp);
@@ -3980,6 +4502,14 @@ echo "$result"
             summary.incomplete
         );
         fs::remove_file(runs.join("p1.r1.b-bash.meta.json")).unwrap();
+        // B 의 init 이 도구·MCP 서버 말고도 다르면(여기서는 init 의 모델) 그렇다고 적는다.
+        let stream = runs.join("p2.r2.b-mcp.stream.jsonl");
+        let saved = fs::read_to_string(&stream).unwrap();
+        fs::write(&stream, saved.replacen("\"claude-x\"", "\"claude-y\"", 1)).unwrap();
+        let summary = score(&with_extra).unwrap();
+        assert!(!summary.init_core_shared);
+        assert_eq!(summary.arms["b-mcp"].init_core_profiles.len(), 2);
+        fs::write(&stream, saved).unwrap();
         // 트리가 내보낸 뒤 바뀌었거나, 조건이 섞인 기록은 받지 않는다.
         assert!(
             score(&ScoreOptions {
@@ -4166,6 +4696,7 @@ echo "$result"
                 "d/a b.md",
                 "d/a%20b.md",
                 "e/x y.md",
+                "k:2.md",
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -4196,6 +4727,31 @@ echo "$result"
                 "{raw}"
             );
         }
+        // 끝의 줄 범위(`:12`·`:47-53`)는 넓힌 규칙으로 못 찾을 때만 뗀다(b-mcp 검색 결과 머리를 옮겨 적은 답).
+        for (raw, expected) in [
+            ("a/b.md:12", Some("a/b.md")),
+            ("a/b.md:47-53", Some("a/b.md")),
+            ("`/t/tree/a/b.md:3-4`", Some("a/b.md")),
+            ("[b](a/b.md:3)", Some("a/b.md")),
+            ("c:1", Some("c.md")),
+            ("a/b.md:x", None),
+            ("a/b.md:1-", None),
+            ("a/b.md:-2", None),
+            (":12", None),
+            ("z.md:3", None),
+        ] {
+            assert_eq!(resolve_answer(raw, "/t/tree", &files), None, "{raw}");
+            assert_eq!(
+                resolve_answer_without_lines(raw, "/t/tree", &files).as_deref(),
+                expected,
+                "{raw}"
+            );
+        }
+        // 이름에 `:숫자` 가 든 파일이 있으면 그대로가 먼저다.
+        assert_eq!(
+            resolve_answer("k:2", "/t/tree", &files).as_deref(),
+            Some("k:2.md")
+        );
         // 트리에 NFC·NFD 이름이 함께 있으면 적힌 그대로의 파일이 맞는다.
         let nfc_name = "한.md".to_owned();
         let both = TreeFiles::new(vec![nfc_name.clone(), nfd_name.clone()]);
@@ -4212,18 +4768,51 @@ echo "$result"
         );
     }
 
+    /// 줄 범위를 떼어 찾은 답은 `lenient` 로 읽고 그 경로 수를 따로 센다.
     #[test]
-    fn sentence_form_rules() {
+    fn line_ranges_count_as_lenient() {
+        let files = TreeFiles::new(vec!["a.md".to_owned(), "c.md".to_owned()]);
+        let score_of = |answer: &str| {
+            let result = serde_json::json!({
+                "type": "result", "is_error": false, "api_error_status": null,
+                "result": format!("ANSWER: {answer}"), "total_cost_usd": 0.1,
+                "usage": {"input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 1}
+            });
+            let transcript = parse_stream(&result.to_string());
+            score_run(
+                &log("p1.r1.b-mcp", Tools::BMcp),
+                &transcript,
+                "/t/tree",
+                &files,
+                &|_, _| Some(1),
+            )
+        };
+        let plain = score_of("a.md | c.md");
+        assert_eq!((plain.answer_format, plain.line_suffix), ("strict", 0));
+        let one = score_of("a.md | c.md:3");
+        assert_eq!((one.answer_format, one.line_suffix), ("lenient", 1));
+        let lines = score_of("a.md:12-15 | c.md:3");
+        assert_eq!((lines.answer_format, lines.line_suffix), ("lenient", 2));
+        assert_eq!(
+            lines.paths,
+            [Some("a.md".to_owned()), Some("c.md".to_owned())]
+        );
+        assert_eq!(lines.missing, 0);
+    }
+
+    #[test]
+    fn surface_question_forms() {
         let form = |q: &str| sentence_form(q);
-        // 낱말 질의는 문장형이 아니다.
+        // 낱말 질의는 표면 의문 꼴이 아니다.
         for query in [
             "부산 여행",
             "회의록 정리 방법",
             "가요 순위",
             "인지 부하",
             "Rust lifetime",
+            "지난 달 회의에서 정한 배포 일정 관련 메모",
         ] {
-            assert!(!form(query).any(), "{query}");
+            assert_eq!(form(query), SentenceForm::default(), "{query}");
         }
         assert!(form("부산 여행 언제 갔지?").question_mark);
         assert!(form("부산 여행 언제 갔지？").question_mark);
@@ -4237,26 +4826,26 @@ echo "$result"
             let f = form(query);
             assert!(f.ending && !f.question_mark, "{query}");
         }
-        let long = form("지난 달 회의에서 정한 배포 일정 관련 메모");
-        assert!(long.long && !long.ending && !long.question_mark);
-        assert!(!form("한 두 셋 넷 다섯 여섯").long);
-        assert!(form("한 두 셋 넷 다섯 여섯 일곱").long);
+        // 표면 목록은 `인가요` 를 놓친다(그래서 문장형은 규칙 `f` 로 잰다).
+        assert!(!form("검색 평가 방법은 무엇인가요").ending);
         // NFD 로 적혀도 같다.
         let nfd: String = "회의를 어떻게 정리할까".nfd().collect();
         assert!(form(&nfd).ending);
-        assert_eq!(form("왜 그랬는지?").label(), "qe");
-        assert_eq!(form("부산").label(), "-");
+        assert_eq!(query_label(false, form("왜 그랬는지?")), "qe");
+        assert_eq!(query_label(true, form("무엇인가요")), "f");
+        assert_eq!(query_label(false, form("부산")), "-");
         assert_eq!(query_words("  a  b\tc "), 3);
     }
 
-    /// b-mcp 검색 호출의 입력(질의·k)을 거절·오류와 함께 꺼내고, 집계는 호출·낱말·문장형 비율을 낸다.
+    /// b-mcp 검색 호출의 입력(질의·k)을 거절·오류와 함께 꺼내고, 집계는 호출·실행·과제 단위의 문장형 비율과
+    /// 낱말 수 분포를 낸다.
     #[test]
     fn mcp_search_queries_are_extracted() {
         let lines = [
             r#"{"type":"system","subtype":"init","cwd":"/t/tree","tools":["Glob","Grep","Read","mcp__hapax__search"],"mcp_servers":[{"name":"hapax","status":"connected"}],"model":"claude-x","permissionMode":"dontAsk","claude_code_version":"9.9.9","plugins":[]}"#,
             r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5},"content":[{"type":"tool_use","id":"t1","name":"mcp__hapax__search","input":{"query":"부산 여행"}},{"type":"tool_use","id":"t2","name":"mcp__hapax__search","input":{"query":"부산 여행 언제 갔나요?","k":5}}]}}"#,
             r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"1. a.md"},{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"검색 실패"}]}}"#,
-            r#"{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5},"content":[{"type":"tool_use","id":"t3","name":"mcp__hapax__search","input":{"query":"여행 경비 정리한 노트 어디에 있었는지 찾고 싶다"}}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5},"content":[{"type":"tool_use","id":"t3","name":"mcp__hapax__search","input":{"query":"검색 평가 방법은 무엇인가요"}}]}}"#,
             r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t3","content":"1. a.md"}]}}"#,
             r#"{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"result":"ANSWER: a.md","total_cost_usd":0.1,"permission_denials":[],"usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":10}}"#,
         ];
@@ -4284,20 +4873,61 @@ echo "$result"
                     ok: false
                 },
                 SearchQuery {
-                    query: "여행 경비 정리한 노트 어디에 있었는지 찾고 싶다".into(),
+                    query: "검색 평가 방법은 무엇인가요".into(),
                     k: None,
                     ok: true
                 },
             ]
         );
         assert_eq!(score.other_bash, 0);
-        let stats = query_stats(&[&score]).unwrap();
-        assert_eq!((stats.calls, stats.with_k, stats.sentence), (3, 1, 2));
-        assert_eq!(stats.words_median, 4.0);
-        assert!((stats.sentence_ratio - 2.0 / 3.0).abs() < 1e-12);
-        assert_eq!(stats.sentence_rules["question_mark"], 1);
-        assert_eq!(stats.sentence_rules["long"], 1);
-        assert_eq!(stats.sentence_rules["ending"], 1);
+        // 다른 실행: p1 2회차(키워드), p2 두 번(검색 없음·`인가요`), p3(키워드 나열).
+        let with = |qid: &str, rep: usize, queries: &[&str]| {
+            let mut s = score.clone();
+            s.qid = qid.to_owned();
+            s.rep = rep;
+            s.queries = queries
+                .iter()
+                .map(|q| SearchQuery {
+                    query: (*q).to_owned(),
+                    k: None,
+                    ok: true,
+                })
+                .collect();
+            s
+        };
+        let runs = [
+            score.clone(),
+            with("p1", 2, &["부산 여행"]),
+            with("p2", 1, &[]),
+            with("p2", 2, &["판정자는 누구인가요"]),
+            with("p3", 1, &["검색 엔진 평가 질의 출처 판정자"]),
+        ];
+        let analyzer = crate::ab_query::QueryAnalyzer::new().unwrap();
+        let analyses: HashMap<String, crate::ab_query::QueryAnalysis> = runs
+            .iter()
+            .flat_map(|s| &s.queries)
+            .map(|q| (q.query.clone(), analyzer.analyze(&q.query).unwrap()))
+            .collect();
+        let refs: Vec<&RunScore> = runs.iter().collect();
+        let stats = query_stats(&refs, &analyses).unwrap().unwrap();
+        assert_eq!((stats.calls, stats.with_k, stats.sentence), (6, 1, 2));
+        assert!((stats.calls_per_run - 6.0 / 5.0).abs() < 1e-12);
+        assert_eq!(stats.words_median, 3.0);
+        assert_eq!(stats.words, BTreeMap::from([(2, 3), (4, 2), (6, 1)]));
+        assert!((stats.sentence_ratio - 2.0 / 6.0).abs() < 1e-12);
+        assert_eq!(
+            stats.sentence_branches,
+            BTreeMap::from([("ec_question".to_owned(), 2)])
+        );
+        // 실행: 질의가 있는 실행 4, 그 가운데 문장형 2. 과제: 3 가운데 2.
+        assert_eq!((stats.query_runs, stats.sentence_runs), (4, 2));
+        assert_eq!((stats.query_tasks, stats.sentence_tasks), (3, 2));
+        assert!((stats.sentence_task_ratio - 2.0 / 3.0).abs() < 1e-12);
+        // 더한 원형이 있는 질의: `갔`(문장형 아님) 하나, `인가요` 둘.
+        assert_eq!(stats.added_originals, 3);
+        assert_eq!((stats.question_mark, stats.ending), (1, 1));
+        // 질의가 하나도 없으면 집계도 없다.
+        assert!(query_stats(&[&runs[2]], &analyses).unwrap().is_none());
     }
 
     #[test]
@@ -4399,6 +5029,8 @@ echo "$result"
             jobs: 1,
             seed: 1,
             claude_path: "/x/claude".into(),
+            claude_sha256: "c".into(),
+            claude_source: String::new(),
             actual_model: "claude-x".into(),
             result_models: Vec::new(),
             init_profile: "i".into(),

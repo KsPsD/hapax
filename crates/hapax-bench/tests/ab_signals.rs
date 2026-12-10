@@ -1,5 +1,6 @@
 //! `ab-run` 을 실제 프로세스로 띄워 신호를 보낸다(Linux): SIGTERM 은 도는 실행을 그룹째 끝내고 종료 코드 143 으로
-//! 멈춘다. 물려받은 SIGHUP 무시는 그대로 둔다. `kill -9` 로 `ab-run` 이 죽어도 자식 `claude` 는 남지 않는다.
+//! 멈춘다. 물려받은 SIGHUP 무시는 그대로 둔다. `kill -9` 로 `ab-run` 이 죽어도 자식 `claude` 는 남지 않는다. b-mcp
+//! 색인을 준비하는 동안의 Ctrl-C 도 오류(1)가 아니라 멈춤(130)이다.
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -12,9 +13,10 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 /// 가짜 claude: 판을 묻으면 답하고, `mode` 가 `sleep` 이면 자식 하나를 띄워 머문다(자기와 자식의 pid 를 `pids` 에
-/// 적는다). `ok` 면 a 조건 init 과 답을 낸다.
+/// 적는다). `ok` 면 a 조건 init 과 답을 낸다. `@DIR@` 는 시험 폴더로 바꾼다(ab-run 은 이 파일을 출력 폴더
+/// `bin/claude` 로 복사해 띄운다).
 const FAKE_CLAUDE: &str = r##"#!/bin/sh
-d=$(dirname "$0")
+d='@DIR@'
 [ "$1" = "--version" ] && { echo "9.9.9 (Claude Code)"; exit 0; }
 cat > /dev/null
 if [ "$(cat "$d/mode")" = sleep ]; then sleep 30 & echo "$$ $!" > "$d/pids"; wait; exit 0; fi
@@ -22,6 +24,32 @@ printf '{"type":"system","subtype":"init","cwd":"%s","tools":["Read","Grep","Glo
 echo '{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"text","text":"ANSWER: a.md"}]}}'
 echo '{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"result":"ANSWER: a.md","total_cost_usd":0.1,"usage":{"input_tokens":1,"output_tokens":1}}'
 "##;
+
+/// 가짜 hapax: `status` 에는 색인 없는 m-mixed 팔을 답하고, `index` 에서는 pid 를 적고 머문다.
+const FAKE_HAPAX: &str = r##"#!/bin/sh
+d='@DIR@'
+case "$1" in
+  status) echo '{"arms":[{"arm":"m-mixed","index":false,"fresh":false,"problem":null,"stale":null}]}' ;;
+  index) echo $$ > "$d/index.pid"; exec sleep 30 ;;
+esac
+"##;
+
+/// 쓰기는 다른 프로세스가 한다(병렬 시험의 ETXTBSY 를 피한다).
+fn write_executable(path: &Path, contents: &str) {
+    let mut child = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(contents.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
 
 struct Setup {
     dir: PathBuf,
@@ -48,21 +76,9 @@ impl Setup {
         });
         fs::write(dir.join("export/export.json"), meta.to_string()).unwrap();
         fs::write(dir.join("tasks.tsv"), "p1\t첫 질문\np2\t둘째 질문\n").unwrap();
-        // 쓰기는 다른 프로세스가 한다(병렬 시험의 ETXTBSY 를 피한다).
-        let script = dir.join("fake-claude");
-        let mut child = Command::new("sh")
-            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-            .arg(&script)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(FAKE_CLAUDE.as_bytes())
-            .unwrap();
-        assert!(child.wait().unwrap().success());
+        let baked = |text: &str| text.replace("@DIR@", &dir.to_string_lossy());
+        write_executable(&dir.join("fake-claude"), &baked(FAKE_CLAUDE));
+        write_executable(&dir.join("fake-hapax"), &baked(FAKE_HAPAX));
         Self { dir }
     }
 
@@ -76,9 +92,13 @@ impl Setup {
 
     /// `ab-run` 명령(a 조건만, 과제 둘을 차례로). `ignore_hup` 이면 SIGHUP 을 무시한 채로 띄운다(`nohup` 처럼).
     fn spawn(&self, ignore_hup: bool) -> Child {
+        self.command(ignore_hup, "a").spawn().unwrap()
+    }
+
+    fn command(&self, ignore_hup: bool, arm: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hapax-bench"));
         command
-            .args(["ab-run", "--arm", "a", "--model", "haiku", "--reps", "1"])
+            .args(["ab-run", "--arm", arm, "--model", "haiku", "--reps", "1"])
             .arg("--export")
             .arg(self.dir.join("export"))
             .arg("--tasks")
@@ -99,7 +119,7 @@ impl Setup {
                 });
             }
         }
-        command.spawn().unwrap()
+        command
     }
 
     /// 가짜 claude 가 머물기 시작하면 그 pid 들.
@@ -251,4 +271,39 @@ fn sigkill_of_ab_run_takes_the_child_claude_down() {
     let log: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(setup.out().join(cut)).unwrap()).unwrap();
     assert_eq!(log["failure_kind"], "interrupted");
+}
+
+/// b-mcp 색인을 만드는 동안 터미널 Ctrl-C(그룹 전체에 SIGINT)를 받으면 자식 `hapax index` 도 끝나고, ab-run 은
+/// 준비 실패(1)가 아니라 멈춤(130)으로 끝난다.
+#[test]
+fn ctrl_c_during_index_preparation_exits_130() {
+    let setup = Setup::new("prep");
+    let mut command = setup.command(false, "b-mcp");
+    command.arg("--hapax").arg(setup.dir.join("fake-hapax"));
+    // 터미널처럼 ab-run 을 자기 프로세스 그룹의 우두머리로 띄우고 그룹 전체에 보낸다.
+    command.process_group(0);
+    let mut child = command.spawn().unwrap();
+    let pid_file = setup.dir.join("index.pid");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !pid_file.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let index_pid: i32 = fs::read_to_string(&pid_file)
+        .expect("hapax index 가 돌지 않았다")
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: 이 시험이 띄운 프로세스 그룹에만 보낸다.
+    assert_eq!(unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) }, 0);
+    let status = wait_for(&mut child, Duration::from_secs(15)).expect("멈추지 않았다");
+    assert_eq!(status.code(), Some(130), "{}", setup.stderr());
+    assert!(
+        setup.stderr().contains("멈춤: 준비 중에 신호 2"),
+        "{}",
+        setup.stderr()
+    );
+    assert!(all_gone(&[index_pid]), "{index_pid}");
+    // claude 는 띄우지 않았다.
+    assert!(meta_names(&setup.out()).is_empty());
 }

@@ -61,6 +61,7 @@
 
 mod ab;
 mod ab_mcp;
+mod ab_query;
 mod arms;
 mod baseline;
 mod cli_incremental;
@@ -1217,42 +1218,57 @@ fn main() -> Result<()> {
             for signal in ab::install_stop_signals()? {
                 eprintln!("참고: 신호 {signal} 는 물려받은 무시(SIG_IGN)를 그대로 둔다");
             }
-            let search = if arms.contains(&ab::Tools::BBash) {
-                let corpus = corpus
-                    .as_ref()
-                    .context("b-bash 조건에는 --corpus 가 필요하다")?;
-                let snapshot = snapshot.as_deref().context("사본 지문이 없다")?;
-                let condition = notes_condition(Arm::Ws, None, snapshot)?;
-                let index = format!(
-                    "{}/{}/{}",
-                    condition.variant, condition.analyzer, condition.corpus
-                );
-                let setup = ab::prepare_search(&out, corpus, &cache, &index, snapshot)?;
-                let probe = ab::preflight_search(&setup, &env_pass, "노트")?;
-                eprintln!("vault-search 시험 호출 통과({}줄)", probe.lines().count());
-                Some(setup)
-            } else {
-                None
-            };
-            let mcp = if arms.contains(&ab::Tools::BMcp) {
-                let source = match hapax {
-                    Some(path) => resolve_path(&path)?,
-                    None => std::env::current_exe()
-                        .context("지금 실행 파일을 찾지 못했다")?
-                        .with_file_name("hapax"),
+            // 준비(검색 도구·b-mcp 색인) 중의 Ctrl-C 는 같은 프로세스 그룹의 자식(`hapax index` 등)도 받아 그 자식이
+            // 신호로 끝나고 준비가 실패한다. 그 실패는 오류(1)가 아니라 멈춤(128 + 신호)이다(PR #16 리뷰). 준비가
+            // 끝난 뒤에 신호가 섰어도 실행으로 넘어가지 않는다.
+            let prepared = (|| -> Result<_> {
+                let search = if arms.contains(&ab::Tools::BBash) {
+                    let corpus = corpus
+                        .as_ref()
+                        .context("b-bash 조건에는 --corpus 가 필요하다")?;
+                    let snapshot = snapshot.as_deref().context("사본 지문이 없다")?;
+                    let condition = notes_condition(Arm::Ws, None, snapshot)?;
+                    let index = format!(
+                        "{}/{}/{}",
+                        condition.variant, condition.analyzer, condition.corpus
+                    );
+                    let setup = ab::prepare_search(&out, corpus, &cache, &index, snapshot)?;
+                    let probe = ab::preflight_search(&setup, &env_pass, "노트")?;
+                    eprintln!("vault-search 시험 호출 통과({}줄)", probe.lines().count());
+                    Some(setup)
+                } else {
+                    None
                 };
-                let setup = ab_mcp::prepare(&out, &tree, &source, hapax_arm, &env_pass)?;
-                setup.preflight(&env_pass, "노트")?;
-                eprintln!(
-                    "hapax mcp 시험 호출 통과(문서 {}, 팔 {}, 분석 {})",
-                    setup.record.docs,
-                    setup.record.arm,
-                    &setup.record.analysis[..16.min(setup.record.analysis.len())]
-                );
-                Some(setup)
-            } else {
-                None
-            };
+                let mcp = if arms.contains(&ab::Tools::BMcp) {
+                    let source = match hapax {
+                        Some(path) => resolve_path(&path)?,
+                        None => std::env::current_exe()
+                            .context("지금 실행 파일을 찾지 못했다")?
+                            .with_file_name("hapax"),
+                    };
+                    let setup = ab_mcp::prepare(&out, &tree, &source, hapax_arm, &env_pass)?;
+                    setup.preflight(&env_pass, "노트")?;
+                    eprintln!(
+                        "hapax mcp 시험 호출 통과(문서 {}, 팔 {}, 분석 {})",
+                        setup.record.docs,
+                        setup.record.arm,
+                        &setup.record.analysis[..16.min(setup.record.analysis.len())]
+                    );
+                    Some(setup)
+                } else {
+                    None
+                };
+                Ok((search, mcp))
+            })();
+            if let Some(signal) = ab::stop_signal() {
+                match &prepared {
+                    Ok(_) => eprintln!("멈춤: 준비 중에 신호 {signal} 를 받았다"),
+                    Err(error) => eprintln!("멈춤: 준비 중에 신호 {signal} 를 받았다: {error:#}"),
+                }
+                drop(lock);
+                std::process::exit(128 + signal);
+            }
+            let (search, mcp) = prepared?;
             let result = ab::run(&ab::RunOptions {
                 tree: &tree,
                 tree_fingerprint: &meta.tree,

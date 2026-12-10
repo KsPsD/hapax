@@ -48,7 +48,7 @@ pub struct McpSetup {
     pub record: McpRecord,
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut file =
         fs::File::open(path).with_context(|| format!("{} 를 열지 못했다", path.display()))?;
     let mut hasher = Sha256::new();
