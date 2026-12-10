@@ -1547,6 +1547,61 @@ fn default_arm_is_m_mixed() {
     }
 }
 
+/// 기본값(m-mixed) 색인이 아예 없고 다른 arm 의 색인이 있으면 `--refresh never` 오류가 그 색인을 알려 준다. 기본값이
+/// 아닌 arm 을 골랐거나, 다른 색인이 없거나, 기본값 색인이 있지만 쓸 수 없을 때는 붙이지 않는다.
+#[test]
+fn never_points_at_other_arm_indexes_when_the_default_is_missing() {
+    let f = Fixture::with_cli_default();
+    basic(&f);
+    let never = |extra: &[&str]| -> String {
+        let mut args = vec!["search", "rust", "--corpus", "t", "--refresh", "never"];
+        args.extend_from_slice(extra);
+        let out = f.run(&args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    const HINT: &str = "기본값이 m-mixed 로 바뀌었다";
+
+    let stderr = never(&[]);
+    assert!(stderr.contains("색인이 없다"), "{stderr}");
+    assert!(!stderr.contains(HINT), "다른 색인이 없다: {stderr}");
+
+    f.index("ws");
+    let stderr = never(&[]);
+    assert!(stderr.contains("--arm m-mixed` 로 만들거나"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("{HINT}. 있는 색인은 `--arm ws` 로 쓸 수 있다")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("`--arm m`"), "{stderr}");
+    let stderr = never(&["--arm", "m"]);
+    assert!(stderr.contains("m 색인을 쓸 수 없다"), "{stderr}");
+    assert!(!stderr.contains(HINT), "기본값이 아닌 arm: {stderr}");
+
+    f.index("m");
+    let stderr = never(&[]);
+    assert!(
+        stderr.contains("있는 색인은 `--arm ws`·`--arm m` 로 쓸 수 있다"),
+        "{stderr}"
+    );
+
+    // manifest 가 없는 색인 파일은 "있는 색인"이 아니다.
+    fs::remove_file(f.cache().join("manifest-m.json")).unwrap();
+    let stderr = never(&[]);
+    assert!(stderr.contains("있는 색인은 `--arm ws` 로"), "{stderr}");
+
+    // 기본값 색인 파일이 있지만 manifest 가 없으면(없는 것이 아니라 쓸 수 없다) 붙이지 않는다.
+    fs::write(f.cache().join("index-m-mixed.idx"), b"x").unwrap();
+    let stderr = never(&[]);
+    assert!(stderr.contains("색인 파일만 있다"), "{stderr}");
+    assert!(!stderr.contains(HINT), "{stderr}");
+    fs::remove_file(f.cache().join("index-m-mixed.idx")).unwrap();
+
+    f.index("m-mixed");
+    assert_eq!(f.search("rust", &["--refresh", "never"])["arm"], "m-mixed");
+}
+
 #[test]
 fn status_reports_each_arm() {
     let f = Fixture::new();

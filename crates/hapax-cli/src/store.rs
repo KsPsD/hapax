@@ -46,6 +46,7 @@ use hapax_core::index::{self, BuildStats, Builder, Doc, Index};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::arm::CliArm;
 use crate::guard::Root;
 use crate::manifest::{
     Counts, Current, FileDiff, FileEntry, Loaded, MANIFEST_FORMAT, Manifest, Scan, changed,
@@ -355,6 +356,33 @@ fn rewrite_stats(
     Manifest::load(&path)?.context("방금 쓴 manifest 가 없다")
 }
 
+/// 기본값 arm 의 색인이 아예 없고 다른 arm 의 색인(색인 파일과 manifest)이 있으면, `--refresh never` 오류에 붙일
+/// 안내. 기본값이 ws 에서 m-mixed 로 바뀐 뒤 옛 색인만 가진 사용자가 재색인 대신 그 색인을 고를 수 있게 한다. 그 밖에는
+/// 빈 글이다.
+fn default_arm_hint(corpus: &Corpus, arm: Arm) -> String {
+    let default = CliArm::DEFAULT;
+    if arm != default.arm() || corpus.index_path(arm).exists() || corpus.manifest_path(arm).exists()
+    {
+        return String::new();
+    }
+    let present: Vec<String> = CliArm::ALL
+        .into_iter()
+        .filter(|&other| other != default)
+        .filter(|other| {
+            corpus.index_path(other.arm()).exists() && corpus.manifest_path(other.arm()).exists()
+        })
+        .map(|other| format!("`--arm {}`", other.name()))
+        .collect();
+    if present.is_empty() {
+        return String::new();
+    }
+    format!(
+        ". 기본값이 {} 로 바뀌었다. 있는 색인은 {} 로 쓸 수 있다",
+        default.name(),
+        present.join("·")
+    )
+}
+
 /// 신선도를 확인하고, `refresh` 에 따라 재색인하거나 낡은 정도를 붙여 색인을 연다.
 pub fn prepare(
     corpus: &Corpus,
@@ -390,12 +418,13 @@ pub fn prepare(
         Refresh::Never => {
             if !check.usable() {
                 bail!(
-                    "말뭉치 {} 의 {} 색인을 쓸 수 없다: {} — `hapax index --corpus {} --arm {}` 로 만들거나 --refresh auto 로 검색한다",
+                    "말뭉치 {} 의 {} 색인을 쓸 수 없다: {} — `hapax index --corpus {} --arm {}` 로 만들거나 --refresh auto 로 검색한다{}",
                     corpus.name,
                     arm.name(),
                     check.describe(),
                     corpus.name,
-                    arm.name()
+                    arm.name(),
+                    default_arm_hint(corpus, arm)
                 );
             }
             let loaded = loaded.expect("쓸 수 있으면 manifest 가 있다");
