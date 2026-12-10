@@ -12,9 +12,11 @@
 //!   - 응답이 한 번도 없거나(시간 초과 포함) 결과 줄이 없거나 서버 쪽 오류 결과(5xx·529, 상태 없는 오류)인 시도는
 //!     `<id>.failed-<n>.*` 로 옮겨 다시 돌고, 그래도 안 되면 전체를 멈춘다. 한도(429)·요청 오류(그 밖 4xx)는 다시 돌아도
 //!     같으므로 기록하고 바로 멈춘다([`FailureKind`]).
-//! - 공통 격리(결정 021): `--settings '{"autoMemoryEnabled":false}' --setting-sources "" --strict-mcp-config`.
+//! - 공통 격리(결정 021): `--settings '{"autoMemoryEnabled":false,"enabledPlugins":{"cc-plugin-easel@builtin":false}}'
+//!   --setting-sources "" --strict-mcp-config`.
 //!   `--safe-mode` 는 `--mcp-config` 로 준 서버까지 끄므로 쓰지 않는다. 사용자 설정·CLAUDE.md·자동 메모리가 실리지
-//!   않는 것은 init 줄(`memory_paths` 없음)과 맥락 크기(safe-mode 4,087 대 이 조합 4,088 토큰, 2026-12-10 실측)로 봤다.
+//!   않는 것은 init 줄(`memory_paths` 없음)과 맥락 크기(safe-mode 4,087 대 이 조합 4,088 토큰, 2026-12-10 실측. 실제
+//!   과제 프롬프트·Haiku 로 다시 재면 5,832 대 5,832)로 봤다.
 //! - 자식 `claude` 는 환경을 비우고 허용 목록([`ENV_PASS`]·`LC_*`)과 고정 값([`AGENT_ENV`])만 넘겨 띄운다(부모 세션의
 //!   `CLAUDE_*`, 비밀 토큰, 다른 에이전트로 가는 소켓이 새지 않게). 실행 파일은 판 파일 경로로 못 박는다.
 //!   - 허용 목록은 `claude` 프로세스까지만 막는다. Bash 도구는 `$SHELL -c` 로 명령을 돌리고, zsh 는 어떻게 떠도
@@ -128,9 +130,14 @@ pub const MCP_TOOL: &str = "mcp__hapax__search";
 /// b-mcp 의 `--mcp-config` 파일 이름(출력 폴더 안). 조건 기록의 플래그에는 이 이름으로 적는다.
 pub const MCP_CONFIG_FILE: &str = "mcp.json";
 
-/// 두 조건 공통 `--settings` 값. 설정 파일을 하나도 읽지 않아도(`--setting-sources ""`) 자동 메모리는 켜져
-/// `memory_paths.auto` 가 init 에 나오고 맥락이 약 800 토큰 는다. 이 값으로 끈다(결정 021 실측).
-pub const AGENT_SETTINGS: &str = r#"{"autoMemoryEnabled":false}"#;
+/// 두 조건 공통 `--settings` 값.
+/// - 설정 파일을 하나도 읽지 않아도(`--setting-sources ""`) 자동 메모리는 켜져 `memory_paths.auto` 가 init 에 나오고
+///   맥락이 약 800 토큰 는다. `autoMemoryEnabled` 로 끈다(결정 021 실측).
+/// - 내장 플러그인 `cc-plugin-easel` 은 실행마다 켜지기도 하고 안 켜지기도 했다(2.1.341 스모크 4회 중 2회, 켜지면 첫
+///   맥락 +40 토큰). `enabledPlugins` 로 끈다. 2.1.340 에서 이 칸을 `true` 로 주면 init 플러그인에 나오고(1/1) `false`
+///   로 주면 안 나왔다(2/2). 도구·스킬·에이전트 목록은 셋 다 같았다(PR #16 리뷰 반영 실측, 2026-12-10).
+pub const AGENT_SETTINGS: &str =
+    r#"{"autoMemoryEnabled":false,"enabledPlugins":{"cc-plugin-easel@builtin":false}}"#;
 
 /// 조건 공통 플래그(결정 021). 사용자·프로젝트 설정 파일을 읽지 않고(`--setting-sources ""`), 자동 메모리를 끄고
 /// (`--settings`), `--mcp-config` 로 준 서버만 띄운다(`--strict-mcp-config` — a·b-bash 는 서버 없이 뜬다). 생각 수준을
@@ -139,7 +146,8 @@ pub const AGENT_SETTINGS: &str = r#"{"autoMemoryEnabled":false}"#;
 /// 출력은 턴마다 사용량과 도구 호출이 남는 stream-json 이다.
 ///
 /// `--safe-mode` 는 빼었다: `--mcp-config` 서버까지 꺼서 init 의 `mcp_servers` 가 `[]` 였다(2026-12-10,
-/// Claude Code 2.1.340). 이 조합의 맥락 크기는 safe-mode 와 같았다(4,088 대 4,087 토큰).
+/// Claude Code 2.1.340). 이 조합의 맥락 크기는 safe-mode 와 같았다(4,088 대 4,087 토큰. 실제 과제 프롬프트·Haiku 로
+/// 다시 재면 5,832 대 5,832 토큰, init 차이는 `agents` 의 `statusline-setup` 하나 — PR #16 리뷰 반영).
 pub const AGENT_FLAGS: [&str; 15] = [
     "-p",
     "--restricted",
@@ -161,9 +169,13 @@ pub const AGENT_FLAGS: [&str; 15] = [
 /// 자식 `claude` 에 늘 넣는 환경 값(부모 환경과 무관). `DISABLE_AUTOUPDATER` 는 [`set_child_env`] 가 판정자에게도
 /// 넣는다. `ENABLE_TOOL_SEARCH=false` 는 MCP 도구를 `ToolSearch` 뒤로 미루지 않게 한다 — `--tools` 로 좁히면
 /// 2.1.340 은 이것 없이도 미루지 않았지만, 판이 바뀌어도 같은 조건이게 명시한다(결정 021 "실제 연결 확인").
-pub const AGENT_ENV: [(&str, &str); 2] = [
+/// `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` 은 트리 안 `CLAUDE.md` 를 Claude Code 가 지시로 싣지 않게 한다. 내보낸 트리에도
+/// 하위 폴더 `CLAUDE.md` 가 있다. 2.1.340 합성 트리 카나리에서는 이것 없이도 그 폴더 노트를 읽을 때 싣지 않았고,
+/// 넣어도 init·첫 맥락이 같았다(5,947 대 5,947 토큰) — 판이 바뀌어도 같은 조건이게 명시한다(PR #16 리뷰 반영 실측).
+pub const AGENT_ENV: [(&str, &str); 3] = [
     ("DISABLE_AUTOUPDATER", "1"),
     ("ENABLE_TOOL_SEARCH", "false"),
+    ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
 ];
 
 /// 조건 기록의 [`RunLog::env_set`] 값(`이름=값`).
@@ -3531,7 +3543,7 @@ mode=$(cat "$d/mode")
 if command -v vault-search >/dev/null 2>&1; then onpath=onpath; else onpath=offpath; fi
 if [ -d "${ZDOTDIR:-/nonexistent}" ]; then zdot=zdot; else zdot=nozdot; fi
 if [ -n "$mcp" ] && [ -f "$mcp" ]; then mcpcfg=mcp; else mcpcfg=nomcp; fi
-echo "$tools ${HOME:-unset} ${HAPAX_VAULT_CORPUS:-unset} ${DISABLE_AUTOUPDATER:-unset} ${ENABLE_TOOL_SEARCH:-unset} $onpath $(printf '%s\n' "$input" | grep -c vault-search) $(printf '%s\n' "$input" | grep -c mcp__hapax__search) $zdot $mcpcfg $safe $settings" >> "$d/env.log"
+echo "$tools ${HOME:-unset} ${HAPAX_VAULT_CORPUS:-unset} ${DISABLE_AUTOUPDATER:-unset} ${ENABLE_TOOL_SEARCH:-unset} ${CLAUDE_CODE_DISABLE_CLAUDE_MDS:-unset} $onpath $(printf '%s\n' "$input" | grep -c vault-search) $(printf '%s\n' "$input" | grep -c mcp__hapax__search) $zdot $mcpcfg $safe $settings" >> "$d/env.log"
 [ "$mode" = crash ] && exit 1
 [ "$mode" = hang ] && { sleep 5; exit 0; }
 [ "$mode" = sleep ] && { sleep 30 & echo "$$ $!" > "$d/pids"; wait; exit 0; }
@@ -3674,16 +3686,20 @@ echo "$result"
         assert_eq!(first.env_passed, ["PATH"]);
         assert_eq!(
             first.env_set,
-            ["DISABLE_AUTOUPDATER=1", "ENABLE_TOOL_SEARCH=false"]
+            [
+                "DISABLE_AUTOUPDATER=1",
+                "ENABLE_TOOL_SEARCH=false",
+                "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1"
+            ]
         );
         let mut seen = fx.calls();
         seen.sort();
-        // 넘기지 않은 HOME 은 없다. 자동 업데이트·도구 미루기는 꺼져 있다. 셸 시작 파일 폴더는 셋 다 받는다.
+        // 넘기지 않은 HOME 은 없다. 자동 업데이트·도구 미루기·트리 CLAUDE.md 는 꺼져 있다. 셸 시작 파일 폴더는 셋 다 받는다.
         // `vault-search` 는 b-bash 의 PATH·환경·프롬프트에만, MCP 서버 설정과 그 안내는 b-mcp 에만 있다.
         // `--safe-mode` 는 없고 자동 메모리를 끈다.
         let line = |tools: &str, corpus: &str, path: &str, bash: u8, mcp: u8, cfg: &str| {
             format!(
-                "{tools} unset {corpus} 1 false {path} {bash} {mcp} zdot {cfg} nosafe {AGENT_SETTINGS}"
+                "{tools} unset {corpus} 1 false 1 {path} {bash} {mcp} zdot {cfg} nosafe {AGENT_SETTINGS}"
             )
         };
         let a = line("Read,Grep,Glob", "unset", "offpath", 0, 0, "nomcp");
@@ -4572,7 +4588,7 @@ echo "$result"
         );
         assert!(flags_label(Tools::BBash).contains("--allowedTools \"Bash(vault-search:*)\""));
         assert!(flags_label(Tools::A).contains(
-            "--settings '{\"autoMemoryEnabled\":false}' --setting-sources \"\" --effort high --strict-mcp-config"
+            "--settings '{\"autoMemoryEnabled\":false,\"enabledPlugins\":{\"cc-plugin-easel@builtin\":false}}' --setting-sources \"\" --effort high --strict-mcp-config"
         ));
         assert!(!flags_label(Tools::A).contains("--safe-mode"));
         assert!(flags_label(Tools::BMcp).ends_with(
