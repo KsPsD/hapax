@@ -355,6 +355,43 @@ fn default_server_uses_the_default_arm() {
     assert_eq!(text, f.search("공통낱말 검색", &["--arm", "m-mixed"]));
 }
 
+/// never 서버는 기본값 색인이 없으면 도구 오류로 알린다. 도구에는 arm 인자가 없으니 다른 arm 색인은 서버를 그 arm 으로
+/// 띄우라고 쓰고, "기본값이 바뀌었다"는 서버를 `--arm` 없이 띄웠을 때만 붙인다.
+#[test]
+fn never_server_points_at_restarting_with_another_arm() {
+    let f = Fixture::new();
+    f.corpus();
+    let out = f.run(&["index", "--corpus", "t", "--arm", "ws"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (extra, defaulted) in [(&[][..], true), (&["--arm", "m-mixed"][..], false)] {
+        let mut args = vec!["--refresh", "never"];
+        args.extend_from_slice(extra);
+        let mut server = f.server(&args);
+        server.initialize();
+        let (text, is_error) = server.call(json!({"query": "공통낱말"}));
+        assert!(is_error, "{text}");
+        assert!(text.contains("m-mixed 색인을 쓸 수 없다"), "{text}");
+        assert!(
+            text.contains("있는 색인은 서버를 `--arm ws` 로 띄우면 쓸 수 있다"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("`--arm ws` 로 쓸"),
+            "CLI 선택지 안내: {text}"
+        );
+        assert_eq!(
+            text.contains("기본값이 m-mixed 로 바뀌었다"),
+            defaulted,
+            "{extra:?}: {text}"
+        );
+        assert!(server.close().success());
+    }
+}
+
 #[test]
 fn every_call_checks_freshness() {
     let f = Fixture::new();

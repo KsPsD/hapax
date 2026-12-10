@@ -56,6 +56,15 @@ use crate::paths::Corpus;
 use crate::secret;
 use crate::timing::Timings;
 
+/// arm 을 어떻게 받았나. 기본값 색인이 없을 때 `never` 오류가 다른 arm 색인을 가리키는 문구를 고른다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArmOrigin {
+    /// `--arm` 을 주지 않아 기본값([`CliArm::DEFAULT`])을 썼다.
+    pub defaulted: bool,
+    /// MCP 서버다. 도구에는 arm 인자가 없어 다른 arm 은 서버를 그 arm 으로 다시 띄워야 쓴다.
+    pub server: bool,
+}
+
 /// 낡은 색인을 어떻게 다룰지.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Refresh {
@@ -356,39 +365,57 @@ fn rewrite_stats(
     Manifest::load(&path)?.context("방금 쓴 manifest 가 없다")
 }
 
-/// 기본값 arm 의 색인이 아예 없고 다른 arm 의 색인(색인 파일과 manifest)이 있으면, `--refresh never` 오류에 붙일
-/// 안내. 기본값이 ws 에서 m-mixed 로 바뀐 뒤 옛 색인만 가진 사용자가 재색인 대신 그 색인을 고를 수 있게 한다. 그 밖에는
-/// 빈 글이다.
-fn default_arm_hint(corpus: &Corpus, arm: Arm) -> String {
+/// 기본값 arm 의 색인이 아예 없고 다른 arm 에 `never` 로 쓸 수 있는 색인([`usable_index`])이 있으면,
+/// `--refresh never` 오류에 붙일 안내. 기본값이 ws 에서 m-mixed 로 바뀐 뒤 옛 색인만 가진 사용자가 재색인 대신 그
+/// 색인을 고를 수 있게 한다. "기본값이 바뀌었다"는 `--arm` 을 주지 않았을 때만 붙이고, MCP 서버에서는 서버를 그 arm
+/// 으로 띄우라고 쓴다. 그 밖에는 빈 글이다.
+fn default_arm_hint(corpus: &Corpus, arm: Arm, scan: &Scan, origin: ArmOrigin) -> String {
     let default = CliArm::DEFAULT;
     if arm != default.arm() || corpus.index_path(arm).exists() || corpus.manifest_path(arm).exists()
     {
         return String::new();
     }
-    let present: Vec<String> = CliArm::ALL
+    let usable: Vec<String> = CliArm::ALL
         .into_iter()
-        .filter(|&other| other != default)
-        .filter(|other| {
-            corpus.index_path(other.arm()).exists() && corpus.manifest_path(other.arm()).exists()
-        })
+        .filter(|&other| other != default && usable_index(corpus, other, scan))
         .map(|other| format!("`--arm {}`", other.name()))
         .collect();
-    if present.is_empty() {
+    if usable.is_empty() {
         return String::new();
     }
-    format!(
-        ". 기본값이 {} 로 바뀌었다. 있는 색인은 {} 로 쓸 수 있다",
-        default.name(),
-        present.join("·")
-    )
+    let changed = if origin.defaulted {
+        format!(". 기본값이 {} 로 바뀌었다", default.name())
+    } else {
+        String::new()
+    };
+    let list = usable.join("·");
+    if origin.server {
+        format!("{changed}. 있는 색인은 서버를 {list} 로 띄우면 쓸 수 있다")
+    } else {
+        format!("{changed}. 있는 색인은 {list} 로 쓸 수 있다")
+    }
 }
 
-/// 신선도를 확인하고, `refresh` 에 따라 재색인하거나 낡은 정도를 붙여 색인을 연다.
+/// `arm` 의 색인(색인 파일과 manifest)이 있고 `never` 로 쓸 수 있는가([`Check::usable`]: 짝·분석·읽기 규칙 판·설정).
+/// 색인 파일이 없으면 분석기를 싣지 않는다. 오류 경로에서만 부른다(m 은 사전 적재가 든다).
+fn usable_index(corpus: &Corpus, arm: CliArm, scan: &Scan) -> bool {
+    if !corpus.index_path(arm.arm()).exists() || !corpus.manifest_path(arm.arm()).exists() {
+        return false;
+    }
+    let Ok(analysis) = Analyzer::new(arm.arm()).and_then(|a| a.fingerprint()) else {
+        return false;
+    };
+    inspect(corpus, arm.arm(), &hex(&analysis), scan).0.usable()
+}
+
+/// 신선도를 확인하고, `refresh` 에 따라 재색인하거나 낡은 정도를 붙여 색인을 연다. `origin` 은 `never` 오류의 안내
+/// 문구만 바꾼다.
 pub fn prepare(
     corpus: &Corpus,
     analyzer: &Analyzer,
     analysis: &str,
     refresh: Refresh,
+    origin: ArmOrigin,
     threads: usize,
     timings: &mut Timings,
 ) -> Result<Prepared> {
@@ -424,7 +451,7 @@ pub fn prepare(
                     check.describe(),
                     corpus.name,
                     arm.name(),
-                    default_arm_hint(corpus, arm)
+                    default_arm_hint(corpus, arm, &current, origin)
                 );
             }
             let loaded = loaded.expect("쓸 수 있으면 manifest 가 있다");

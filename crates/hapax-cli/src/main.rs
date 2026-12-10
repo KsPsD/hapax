@@ -13,14 +13,15 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use hapax_cli::arm::CliArm;
 use hapax_cli::manifest::scan;
 use hapax_cli::mcp;
 use hapax_cli::paths::Corpus;
 use hapax_cli::query::{DEFAULT_K, MAX_K};
 use hapax_cli::run as request;
-use hapax_cli::store::{self, Refresh};
+use hapax_cli::store::{self, ArmOrigin, Refresh};
 use hapax_cli::timing::Timings;
 use hapax_core::analysis::{Analyzer, hex};
 use hapax_core::search::Bm25;
@@ -119,9 +120,18 @@ fn analyzer(arm: CliArm) -> Result<(Analyzer, String)> {
     Ok((analyzer, fingerprint))
 }
 
+/// 하위 명령(`search`·`mcp`)에서 `--arm` 을 주지 않아 기본값을 썼는가. `--arm` 이 있는 하위 명령에서만 부른다.
+fn arm_defaulted(matches: &ArgMatches) -> bool {
+    matches
+        .subcommand()
+        .is_some_and(|(_, sub)| sub.value_source("arm") == Some(ValueSource::DefaultValue))
+}
+
 fn run() -> Result<()> {
     let mut timings = Timings::new();
-    let cli = Cli::parse();
+    // `Cli::parse()` 와 같다. `--arm` 을 직접 줬는지 보려고 matches 를 남긴다.
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     match cli.command {
         Command::Search {
             query,
@@ -142,6 +152,10 @@ fn run() -> Result<()> {
                 k: k as usize,
                 params,
                 refresh: retrieval.refresh,
+                origin: ArmOrigin {
+                    defaulted: arm_defaulted(&matches),
+                    server: false,
+                },
                 threads,
                 explain,
             };
@@ -278,6 +292,7 @@ fn run() -> Result<()> {
                 analysis,
                 params,
                 refresh: retrieval.refresh,
+                arm_defaulted: arm_defaulted(&matches),
                 threads: store::default_threads(),
             };
             server.serve(std::io::stdin().lock(), std::io::stdout().lock())?;

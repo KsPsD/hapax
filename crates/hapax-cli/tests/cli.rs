@@ -1602,6 +1602,53 @@ fn never_points_at_other_arm_indexes_when_the_default_is_missing() {
     assert_eq!(f.search("rust", &["--refresh", "never"])["arm"], "m-mixed");
 }
 
+/// never 안내는 `never` 로 쓸 수 있는 색인만 적는다(설정이 바뀐 색인은 안내대로 해도 오류다). "기본값이 바뀌었다"는
+/// `--arm` 을 주지 않았을 때만 붙인다.
+#[test]
+fn never_hint_lists_only_usable_indexes() {
+    let f = Fixture::with_cli_default();
+    basic(&f);
+    let never = |extra: &[&str]| -> String {
+        let mut args = vec!["search", "rust", "--corpus", "t", "--refresh", "never"];
+        args.extend_from_slice(extra);
+        let out = f.run(&args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    const HINT: &str = "기본값이 m-mixed 로 바뀌었다";
+    const LIST: &str = "있는 색인은 `--arm ws` 로 쓸 수 있다";
+    f.index("ws");
+
+    // `--arm m-mixed` 를 직접 주면 기본값 이야기는 빼고 있는 색인만 알린다.
+    let stderr = never(&["--arm", "m-mixed"]);
+    assert!(stderr.contains("m-mixed 색인을 쓸 수 없다"), "{stderr}");
+    assert!(stderr.contains(LIST), "{stderr}");
+    assert!(!stderr.contains(HINT), "직접 준 arm: {stderr}");
+
+    // 설정을 바꾸면 ws 색인은 never 로 쓸 수 없다. 안내에 나오지 않는다.
+    f.config(&["a/"], &[]);
+    let stderr = never(&["--arm", "ws"]);
+    assert!(
+        stderr.contains("ws 색인을 쓸 수 없다: 설정이 바뀌었다"),
+        "{stderr}"
+    );
+    for extra in [&[][..], &["--arm", "m-mixed"]] {
+        let stderr = never(extra);
+        assert!(stderr.contains("색인이 없다"), "{stderr}");
+        assert!(
+            !stderr.contains("`--arm ws` 로 쓸"),
+            "쓸 수 없는 색인: {stderr}"
+        );
+        assert!(!stderr.contains(HINT), "{stderr}");
+    }
+
+    // 다시 만들면 돌아온다.
+    f.index("ws");
+    let stderr = never(&[]);
+    assert!(stderr.contains(&format!("{HINT}. {LIST}")), "{stderr}");
+}
+
 #[test]
 fn status_reports_each_arm() {
     let f = Fixture::new();

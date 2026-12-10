@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use crate::paths::Corpus;
 use crate::query::{DEFAULT_K, MAX_K};
 use crate::run;
-use crate::store::Refresh;
+use crate::store::{ArmOrigin, Refresh};
 use crate::timing::Timings;
 
 /// 도구 이름.
@@ -55,6 +55,8 @@ pub struct Server {
     pub analysis: String,
     pub params: Bm25,
     pub refresh: Refresh,
+    /// 서버를 `--arm` 없이 띄워 기본값을 쓴다(`never` 오류의 안내 문구).
+    pub arm_defaulted: bool,
     pub threads: usize,
 }
 
@@ -278,6 +280,10 @@ impl Server {
             k,
             params: self.params,
             refresh: self.refresh,
+            origin: ArmOrigin {
+                defaulted: self.arm_defaulted,
+                server: true,
+            },
             threads: self.threads,
             explain: false,
         };
@@ -331,6 +337,7 @@ mod tests {
             analyzer,
             params: Bm25::new(0.9, 0.4).unwrap(),
             refresh: Refresh::Auto,
+            arm_defaulted: true,
             threads: 1,
         };
         let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",

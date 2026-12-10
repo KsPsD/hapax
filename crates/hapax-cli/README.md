@@ -35,7 +35,7 @@ hapax mcp    --corpus <이름> [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refres
 
 - **m-mixed**: 노트 잠금셋(질의 80개, 판정 전에 정한 규칙)에서 ws 대비 승격한 셋(M-mixed·RRF(G, M)·RRF(ws, G, M)) 가운데 nDCG@10 Δ 가 가장 크고(+0.063, 95% CI [+0.017, +0.111], Holm p 0.034) 팔 하나뿐이다. 두 RRF 와는 갈리지 않는다. 남은 조건(가장 큰 말뭉치 A 의 cold 1회 왕복 p95 < 1 s)도 0.79–0.82 s(리뷰 재측정 0.84–0.90 s)로 넘었다([results/w3-vault-lock.md](../../results/w3-vault-lock.md)).
   - 그 전 기본값은 ws 였다. 노트 파일럿(질의 20개)에서 ws 가 M 보다 높았기 때문이다(nDCG@10 0.721 대 0.612, p 0.056, [results/w1-vault-pilot.md](../../results/w1-vault-pilot.md)). 잠금셋에서는 이 방향이 재현되지 않았다.
-  - **ws 색인만 있던 사용자**: 업그레이드 뒤 `--arm` 없는 첫 `auto` 질의는 m-mixed 색인이 없어 전체 색인을 만든 뒤 답한다(A, 문서 8천여 개에서 8.7–9.6 s, 최대 RSS 약 0.6 GB. B 1.7 s, C 0.2 s). ws 색인은 지우지 않으므로 `--arm ws` 로 계속 쓸 수 있다. `--refresh never` 만 쓰면 m-mixed 색인이 없다는 오류로 끝나니 `hapax index` 를 한 번 돌린다. 그 오류 글은 남아 있는 다른 arm 의 색인을 알려 준다("기본값이 m-mixed 로 바뀌었다. 있는 색인은 `--arm ws` 로 쓸 수 있다").
+  - **ws 색인만 있던 사용자**: 업그레이드 뒤 `--arm` 없는 첫 `auto` 질의는 m-mixed 색인이 없어 전체 색인을 만든 뒤 답한다(A, 문서 8천여 개에서 8.7–9.6 s, 최대 RSS 약 0.6 GB. B 1.7 s, C 0.2 s). ws 색인은 지우지 않으므로 `--arm ws` 로 계속 쓸 수 있다. `--refresh never` 만 쓰면 m-mixed 색인이 없다는 오류로 끝나니 `hapax index` 를 한 번 돌린다. 그 오류 글은 남아 있고 그대로 쓸 수 있는 다른 arm 의 색인을 알려 준다("기본값이 m-mixed 로 바뀌었다. 있는 색인은 `--arm ws` 로 쓸 수 있다"). 설정이 바뀌어 쓸 수 없게 된 색인은 적지 않는다. `--arm` 을 직접 줬으면 "기본값이 바뀌었다"를 빼고, MCP 서버에서는 "서버를 `--arm ws` 로 띄우면 쓸 수 있다"로 쓴다.
 - **(0.9, 0.4)**: MIRACL-ko 에서 두 arm 모두 (1.2, 0.75)보다 유의하게 나았다([results/w2-engine-core.md](../../results/w2-engine-core.md)).
 
 종료 코드: 성공 0, 오류 1(메시지는 stderr), 인자 오류 2. 오류일 때 stdout 은 비어 있다(`--json` 이어도 JSON 을 내지 않는다).
