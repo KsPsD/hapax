@@ -2779,6 +2779,10 @@ pub struct QueryStats {
     pub ending: usize,
     /// `k` 를 준 호출 수.
     pub with_k: usize,
+    /// 규칙 `f` 를 잰 분석기(이 채점기의 hapax-core)의 M·M-mixed 분석 fingerprint. 분석기가 바뀐 채점기로 다시 매기면
+    /// 여기서 보인다. b-mcp 서버 색인의 분석 fingerprint 는 M-mixed 값과 같아야 채점이 돈다([`score`]).
+    pub analysis_m: String,
+    pub analysis_m_mixed: String,
 }
 
 fn ratio(n: usize, of: usize) -> f64 {
@@ -2786,9 +2790,11 @@ fn ratio(n: usize, of: usize) -> f64 {
 }
 
 /// `analyses` 는 질의 글 → 분석([`crate::ab_query::QueryAnalyzer::analyze`]). 모든 질의가 들어 있어야 한다.
+/// `fingerprints` 는 그 분석기의 fingerprint 다.
 fn query_stats(
     runs: &[&RunScore],
     analyses: &HashMap<String, crate::ab_query::QueryAnalysis>,
+    fingerprints: &crate::ab_query::AnalysisFingerprints,
 ) -> Result<Option<QueryStats>> {
     let queries: Vec<&SearchQuery> = runs.iter().flat_map(|s| &s.queries).collect();
     if queries.is_empty() {
@@ -2853,6 +2859,8 @@ fn query_stats(
         question_mark,
         ending,
         with_k: queries.iter().filter(|q| q.k.is_some()).count(),
+        analysis_m: fingerprints.m.clone(),
+        analysis_m_mixed: fingerprints.m_mixed.clone(),
     }))
 }
 
@@ -3083,10 +3091,24 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         scores.push((score, transcript));
     }
     fs::create_dir_all(options.out)?;
-    // b-mcp 질의 꼴(규칙 `f`): 질의가 있을 때만 분석기(ko-dic 사전)를 싣는다.
+    // b-mcp 질의 꼴(규칙 `f`): 질의나 서버 기록이 있을 때만 분석기(ko-dic 사전)를 싣는다. 규칙 `f` 는 서버와 같은
+    // 분석으로 재야 하므로, 서버 색인의 분석 fingerprint 가 이 채점기의 M-mixed 와 다르면 매기지 않는다.
     let mut analyses: HashMap<String, crate::ab_query::QueryAnalysis> = HashMap::new();
-    if scores.iter().any(|(s, _)| !s.queries.is_empty()) {
+    let mut fingerprints = crate::ab_query::AnalysisFingerprints::default();
+    if scores.iter().any(|(s, _)| !s.queries.is_empty()) || logs.iter().any(|l| l.mcp.is_some()) {
         let analyzer = crate::ab_query::QueryAnalyzer::new()?;
+        fingerprints = analyzer.fingerprints()?;
+        for log in &logs {
+            if let Some(mcp) = &log.mcp {
+                ensure!(
+                    mcp.analysis == fingerprints.m_mixed,
+                    "{} 의 검색 서버 색인 분석 fingerprint {} 가 이 채점기의 M-mixed 분석 fingerprint {} 와 다르다 — 규칙 f(문장형)는 서버와 같은 분석기로 재야 한다. 그 색인을 만든 hapax 와 같은 hapax-core 로 빌드한 hapax-bench 로 채점한다",
+                    log.id,
+                    mcp.analysis,
+                    fingerprints.m_mixed
+                );
+            }
+        }
         for (s, _) in &scores {
             for q in &s.queries {
                 if !analyses.contains_key(&q.query) {
@@ -3386,7 +3408,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             other_bash: runs.iter().map(|s| s.other_bash).sum(),
             permission_denials: runs.iter().map(|s| s.permission_denials).sum(),
             synthetic_runs: runs.iter().filter(|s| s.synthetic > 0).count(),
-            queries: query_stats(&runs, &analyses)?,
+            queries: query_stats(&runs, &analyses, &fingerprints)?,
             init_profiles: BTreeMap::new(),
             init_core_profiles: BTreeMap::new(),
             plugin_sets: BTreeMap::new(),
@@ -4547,6 +4569,68 @@ echo "$result"
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// b-mcp 기록의 서버 색인 분석 fingerprint 가 이 채점기의 M-mixed 와 다르면 채점하지 않는다(두 값을 알린다).
+    #[test]
+    fn score_stops_when_server_analysis_differs() {
+        let dir = std::env::temp_dir().join(format!("hapax-ab-analysis-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (tree, runs, out) = (dir.join("tree"), dir.join("runs"), dir.join("score"));
+        fs::create_dir_all(&tree).unwrap();
+        fs::create_dir_all(&runs).unwrap();
+        fs::write(tree.join("a.md"), "x\n").unwrap();
+        let (fp, _, _) = notes::tree_fingerprint(&tree).unwrap();
+        let qrels = dir.join("all.qrels");
+        fs::write(&qrels, format!("p1 0 {} 2\n", notes::docid("a.md"))).unwrap();
+        write_run(&runs, "p1.r1.a", Tools::A, "a.md", &fp);
+        write_run(&runs, "p1.r1.b-mcp", Tools::BMcp, "a.md", &fp);
+        let meta = runs.join("p1.r1.b-mcp.meta.json");
+        let with_analysis = |analysis: &str| {
+            let mut log: RunLog = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+            log.mcp = Some(McpRecord {
+                binary: "/o/bin/hapax".into(),
+                binary_sha256: "b".into(),
+                source: "/x/hapax".into(),
+                arm: "m-mixed".into(),
+                analysis: analysis.to_owned(),
+                refresh: "never".into(),
+                corpus: "ab".into(),
+                docs: 1,
+                index_sha256: "i".into(),
+                manifest_sha256: "m".into(),
+                config_sha256: "c".into(),
+            });
+            fs::write(&meta, serde_json::to_string(&log).unwrap()).unwrap();
+        };
+        let tasks = vec!["p1".to_owned()];
+        let options = ScoreOptions {
+            runs: &runs,
+            qrels: std::slice::from_ref(&qrels),
+            tree: &tree,
+            tree_fingerprint: &fp,
+            tasks: &tasks,
+            reps: 1,
+            arms: [Tools::A, Tools::BMcp],
+            allow_partial: false,
+            out: &out,
+        };
+        let mixed = hapax_core::analysis::hex(
+            &hapax_core::analysis::Analyzer::new(hapax_core::analysis::Arm::MMixed)
+                .unwrap()
+                .fingerprint()
+                .unwrap(),
+        );
+        let other = "0".repeat(64);
+        with_analysis(&other);
+        let error = format!("{:#}", score(&options).unwrap_err());
+        assert!(
+            error.contains("p1.r1.b-mcp") && error.contains(&other) && error.contains(&mixed),
+            "{error}"
+        );
+        with_analysis(&mixed);
+        assert!(score(&options).unwrap().metrics_written);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn plan_is_complete_and_seeded() {
         let qids = vec!["p1".to_owned(), "p2".to_owned()];
@@ -4916,7 +5000,7 @@ echo "$result"
             with("p1", 2, &["부산 여행"]),
             with("p2", 1, &[]),
             with("p2", 2, &["판정자는 누구인가요"]),
-            with("p3", 1, &["검색 엔진 평가 질의 출처 판정자"]),
+            with("p3", 1, &["두부 대파 육수 멸치 마늘 간장"]),
         ];
         let analyzer = crate::ab_query::QueryAnalyzer::new().unwrap();
         let analyses: HashMap<String, crate::ab_query::QueryAnalysis> = runs
@@ -4925,7 +5009,27 @@ echo "$result"
             .map(|q| (q.query.clone(), analyzer.analyze(&q.query).unwrap()))
             .collect();
         let refs: Vec<&RunScore> = runs.iter().collect();
-        let stats = query_stats(&refs, &analyses).unwrap().unwrap();
+        let fingerprints = analyzer.fingerprints().unwrap();
+        let stats = query_stats(&refs, &analyses, &fingerprints)
+            .unwrap()
+            .unwrap();
+        // 규칙 `f` 를 잰 두 분석기의 fingerprint 를 요약에 남긴다.
+        let fingerprint = |arm| {
+            hapax_core::analysis::hex(
+                &hapax_core::analysis::Analyzer::new(arm)
+                    .unwrap()
+                    .fingerprint()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            (stats.analysis_m.as_str(), stats.analysis_m_mixed.as_str()),
+            (
+                fingerprint(hapax_core::analysis::Arm::M).as_str(),
+                fingerprint(hapax_core::analysis::Arm::MMixed).as_str()
+            )
+        );
+        assert_ne!(stats.analysis_m, stats.analysis_m_mixed);
         assert_eq!((stats.calls, stats.with_k, stats.sentence), (6, 1, 2));
         assert!((stats.calls_per_run - 6.0 / 5.0).abs() < 1e-12);
         assert_eq!(stats.words_median, 3.0);
@@ -4943,7 +5047,11 @@ echo "$result"
         assert_eq!(stats.added_originals, 3);
         assert_eq!((stats.question_mark, stats.ending), (1, 1));
         // 질의가 하나도 없으면 집계도 없다.
-        assert!(query_stats(&[&runs[2]], &analyses).unwrap().is_none());
+        assert!(
+            query_stats(&[&runs[2]], &analyses, &fingerprints)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
