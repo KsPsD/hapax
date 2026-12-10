@@ -20,6 +20,10 @@ impl CliArm {
     /// `hapax status` 가 보이는 순서.
     pub const ALL: [CliArm; 3] = [Self::Ws, Self::M, Self::MMixed];
 
+    /// `search`·`index`·`mcp` 의 `--arm` 기본값. 노트 잠금셋(80질의)에서 ws 대비 승격한 후보 가운데 nDCG@10 Δ 가 가장
+    /// 크고 팔 하나뿐이며, 가장 큰 말뭉치의 cold 1회 왕복 p95 가 1 s 아래였다(`results/w3-vault-lock.md`).
+    pub const DEFAULT: CliArm = Self::MMixed;
+
     pub fn arm(self) -> Arm {
         match self {
             Self::Ws => Arm::Ws,

@@ -5,7 +5,8 @@
 첫 소비자(에이전트)의 요구에 맞췄다.
 
 - 1초 안에 답한다. 조건은 새 프로세스 1회 왕복이고, 말뭉치가 그대로이거나 바뀐 파일이 100개 이하인 경우다(A, 문서 8천여 개에서 잼). 파일이 바뀐 뒤 첫 `auto` 질의도 바뀐 파일만 분석해 이전 색인과 병합하므로 0.7 s 안이다([results/w2-cli.md](../../results/w2-cli.md)).
-  - 예외: M 은 바이너리의 페이지 캐시가 비어 있으면(빌드·설치 직후, 재부팅 뒤, 메모리 압박) 사전 적재가 0.09 s 에서 0.7 s 로 늘어 왕복이 1초 근처이거나 넘는다. 자연 표본으로는 이번 측정 61개 가운데 0번, 앞 두 회차에 한 번씩 나왔다. 기본값 ws 는 그렇지 않다. 아래 "한계".
+  - 기본값 m-mixed 는 A 에서 p95 0.79–0.82 s 다(두 회차, [results/w3-vault-lock.md](../../results/w3-vault-lock.md#cli-비용)). ws 는 0.12 s, M 은 0.62–0.63 s 다. 파일 하나를 고친 뒤 첫 `auto` 질의는 m-mixed p50 0.48 s, 최댓값 0.53 s 다(부하가 높던 회차에는 최댓값 1.16 s, 같은 회차 ws 1.33 s).
+  - 예외: M·M-mixed 는 바이너리의 페이지 캐시가 비어 있으면(빌드·설치 직후, 재부팅 뒤, 메모리 압박) 사전 적재가 0.09 s 에서 0.7 s 남짓으로 늘어 왕복이 1초 근처이거나 넘는다(M-mixed 는 A 에서 1.05–1.08 s). 데워진 캐시의 자연 표본에서는 W3 cold 표본 480개 가운데 0번, W2 앞 두 회차에 한 번씩 나왔다. ws 는 그렇지 않다. 아래 "한계".
 - **조용히 낡은 결과를 주지 않는다.** 질의마다 폴더를 stat 해 색인과 맞추고, hit 마다 원본 파일을 다시 확인한다.
 - hit 에 절대 경로·줄 범위·헤딩 경로·짧은 snippet 이 있어 그 줄만 열어 보면 된다.
 - 말뭉치를 이름으로 고른다.
@@ -13,15 +14,15 @@
 ## 쓰기
 
 ```sh
-hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
-hapax index  --corpus <이름> [--arm ws|m] [--threads N] [--full] [--json]   # 무조건 다시 색인: 모든 파일을 읽어 내용이 바뀐 문서만 분석(--full: 모두 분석)
+hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
+hapax index  --corpus <이름> [--arm ws|m|m-mixed] [--threads N] [--full] [--json]   # 무조건 다시 색인: 모든 파일을 읽어 내용이 바뀐 문서만 분석(--full: 모두 분석)
 hapax status --corpus <이름> [--json]                              # arm 마다 색인 유무·문서 수·낡은 정도·색인 시각·쓸 수 없는 까닭
-hapax mcp    --corpus <이름> [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never]   # stdio MCP 서버
+hapax mcp    --corpus <이름> [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never]   # stdio MCP 서버
 ```
 
 | 인자 | 기본값 | 뜻 |
 |---|---|---|
-| `--arm` | `ws` | 분석. `ws` 는 어절(tantivy `default` 와 같은 토큰 열), `m` 은 형태소(lindera ko-dic, Nori 기본값) |
+| `--arm` | `m-mixed` | 분석. `m-mixed` 는 형태소 + 복합어·활용형 원형(Nori `mixed`: 원형을 첫 조각과 같은 위치에 함께 남긴다), `m` 은 형태소(lindera ko-dic, Nori 기본값), `ws` 는 어절(tantivy `default` 와 같은 토큰 열). 셋 다 `hapax-core` 의 같은 분석기다 |
 | `--k1`, `--b` | 0.9, 0.4 | BM25 매개변수 |
 | `-k` | 20 | hit 수. 1–50 이고 넘으면 오류다 |
 | `--refresh` | `auto` | 낡은 색인을 어떻게 다룰지(아래 "신선도") |
@@ -30,7 +31,9 @@ hapax mcp    --corpus <이름> [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|n
 
 기본값을 고른 근거:
 
-- **ws**: 노트 파일럿(질의 20개)에서 ws 가 M 보다 높았다. nDCG@10 은 0.721 대 0.612 이고, M − ws 의 95% CI 는 [−0.214, −0.009], p 는 0.056 으로 경계선이다([results/w1-vault-pilot.md](../../results/w1-vault-pilot.md)). 사전을 싣지 않아 새 프로세스 지연에도 유리하다.
+- **m-mixed**: 노트 잠금셋(질의 80개, 판정 전에 정한 규칙)에서 ws 대비 승격한 셋(M-mixed·RRF(G, M)·RRF(ws, G, M)) 가운데 nDCG@10 Δ 가 가장 크고(+0.063, 95% CI [+0.017, +0.111], Holm p 0.034) 팔 하나뿐이다. 두 RRF 와는 갈리지 않는다. 남은 조건(가장 큰 말뭉치 A 의 cold 1회 왕복 p95 < 1 s)도 0.79–0.82 s 로 넘었다([results/w3-vault-lock.md](../../results/w3-vault-lock.md)).
+  - 그 전 기본값은 ws 였다. 노트 파일럿(질의 20개)에서 ws 가 M 보다 높았기 때문이다(nDCG@10 0.721 대 0.612, p 0.056, [results/w1-vault-pilot.md](../../results/w1-vault-pilot.md)). 잠금셋에서는 이 방향이 재현되지 않았다.
+  - **ws 색인만 있던 사용자**: 업그레이드 뒤 `--arm` 없는 첫 `auto` 질의는 m-mixed 색인이 없어 전체 색인을 만든 뒤 답한다(A, 문서 8천여 개에서 8.7–9.6 s, 최대 RSS 약 0.6 GB. B 1.7 s, C 0.2 s). ws 색인은 지우지 않으므로 `--arm ws` 로 계속 쓸 수 있다. `--refresh never` 만 쓰면 m-mixed 색인이 없다는 오류로 끝나니 `hapax index` 를 한 번 돌린다.
 - **(0.9, 0.4)**: MIRACL-ko 에서 두 arm 모두 (1.2, 0.75)보다 유의하게 나았다([results/w2-engine-core.md](../../results/w2-engine-core.md)).
 
 종료 코드: 성공 0, 오류 1(메시지는 stderr), 인자 오류 2. 오류일 때 stdout 은 비어 있다(`--json` 이어도 JSON 을 내지 않는다).
@@ -61,7 +64,7 @@ claude mcp add-json hapax '{"type":"stdio","command":"/path/to/hapax","args":["m
 ```
 
 - `"alwaysLoad": true`(서버 설정): Claude Code 가 시작할 때 이 서버의 연결을 기다린다(5초 상한). 없으면 첫 요청의 도구 목록에 `search` 가 아직 없을 수 있다. 아래 도구 `_meta` 의 `anthropic/alwaysLoad` 는 도구를 tool search 뒤로 미루지 않게 할 뿐, 시작 때 연결을 기다리게 하지는 않는다.
-  - 서버는 `initialize` 에 답하기 전에 분석기를 싣는다. 띄우기부터 `initialize` 답까지 ws 는 3 ms, m·m-mixed 는 사전 적재로 약 0.1 s 다. 바이너리의 페이지 캐시가 비어 있으면 0.7 s 남짓이다. 둘 다 5초 상한 안이다.
+  - 서버는 `initialize` 에 답하기 전에 분석기를 싣는다. 띄우기부터 `initialize` 답까지 ws 는 3 ms, m·m-mixed(기본값)는 사전 적재로 약 0.1 s 다. 바이너리의 페이지 캐시가 비어 있으면 0.7 s 남짓이다. 둘 다 5초 상한 안이다.
 - `env` 는 설정·캐시를 기본 위치에 두지 않을 때만 필요하다.
 
 - `--corpus`·`--arm`·`--k1`·`--b`·`--refresh` 는 `hapax search` 와 같은 뜻이고 서버를 띄울 때 정한다. 에이전트는 바꿀 수 없다. 재색인 분석 스레드 수는 `search` 의 기본값이다.
@@ -212,7 +215,7 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
 3. 그래도 첫 hit 가 안 들어가면 오류로 끝낸다(종료 1, stdout 은 비어 있다). hit 가 있었는데 빈 `hits` 를 내지 않는다.
 
 ```json
-{"corpus":"notes","snapshot":"<manifest sha256 앞 16자>","arm":"ws","k1":0.9,"b":0.4,"query":"…",
+{"corpus":"notes","snapshot":"<manifest sha256 앞 16자>","arm":"m-mixed","k1":0.9,"b":0.4,"query":"…",
  "refreshed":false,"refresh_kind":null,"index_stale":null,"took_ms":12.3,"truncated":false,"explain_dropped":false,"filtered":0,
  "hits":[{"id":"n…","path":"/path/to/notes/a/b.md","heading_path":["H1","H2"],"byte_range":[s,e],"line_range":[s,e],
           "score":7.12,"snippet":"…","stale":false,"explain":null}]}
@@ -251,7 +254,7 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
    - 이렇게 고르면 창이 첫 일치 줄에서 시작하고, 헤딩 경로도 그 줄의 것이 된다.
 4. **긴 줄**: 320자를 넘는 한 줄은 첫 일치 단어 주변 320자(`…` 포함)로 자르고, 자른 쪽에 `…` 를 붙인다.
    - ws 는 토큰 경계로 첫 일치를 찾는다.
-   - M 은 공백으로 자른 조각을 문맥 없이 분석해 찾는다(근사).
+   - M·M-mixed 는 공백으로 자른 조각을 그 arm 의 분석기로 문맥 없이 분석해 찾는다(근사).
 5. **일치 없음**: 본문에 일치가 없으면(파일 이름에서만 맞은 경우) 본문 첫 창을 낸다.
 
 ### 헤딩 경로
@@ -297,7 +300,8 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
   - `hapax index` 가 고친다(모든 파일을 읽어 내용으로 견준다).
 - `--refresh never` 도 공유 잠금을 잡는다. 다른 프로세스가 재색인 중(배타 잠금)이면 끝날 때까지 기다린다.
 - 걷는 동안 잰 (크기, mtime)을 기록한 뒤 파일을 읽는다. 그 사이에 바뀐 파일은 다음 질의가 낡았다고 보고 다시 만든다.
-- M 의 사전(ko-dic)은 바이너리에 실려 있다(lindera `embed-ko-dic`). 그 페이지가 페이지 캐시에 없으면 적재가 약 80 MB 를 디스크에서 읽어 0.09 s 에서 0.67–0.69 s 가 된다(major page fault 약 670). 병합·검색과 무관하고 `--refresh never` 질의도 같다. 고치지 않았다. 수치는 [results/w2-cli.md](../../results/w2-cli.md) 의 "M 분석기 적재 꼬리".
+- M·M-mixed(기본값)의 사전(ko-dic)은 바이너리에 실려 있다(lindera `embed-ko-dic`). 그 페이지가 페이지 캐시에 없으면 적재가 약 80 MB 를 디스크에서 읽어 0.09 s 에서 0.67–0.77 s 가 된다(major page fault 657–691). 병합·검색과 무관하고 `--refresh never` 질의도 같다. 그래서 기본값으로는 설치·재부팅 뒤 첫 질의가 A 에서 1초를 넘는다(1.05–1.08 s). 고치지 않았다. 수치는 [results/w2-cli.md](../../results/w2-cli.md) 의 "M 분석기 적재 꼬리"와 [results/w3-vault-lock.md](../../results/w3-vault-lock.md) 의 "사전 적재 꼬리".
+- M-mixed 의 snippet 은 M 보다 느리다. hit 파일의 줄을 다시 분석하는데 M-mixed 분석이 더 무겁다(A 에서 snippet p95 0.62–0.65 s 대 0.45–0.46 s, 두 회차). 1회 왕복 p95 의 대부분이 이것이다.
 - 병합도 색인 파일 하나를 통째로 다시 쓴다(바뀐 단어만 덧쓰지 않는다). 그래서 병합 시간은 바뀐 파일 수보다 색인 크기(단어 수·포스팅 바이트)를 따른다. 큰 말뭉치에서 1초를 넘으면 오버레이(작은 보조 색인)를 다시 본다.
 - 말뭉치는 한 번에 하나다. 여러 말뭉치의 통계 합산은 3주 차 범위다.
 - 색인 파일은 이 프로그램이 쓴 것만 믿는다(`hapax-core` README 의 "신뢰 범위").

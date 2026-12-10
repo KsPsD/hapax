@@ -340,6 +340,21 @@ fn launch_options_mean_what_they_mean_for_search() {
     );
 }
 
+/// 선택지 없이 띄운 서버는 기본 arm(m-mixed)으로 찾는다: `--arm m-mixed` 의 `search` 와 같은 글이고 m-mixed 색인을 쓴다.
+#[test]
+fn default_server_uses_the_default_arm() {
+    let f = Fixture::new();
+    f.corpus();
+    let mut server = f.server(&[]);
+    server.initialize();
+    let text = server.ok(json!({"query": "공통낱말 검색"}));
+    assert!(server.close().success());
+    let cache = f.dir.join("cache/hapax/corpora/t");
+    assert!(cache.join("index-m-mixed.idx").exists());
+    assert!(!cache.join("index-ws.idx").exists());
+    assert_eq!(text, f.search("공통낱말 검색", &["--arm", "m-mixed"]));
+}
+
 #[test]
 fn every_call_checks_freshness() {
     let f = Fixture::new();

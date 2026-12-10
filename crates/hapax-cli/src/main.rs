@@ -6,6 +6,8 @@
 //! hapax status --corpus <이름> [--json]
 //! hapax mcp    --corpus <이름> [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never]
 //! ```
+//!
+//! `--arm` 기본값은 m-mixed 다([`CliArm::DEFAULT`]).
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -41,7 +43,7 @@ struct Retrieval {
     #[arg(long)]
     corpus: String,
     /// 분석: ws 어절, m 형태소, m-mixed 형태소 + 복합어·활용형 원형
-    #[arg(long, value_enum, default_value_t = CliArm::Ws)]
+    #[arg(long, value_enum, default_value_t = CliArm::DEFAULT)]
     arm: CliArm,
     #[arg(long, default_value_t = 0.9)]
     k1: f64,
@@ -84,7 +86,7 @@ enum Command {
         #[arg(long)]
         corpus: String,
         /// 분석: ws 어절, m 형태소, m-mixed 형태소 + 복합어·활용형 원형
-        #[arg(long, value_enum, default_value_t = CliArm::Ws)]
+        #[arg(long, value_enum, default_value_t = CliArm::DEFAULT)]
         arm: CliArm,
         /// 병합하지 않고 모든 문서를 다시 분석한다
         #[arg(long)]

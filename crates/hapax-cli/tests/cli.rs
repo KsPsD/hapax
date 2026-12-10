@@ -22,10 +22,21 @@ struct Fixture {
     dir: PathBuf,
     root: PathBuf,
     name: String,
+    /// `search`·`index`·`mcp` 에 `--arm` 이 없으면 붙이는 arm. 신선도·병합·manifest 같은 기계 시험은 사전 적재 없이
+    /// 빠른 ws 로 돈다(기본값이 ws 이던 때와 같은 시험이다). arm 마다 같은 길인지는 [`ARMS`] 루프가, 기본값
+    /// 자체는 [`Fixture::with_cli_default`] 로 만든 시험이 본다.
+    arm: Option<&'static str>,
 }
 
 impl Fixture {
     fn new() -> Self {
+        let mut fixture = Self::with_cli_default();
+        fixture.arm = Some("ws");
+        fixture
+    }
+
+    /// `--arm` 을 붙이지 않는다(CLI 기본값을 쓴다).
+    fn with_cli_default() -> Self {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("hapax-cli-test-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -35,6 +46,7 @@ impl Fixture {
             dir,
             root,
             name: "t".to_owned(),
+            arm: None,
         };
         fixture.config(&[], &[]);
         fixture
@@ -73,8 +85,15 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        let mut args = args.to_vec();
+        if let Some(arm) = self.arm
+            && matches!(args.first(), Some(&("search" | "index" | "mcp")))
+            && !args.contains(&"--arm")
+        {
+            args.extend(["--arm", arm]);
+        }
         Command::new(env!("CARGO_BIN_EXE_hapax"))
-            .args(args)
+            .args(&args)
             .env("HAPAX_CONFIG_DIR", self.dir.join("config"))
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
             .env_remove("HAPAX_CACHE")
@@ -1489,6 +1508,43 @@ fn reindex_removes_leftover_temporary_files() {
         assert!(!f.cache().join(name).exists(), "{name}");
     }
     assert!(f.cache().join("keep.txt").exists());
+}
+
+/// `--arm` 기본값은 m-mixed 다(`search`·`index`, 도움말). 옛 기본값(ws) 색인만 있으면 첫 auto 질의가 m-mixed 색인을
+/// 새로 만들고(전체) ws 색인은 그대로 둔다. never 는 m-mixed 색인이 없다는 오류로 끝나고 그 arm 을 안내한다.
+#[test]
+fn default_arm_is_m_mixed() {
+    let f = Fixture::with_cli_default();
+    basic(&f);
+    f.index("ws");
+    let ws_index = f.index_bytes("ws");
+    let ws_manifest = manifest_without_time(&f, "ws");
+
+    let out = f.run(&["search", "rust", "--corpus", "t", "--refresh", "never"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("색인이 없다"), "{stderr}");
+    assert!(stderr.contains("--arm m-mixed"), "{stderr}");
+
+    let r = f.search("rust", &[]);
+    assert_eq!(r["arm"], "m-mixed");
+    assert_eq!(r["refresh_kind"], "full");
+    assert!(!paths(&r).is_empty());
+    assert_eq!(f.manifest("m-mixed")["arm"], "m-mixed");
+    assert_eq!(f.index_bytes("ws"), ws_index, "ws 색인은 그대로다");
+    assert_eq!(manifest_without_time(&f, "ws"), ws_manifest);
+    assert_eq!(
+        f.search("rust", &["--arm", "ws"])["refresh_kind"],
+        Value::Null
+    );
+
+    let report: Value =
+        serde_json::from_slice(&f.ok(&["index", "--corpus", "t", "--json"]).stdout).unwrap();
+    assert_eq!(report["arm"], "m-mixed");
+    for command in ["search", "index", "mcp"] {
+        let help = String::from_utf8(f.ok(&[command, "--help"]).stdout).unwrap();
+        assert!(help.contains("[default: m-mixed]"), "{command}: {help}");
+    }
 }
 
 #[test]
