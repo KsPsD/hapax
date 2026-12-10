@@ -1,25 +1,29 @@
 //! `hapax` — 에이전트가 셸에서 부르는 검색 CLI 와 MCP 서버.
 //!
 //! ```sh
-//! hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
-//! hapax index  --corpus <이름> [--arm ws|m] [--full] [--json]
+//! hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
+//! hapax index  --corpus <이름> [--arm ws|m|m-mixed] [--full] [--json]
 //! hapax status --corpus <이름> [--json]
-//! hapax mcp    --corpus <이름> [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never]
+//! hapax mcp    --corpus <이름> [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never]
 //! ```
+//!
+//! `--arm` 기본값은 m-mixed 다([`CliArm::DEFAULT`]).
 
 use std::io::Write;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use hapax_cli::arm::CliArm;
 use hapax_cli::manifest::scan;
 use hapax_cli::mcp;
 use hapax_cli::paths::Corpus;
 use hapax_cli::query::{DEFAULT_K, MAX_K};
 use hapax_cli::run as request;
-use hapax_cli::store::{self, Refresh};
+use hapax_cli::store::{self, ArmOrigin, Refresh};
 use hapax_cli::timing::Timings;
-use hapax_core::analysis::{Analyzer, Arm, hex};
+use hapax_core::analysis::{Analyzer, hex};
 use hapax_core::search::Bm25;
 
 #[derive(Parser)]
@@ -39,8 +43,9 @@ struct Retrieval {
     /// 말뭉치 이름(`<설정 폴더>/corpora/<이름>.json`)
     #[arg(long)]
     corpus: String,
-    #[arg(long, value_enum, default_value_t = Arm::Ws)]
-    arm: Arm,
+    /// 분석: ws 어절, m 형태소, m-mixed 형태소 + 복합어·활용형 원형
+    #[arg(long, value_enum, default_value_t = CliArm::DEFAULT)]
+    arm: CliArm,
     #[arg(long, default_value_t = 0.9)]
     k1: f64,
     #[arg(long, default_value_t = 0.4)]
@@ -81,8 +86,9 @@ enum Command {
     Index {
         #[arg(long)]
         corpus: String,
-        #[arg(long, value_enum, default_value_t = Arm::Ws)]
-        arm: Arm,
+        /// 분석: ws 어절, m 형태소, m-mixed 형태소 + 복합어·활용형 원형
+        #[arg(long, value_enum, default_value_t = CliArm::DEFAULT)]
+        arm: CliArm,
         /// 병합하지 않고 모든 문서를 다시 분석한다
         #[arg(long)]
         full: bool,
@@ -108,15 +114,24 @@ enum Command {
     },
 }
 
-fn analyzer(arm: Arm) -> Result<(Analyzer, String)> {
-    let analyzer = Analyzer::new(arm)?;
+fn analyzer(arm: CliArm) -> Result<(Analyzer, String)> {
+    let analyzer = Analyzer::new(arm.arm())?;
     let fingerprint = hex(&analyzer.fingerprint()?);
     Ok((analyzer, fingerprint))
 }
 
+/// 하위 명령(`search`·`mcp`)에서 `--arm` 을 주지 않아 기본값을 썼는가. `--arm` 이 있는 하위 명령에서만 부른다.
+fn arm_defaulted(matches: &ArgMatches) -> bool {
+    matches
+        .subcommand()
+        .is_some_and(|(_, sub)| sub.value_source("arm") == Some(ValueSource::DefaultValue))
+}
+
 fn run() -> Result<()> {
     let mut timings = Timings::new();
-    let cli = Cli::parse();
+    // `Cli::parse()` 와 같다. `--arm` 을 직접 줬는지 보려고 matches 를 남긴다.
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     match cli.command {
         Command::Search {
             query,
@@ -137,6 +152,10 @@ fn run() -> Result<()> {
                 k: k as usize,
                 params,
                 refresh: retrieval.refresh,
+                origin: ArmOrigin {
+                    defaulted: arm_defaulted(&matches),
+                    server: false,
+                },
                 threads,
                 explain,
             };
@@ -213,9 +232,9 @@ fn run() -> Result<()> {
             let corpus = Corpus::load(&corpus)?;
             let current = scan(corpus.root())?;
             let mut arms = Vec::new();
-            for arm in [Arm::Ws, Arm::M] {
+            for arm in CliArm::ALL {
                 let (_, fingerprint) = analyzer(arm)?;
-                arms.push(store::status(&corpus, arm, &fingerprint, &current)?);
+                arms.push(store::status(&corpus, arm.arm(), &fingerprint, &current)?);
             }
             if json {
                 println!(
@@ -273,6 +292,7 @@ fn run() -> Result<()> {
                 analysis,
                 params,
                 refresh: retrieval.refresh,
+                arm_defaulted: arm_defaulted(&matches),
                 threads: store::default_threads(),
             };
             server.serve(std::io::stdin().lock(), std::io::stdout().lock())?;

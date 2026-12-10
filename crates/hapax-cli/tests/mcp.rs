@@ -320,13 +320,76 @@ fn tool_text_is_the_search_stdout_byte_for_byte() {
 fn launch_options_mean_what_they_mean_for_search() {
     let f = Fixture::new();
     f.corpus();
-    let options = ["--arm", "m", "--k1", "1.2", "--b", "0.75"];
-    let mut server = f.server(&options);
+    for options in [
+        ["--arm", "m", "--k1", "1.2", "--b", "0.75"],
+        ["--arm", "m-mixed", "--k1", "1.2", "--b", "0.75"],
+    ] {
+        let mut server = f.server(&options);
+        server.initialize();
+        let text = server.ok(json!({"query": "공통낱말 검색"}));
+        assert_eq!(text, f.search("공통낱말 검색", &options), "{options:?}");
+        // 점수가 기본값과 달라야 선택지가 실제로 전해진 것이다.
+        assert_ne!(text, f.search("공통낱말 검색", &[]), "{options:?}");
+        assert!(server.close().success());
+    }
+    // m-mixed 서버는 m-mixed 색인을 쓴다(만든다).
+    assert!(
+        f.dir
+            .join("cache/hapax/corpora/t/index-m-mixed.idx")
+            .exists()
+    );
+}
+
+/// 선택지 없이 띄운 서버는 기본 arm(m-mixed)으로 찾는다: `--arm m-mixed` 의 `search` 와 같은 글이고 m-mixed 색인을 쓴다.
+#[test]
+fn default_server_uses_the_default_arm() {
+    let f = Fixture::new();
+    f.corpus();
+    let mut server = f.server(&[]);
     server.initialize();
     let text = server.ok(json!({"query": "공통낱말 검색"}));
-    assert_eq!(text, f.search("공통낱말 검색", &options));
-    // 점수가 기본값과 달라야 선택지가 실제로 전해진 것이다.
-    assert_ne!(text, f.search("공통낱말 검색", &[]));
+    assert!(server.close().success());
+    let cache = f.dir.join("cache/hapax/corpora/t");
+    assert!(cache.join("index-m-mixed.idx").exists());
+    assert!(!cache.join("index-ws.idx").exists());
+    assert_eq!(text, f.search("공통낱말 검색", &["--arm", "m-mixed"]));
+}
+
+/// never 서버는 기본값 색인이 없으면 도구 오류로 알린다. 도구에는 arm 인자가 없으니 다른 arm 색인은 서버를 그 arm 으로
+/// 띄우라고 쓰고, "기본값이 바뀌었다"는 서버를 `--arm` 없이 띄웠을 때만 붙인다.
+#[test]
+fn never_server_points_at_restarting_with_another_arm() {
+    let f = Fixture::new();
+    f.corpus();
+    let out = f.run(&["index", "--corpus", "t", "--arm", "ws"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (extra, defaulted) in [(&[][..], true), (&["--arm", "m-mixed"][..], false)] {
+        let mut args = vec!["--refresh", "never"];
+        args.extend_from_slice(extra);
+        let mut server = f.server(&args);
+        server.initialize();
+        let (text, is_error) = server.call(json!({"query": "공통낱말"}));
+        assert!(is_error, "{text}");
+        assert!(text.contains("m-mixed 색인을 쓸 수 없다"), "{text}");
+        assert!(
+            text.contains("있는 색인은 서버를 `--arm ws` 로 띄우면 쓸 수 있다"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("`--arm ws` 로 쓸"),
+            "CLI 선택지 안내: {text}"
+        );
+        assert_eq!(
+            text.contains("기본값이 m-mixed 로 바뀌었다"),
+            defaulted,
+            "{extra:?}: {text}"
+        );
+        assert!(server.close().success());
+    }
 }
 
 #[test]

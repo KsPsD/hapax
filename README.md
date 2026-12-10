@@ -39,12 +39,13 @@ MIRACL 한국어 dev(213 질의)에서 잰 BM25 다. tantivy 두 줄이 1주 차
 | Pyserini BM25 <sub>참고</sub> | Lucene Nori | 0.453 | — | 0.858 | — | — |
 
 - **MIRACL 에서는 형태소 분석이 실질적인 베이스라인이다.** M − ws 의 nDCG@10 Δ 는 +0.158(95% CI [+0.117, +0.199])이다. 정답을 100위 안에 하나도 넣지 못하는 질의가 41% 에서 9% 로 준다.
-- **개인 노트에서는 방향이 반대였다.** 노트 5,833개·실제 요구 질의 20개 파일럿에서 M − ws 는 nDCG@10 Δ −0.110(95% CI [−0.214, −0.009], p 0.056 으로 경계선)이다. 판정 조건을 바꾼 네 판정 모두 M 이 낮았다. 가설은 ko-dic 이 기술 노트의 외래어·제품명을 문맥마다 다르게 조각내는 것이다("노션" → "놀", "노션 페이지" → "노·션·페이지"). 판정 신뢰도·MDE 와 함께 [results/w1-vault-pilot.md](results/w1-vault-pilot.md) 에 있다.
+- **개인 노트 파일럿에서는 방향이 반대였다.** 노트 5,833개·실제 요구 질의 20개 파일럿에서 M − ws 는 nDCG@10 Δ −0.110(95% CI [−0.214, −0.009], p 0.056 으로 경계선)이다. 판정 조건을 바꾼 네 판정 모두 M 이 낮았다. 가설은 ko-dic 이 기술 노트의 외래어·제품명을 문맥마다 다르게 조각내는 것이다("노션" → "놀", "노션 페이지" → "노·션·페이지"). 판정 신뢰도·MDE 와 함께 [results/w1-vault-pilot.md](results/w1-vault-pilot.md) 에 있다. 이 방향은 아래 잠금셋에서 재현되지 않았다.
+- **노트 잠금셋(질의 80개)에서는 M-mixed 가 ws 를 넘었다. 그래서 CLI 기본값을 m-mixed 로 바꿨다.** 노트 5,872개에서 판정 전에 정한 규칙으로 일곱 팔을 비교했다. ws 대비 nDCG@10 Δ 는 M-mixed +0.063(95% CI [+0.017, +0.111], Holm p 0.034), RRF(G, M) +0.057, RRF(ws, G, M) +0.054 로 셋이 승격했고 서로 갈리지 않는다. M 은 +0.047(Holm p 0.089)로 보류다. 팔 하나라 가장 싼 M-mixed 를 골랐고, 가장 큰 노트 말뭉치에서 새 프로세스 1회 왕복 p95 가 0.79–0.82 s 로 1 s 조건 안이다. 판정은 Sonnet·Haiku 가 따로 하고 갈린 9.4% 만 Opus 가 정했다(선형 κ 0.849). 파일럿과 방향이 반대인 까닭은 판정자·질의 구성·엔진이 모두 달라 가를 수 없다. [results/w3-vault-lock.md](results/w3-vault-lock.md) 에 있다.
 - **검색 도구는 에이전트를 더 싸게 했다. 더 많이 찾게 했는지는 이 파일럿으로 가르지 못했다.** 같은 노트·과제 20개를 Claude Code(Sonnet 5.5)에게 과제 × 조건마다 3번씩 줬다. 조건 A 는 Read·Grep·Glob 만 쓰고, 조건 B 는 여기에 Bash 로 BM25 검색 명령을 더 쓴다(작업 폴더 안 읽기 전용 셸 명령도 열려 있었다). 첫 답 노트가 관련 있는 비율(도달률)은 A 0.933, B 0.983 이다(Δ +0.050, 95% CI [0.000, +0.150]). A 가 이미 20과제 중 18과제에서 3번 다 닿아서 차이가 날 여지가 거의 없었다. 처리한 입력 토큰은 B 가 42% 적었다(Δ 의 95% CI 를 A 평균에 견주면 −72% … −18%). 턴은 30%, 시간은 34%, 명목 비용은 35% 줄었다. [results/w2-agent-ab.md](results/w2-agent-ab.md) 에 있다.
 - **hapax 엔진은 tantivy M 을 이긴다. 이긴 몫은 BM25 매개변수에서 온다.** (k1, b) 를 tantivy 고정값 (1.2, 0.75)에서 Pyserini 기본값 (0.9, 0.4)로 바꾸면 dev nDCG@10 Δ +0.0305(95% CI [+0.0091, +0.0523]), train +0.0366 으로 승격이다. Pyserini 와의 차이(0.033)도 0.002 로 준다. 같은 (1.2, 0.75)에서는 hapax 가 0.0048 낮은데, 문서 길이를 tantivy 처럼 1바이트로 양자화하면 넷째 자리까지 같아진다.
 - **엔진 top-100 은 oracle 과 모두 같다.** 1,081 질의 × 매개변수 두 벌 × arm 둘에서 (docid, 점수 비트)까지 같다.
 - **hapax 의 색인 크기에는 위치(M 74.6 MB)가 들어 있다.** 위치를 빼고 tantivy 쪽의 쓰지 않는 doc store 등(6.0 MB)도 빼서 같은 조건으로 견주면, hapax 가 M 에서 1.1% 크고 ws 에서 4.3% 작다. 포스팅만 보면 hapax 가 작다(포스팅당 M 1.68 B 대 1.82 B). 질의는 느리다. M 의 p95 가 3배, p50 이 8배다. 상위 k 에 못 드는 문서를 건너뛰지 않고 모든 포스팅을 채점하기 때문이다. 수치·원인 분해·재현 절차는 [results/w2-engine-core.md](results/w2-engine-core.md) 에 있다.
-- **두 분석기의 순위를 합치면 M 단독을 넘는다.** RRF(G, M) − M 은 dev nDCG@10 Δ +0.0635(95% CI [+0.0390, +0.0886]), train +0.0240 으로 승격 규칙을 넘는다. G 단독은 M 과 비슷하거나(dev) 낮지만(train), 질의마다 이기는 팔이 달라 합치면 오른다. 원형을 남기는 M-mixed 는 M 보다 0.042 낮다. 주된 요인은 의문문 질의의 `인가`·`인가요` 같은 활용형 원형으로 보인다. 이 원형이 질의 단어가 되어 높은 idf 를 받는다. Lucene + Nori `mixed` 도 원형을 따로 채점하므로(그래프 질의의 독립 `TermQuery`) mixed 방식의 성질로 읽는다. 비용은 색인 3.4배, 한 스레드에서 차례로 돌린 p95 1.7배다. 볼트 질의에서의 판정은 평가셋을 판정한 뒤에 한다. [results/w3-analyzers.md](results/w3-analyzers.md) 에 있다.
+- **두 분석기의 순위를 합치면 M 단독을 넘는다.** RRF(G, M) − M 은 dev nDCG@10 Δ +0.0635(95% CI [+0.0390, +0.0886]), train +0.0240 으로 승격 규칙을 넘는다. G 단독은 M 과 비슷하거나(dev) 낮지만(train), 질의마다 이기는 팔이 달라 합치면 오른다. 원형을 남기는 M-mixed 는 M 보다 0.042 낮다. 주된 요인은 의문문 질의의 `인가`·`인가요` 같은 활용형 원형으로 보인다. 이 원형이 질의 단어가 되어 높은 idf 를 받는다. Lucene + Nori `mixed` 도 원형을 따로 채점하므로(그래프 질의의 독립 `TermQuery`) mixed 방식의 성질로 읽는다. 비용은 색인 3.4배, 한 스레드에서 차례로 돌린 p95 1.7배다. 노트 잠금셋에서는 M-mixed 가 M 과 갈리지 않았다(위). [results/w3-analyzers.md](results/w3-analyzers.md) 에 있다.
 - 측정 환경: 4 vCPU ARM64(W3 는 8 vCPU), 질의는 단일 스레드, warm cache 에서 쟀다. G·M-mixed·RRF 행과 M 행 괄호 안의 지연은 W3 측정이다. 장비가 다른 값끼리 견주지 않는다. RRF 지연은 두 팔을 차례로 돈 합 + 합치기다. 수치·해석·재현 절차는 [results/w1-miracl-baselines.md](results/w1-miracl-baselines.md) 에 있다.
 
 ## 빠른 시작
@@ -92,9 +93,10 @@ $B/hapax status --corpus notes                        # arm 마다 색인 유무
 ```
 
 - hit 마다 절대 경로, 줄 범위, 헤딩 경로, 320자 이하 snippet 이 붙는다. 에이전트는 그 줄만 열어 보면 된다.
-- 기본값은 ws 분석, BM25 (k1 0.9, b 0.4), k 20, `--refresh auto` 다. `--refresh never` 는 옛 색인으로 답하고 낡은 정도(추가·변경·삭제 수)를 응답에 싣는다.
+- 기본값은 m-mixed 분석(형태소 + 복합어·활용형 원형), BM25 (k1 0.9, b 0.4), k 20, `--refresh auto` 다. `--arm ws`·`--arm m` 으로 바꿀 수 있다. `--refresh never` 는 옛 색인으로 답하고 낡은 정도(추가·변경·삭제 수)를 응답에 싣는다.
 - hit 마다 원본 파일의 sha256 을 색인 때와 견줘, 색인 뒤 바뀐 파일이면 `"stale": true` 를 단다.
-- 노트 말뭉치 셋(178–8,170 파일)에서 질의마다 새 프로세스로 띄운 1회 왕복 p95 는 ws 14–117 ms, M 130–554 ms 다(말뭉치가 그대로이고 페이지 캐시가 데워진 상태). 파일 내용이 바뀐 뒤 첫 질의는 바뀐 파일만 분석해 이전 색인과 병합하므로, 가장 큰 말뭉치에서 파일 100개까지 고쳐도 0.7 s 안이다(전체 재색인은 ws 4.1 s). 내용 없이 크기·mtime 만 바뀌면 재색인하지 않는다. M 은 바이너리의 페이지 캐시가 비어 있으면 사전 적재가 약 0.6 s 늘어난다. 수치는 [results/w2-cli.md](results/w2-cli.md) 에 있다.
+- 노트 말뭉치 셋(184–8,188 파일)에서 질의마다 새 프로세스로 띄운 1회 왕복 p95 는 기본값 m-mixed 136–816 ms, ws 15–120 ms 다(말뭉치가 그대로이고 페이지 캐시가 데워진 상태). 가장 큰 말뭉치의 m-mixed 는 리뷰 재측정에서 841–896 ms 라 1 s 까지 여유가 0.1–0.2 s 뿐이다.
+- 파일 내용이 바뀐 뒤 첫 질의는 바뀐 파일만 분석해 이전 색인과 병합하고(가장 큰 말뭉치에서 전체 재색인은 기본 8 스레드로 8.1–8.9 s), 이어 hit 파일의 줄을 다시 분석해 snippet 을 만든다. **m-mixed 는 이 첫 질의가 질의에 따라 1 s 를 넘는다.** 가장 큰 말뭉치에서 파일 하나를 고친 뒤 노트 파일럿 질의 20개 × 3바퀴로 재면 p50 0.71 s, p95 1.11 s 이고 60회 가운데 7회가 1 s 를 넘었다(같은 측정의 ws 는 p95 0.65 s). snippet 이 가벼운 질의 하나(`hapax`)로 재면 p50 0.48 s, 최댓값 0.53 s 였다. ws·M 은 그 질의로 파일 100개까지 고쳐도 0.7 s 안이었다. 내용 없이 크기·mtime 만 바뀌면 재색인하지 않는다. M·M-mixed 는 바이너리의 페이지 캐시가 비어 있으면 사전 적재가 약 0.6–0.7 s 늘어 첫 질의가 1초 근처이거나 넘는다(m-mixed 는 가장 큰 말뭉치에서 1.05–1.08 s). 수치는 [results/w2-cli.md](results/w2-cli.md) 와 [results/w3-vault-lock.md](results/w3-vault-lock.md#cli-비용) 에 있다.
 - 응답 형식·신선도 규칙·snippet 고르는 법·캐시 배치는 [crates/hapax-cli/README.md](crates/hapax-cli/README.md) 에 있다.
 
 ## MCP: `hapax mcp`
@@ -102,8 +104,10 @@ $B/hapax status --corpus notes                        # arm 마다 색인 유무
 같은 검색을 MCP 도구 하나(`search`)로 낸다. 본실험 B 조건의 도구다(A 의 Read·Grep·Glob + `search`).
 
 ```sh
-claude mcp add hapax -- /path/to/hapax mcp --corpus notes
+claude mcp add-json hapax '{"type":"stdio","command":"/path/to/hapax","args":["mcp","--corpus","notes"],"alwaysLoad":true}'
 ```
+
+서버 설정의 `"alwaysLoad": true` 는 Claude Code 가 시작할 때 이 서버의 연결을 기다리게 한다(5초 상한, Claude Code 문서 기준이고 직접 재지 않았다). `claude mcp add` 에는 이 선택지가 없다.
 
 도구 설명 원문: "이 노트 폴더를 색인한 BM25 검색이다. 상위 k 개 hit 의 점수, 파일 경로, 줄 범위, 헤딩 경로, snippet 을 낸다."
 
@@ -155,7 +159,7 @@ flowchart LR
 | 경로 | 내용 |
 |---|---|
 | [`crates/hapax-eval`](crates/hapax-eval) | 평가기: TREC qrels·run, nDCG·Recall·MRR, paired bootstrap·randomization test·Holm, 승격 판정 |
-| [`crates/hapax-core`](crates/hapax-core) | 엔진: 분석(ws·M), 단일 파일 역색인(fst 사전·VByte 포스팅·위치), TAAT BM25, 대조용 oracle, 노트 말뭉치 읽기(`corpus`) |
+| [`crates/hapax-core`](crates/hapax-core) | 엔진: 분석(ws·M·G·M-mixed), 단일 파일 역색인(fst 사전·VByte 포스팅·위치), TAAT BM25, 대조용 oracle, 노트 말뭉치 읽기(`corpus`) |
 | [`crates/hapax-cli`](crates/hapax-cli) | 검색 CLI `hapax`: 이름으로 고른 말뭉치를 신선도 확인 뒤 검색, hit 마다 경로·줄 범위·헤딩·snippet. `hapax mcp` 는 같은 검색을 MCP 도구로 낸다 |
 | [`crates/hapax-bench`](crates/hapax-bench) | 벤치: MIRACL-ko 받기·검증, tantivy BM25 베이스라인(ws·M), hapax 엔진 색인·검색·oracle 대조, CLI 지연 측정 |
 | [`datasets/`](datasets) | 공개 데이터 매니페스트(URL·크기·sha256). 데이터 자체는 저장소에 넣지 않는다 |

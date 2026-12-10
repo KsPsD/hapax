@@ -31,7 +31,7 @@ use crate::miracl::{self, Split};
 use crate::notes;
 
 /// hapax 엔진의 팔. `hapax_core::analysis::Arm` 은 명령행에 ws·m 만 내놓으므로(G·M-mixed 는 비교 팔), 엔진
-/// 명령(`core-*`·`notes-core-*`)은 이 값을 받는다.
+/// 명령(`core-*`·`notes-core-*`)은 이 값을 받는다. `hapax` CLI 의 팔(ws·m·m-mixed)은 `hapax_cli::arm::CliArm` 이다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum EngineArm {
     Ws,

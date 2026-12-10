@@ -324,10 +324,10 @@ pub fn make(text: &str, title: &str, analyzer: &Analyzer, terms: &Terms) -> Resu
     })
 }
 
-/// 긴 줄에서 질의 단어가 처음 나오는 조각의 바이트 범위. ws 는 토큰 경계(영숫자가 아닌 글자)로, M 은 공백으로
-/// 자른 조각을 하나씩 분석한다(M 은 문맥 없이 분석하므로 근사다). 찾지 못하면 `None`.
+/// 긴 줄에서 질의 단어가 처음 나오는 조각의 바이트 범위. ws 는 토큰 경계(영숫자가 아닌 글자)로, M·M-mixed 는
+/// 공백으로 자른 조각을 그 arm 의 분석기로 하나씩 분석한다(문맥 없이 분석하므로 근사다). 찾지 못하면 `None`.
 fn first_match(analyzer: &Analyzer, terms: &Terms, line: &str) -> Result<Option<(usize, usize)>> {
-    // G·M-mixed 는 CLI 에 열려 있지 않다(W4). 열면 G 는 ws 처럼, M-mixed 는 M 처럼 자른다.
+    // G 는 CLI 에 열려 있지 않다. 열면 ws 처럼 자른다.
     let boundary: fn(char) -> bool = match analyzer.arm() {
         Arm::Ws | Arm::G => |c| !c.is_alphanumeric(),
         Arm::M | Arm::MMixed => char::is_whitespace,

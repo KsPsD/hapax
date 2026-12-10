@@ -9,7 +9,7 @@ use hapax_core::search::Bm25;
 use crate::output::Response;
 use crate::paths::Corpus;
 use crate::query;
-use crate::store::{self, BuildReport, Refresh, RefreshKind};
+use crate::store::{self, ArmOrigin, BuildReport, Refresh, RefreshKind};
 use crate::timing::Timings;
 
 #[derive(Debug, Clone, Copy)]
@@ -17,6 +17,8 @@ pub struct Options {
     pub k: usize,
     pub params: Bm25,
     pub refresh: Refresh,
+    /// arm 을 어떻게 받았나(`never` 오류의 안내 문구).
+    pub origin: ArmOrigin,
     pub threads: usize,
     pub explain: bool,
 }
@@ -40,13 +42,16 @@ pub fn search(
         k,
         params,
         refresh,
+        origin,
         threads,
         explain,
     } = options;
     let arm = analyzer.arm();
     // 잘못된 질의가 재색인을 일으키지 않게 신선도 확인보다 먼저 검사한다.
     query::terms(analyzer, query)?;
-    let prepared = store::prepare(corpus, analyzer, analysis, refresh, threads, timings)?;
+    let prepared = store::prepare(
+        corpus, analyzer, analysis, refresh, origin, threads, timings,
+    )?;
     if let Some((before, report)) = &prepared.refreshed {
         let how = match report.refresh_kind {
             RefreshKind::Merge => format!("병합, 분석 {}", report.analyzed),

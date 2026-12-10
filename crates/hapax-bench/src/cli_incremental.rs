@@ -12,7 +12,9 @@
 //! 1. 사본을 편집한다(파일 수정은 끝에 낱말 몇 개를 더한다, 추가는 색인된 파일 하나의 내용에 한 줄을 더해 새 경로로
 //!    쓴다, 삭제는 색인된 파일 하나를 지운다).
 //! 2. arm 마다 `hapax search <질의> --json --timings`(auto)를 새 프로세스로 띄워 벽시계·최대 RSS·단계 시간·
-//!    재색인 보고서(걷기·읽기·열기·분석·병합·쓰기)를 잰다.
+//!    재색인 보고서(걷기·읽기·열기·분석·병합·쓰기)를 잰다. 질의는 `queries` 의 `trial` 번째(질의 수로 나눈 나머지)다.
+//!    질의가 하나면 모든 회차가 같은 질의다. 왕복에는 그 질의의 snippet(hit 파일 줄 재분석)이 들어가므로 질의 하나로
+//!    잰 값은 그 질의의 값이다.
 //! 3. 그 색인 파일의 sha256 과 manifest(만든 시각 뺌)를 남기고 `hapax index --full` 로 다시 만든 것과 견준다(그
 //!    전체 재색인의 벽시계도 남긴다 — 같은 상태에서 병합과 전체를 견주는 값이다).
 //!    병합 결과가 전체 재색인과 바이트로 같아야 한다(I1). 다음 편집은 이 전체 재색인 위에서 시작한다(바이트가 같으므로
@@ -21,7 +23,7 @@
 //! 끝으로 파일 하나를 고친 뒤 `hapax index`(내용 기준 병합)와 `hapax index --full` 의 최대 RSS·벽시계를 `rss_runs`
 //! 번 잰다.
 //!
-//! 출력은 집계 수치만이다. 경로·글·질의는 내지 않는다.
+//! 출력은 집계 수치만이다. 경로·글·질의는 내지 않는다. 표본 원자료(qid·시간)는 `raw` 에만 쓴다.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -86,7 +88,10 @@ pub struct Options<'a> {
     pub edits: Vec<Edit>,
     pub trials: usize,
     pub rss_runs: usize,
-    pub query: &'a str,
+    /// (qid, 질의). 회차 t 는 `queries[t % len]` 을 쓴다
+    pub queries: Vec<(String, String)>,
+    /// 표본 원자료 JSONL(비공개 위치)
+    pub raw: Option<&'a Path>,
     pub seed: u64,
 }
 
@@ -299,6 +304,8 @@ pub struct Sample {
     pub edit: String,
     pub arm: String,
     pub trial: usize,
+    /// 이 회차의 질의 qid
+    pub qid: String,
     pub wall_ms: f64,
     pub max_rss_mb: f64,
     /// 같은 상태에서 `hapax index --full` 프로세스의 벽시계(병합과 견줄 값)
@@ -348,6 +355,8 @@ pub struct Rss {
 #[derive(Debug, Serialize)]
 pub struct Summary {
     pub corpus_files: usize,
+    /// 돌려 쓴 질의 수
+    pub queries: usize,
     pub groups: Vec<Group>,
     pub rss: Vec<Rss>,
 }
@@ -405,13 +414,23 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
     // bench 가 읽는 캐시가 `hapax` 가 실제로 쓰는 캐시와 다르면 병합·`--full` 바이트 비교가 늘 "같음"이 된다.
     check_cache(&Corpus::load(options.corpus)?.dir, &options.cache)?;
     ensure!(!options.arms.is_empty() && options.trials > 0, "arm·trials");
+    ensure!(!options.queries.is_empty(), "질의가 없다");
+    let mut raw_out = match options.raw {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            Some(std::io::BufWriter::new(fs::File::create(path)?))
+        }
+        None => None,
+    };
     let mut rng = Rng(options.seed);
-    let search = |arm: &str| -> Result<Run> {
+    let search = |arm: &str, query: &str| -> Result<Run> {
         spawn(
             options.bin,
             &[
                 "search",
-                options.query,
+                query,
                 "--corpus",
                 options.corpus,
                 "--arm",
@@ -429,10 +448,11 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         }
         spawn(options.bin, &args, "hapax index")
     };
-    // 최신으로 만들고 페이지 캐시를 데운다.
+    // 최신으로 만들고 페이지 캐시를 데운다(질의마다 한 번, 첫 질의는 끝에 한 번 더).
     for &arm in &options.arms {
-        search(arm)?;
-        search(arm)?;
+        for (_, query) in options.queries.iter().chain(options.queries.first()) {
+            search(arm, query)?;
+        }
     }
     let mut samples = Vec::new();
     for &edit in &options.edits {
@@ -440,8 +460,9 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             let files = indexed(&options.cache, options.arms[0], root)?;
             let tag = format!("q{}t{trial}", edit.name().replace('-', ""));
             apply(root, &files, edit, &tag, &mut rng)?;
+            let (qid, query) = &options.queries[trial % options.queries.len()];
             for &arm in &options.arms {
-                let run = search(arm)?;
+                let run = search(arm, query)?;
                 let response: Value = serde_json::from_slice(&run.stdout)?;
                 let (mut stages, analyzed) = timings(&run.stderr)?;
                 let merged = sha256_file(&index_path(&options.cache, arm))?;
@@ -460,10 +481,11 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                 );
                 let full = sha256_file(&index_path(&options.cache, arm))?;
                 let full_manifest = manifest_without_time(&options.cache, arm)?;
-                samples.push(Sample {
+                let sample = Sample {
                     edit: edit.name(),
                     arm: arm.to_owned(),
                     trial,
+                    qid: qid.clone(),
                     wall_ms: run.wall_ms,
                     max_rss_mb: run.max_rss_mb,
                     full_wall_ms: full_run.wall_ms,
@@ -472,7 +494,12 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                     analyzed,
                     same_index: merged == full,
                     same_manifest: merged_manifest == full_manifest,
-                });
+                };
+                if let Some(raw) = raw_out.as_mut() {
+                    serde_json::to_writer(&mut *raw, &sample)?;
+                    raw.write_all(b"\n")?;
+                }
+                samples.push(sample);
                 eprintln!(
                     "{} {arm} #{trial}: {:.0} ms · {} · 같음 {}",
                     edit.name(),
@@ -482,6 +509,10 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                 );
             }
         }
+    }
+
+    if let Some(raw) = raw_out {
+        raw.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     }
 
     let mut rss = Vec::new();
@@ -556,6 +587,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
     }
     Ok(Summary {
         corpus_files: indexed(&options.cache, options.arms[0], root)?.len(),
+        queries: options.queries.len(),
         groups,
         rss,
     })
@@ -735,7 +767,8 @@ mod tests {
             edits: vec![Edit::Delete],
             trials: 1,
             rss_runs: 0,
-            query: "q",
+            queries: vec![("q".to_owned(), "q".to_owned())],
+            raw: None,
             seed: 1,
         };
         let error = run(&options).unwrap_err();

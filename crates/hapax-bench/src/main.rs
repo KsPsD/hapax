@@ -17,7 +17,8 @@
 //! hapax-bench core-fuse --run g.run --run m.run --out rrf.run         # RRF(팔별 top-100, k 60)
 //! ```
 //!
-//! 엔진 명령의 `--arm` 은 ws·m·g·m-mixed 다(g·m-mixed 는 W3 비교 팔이라 tantivy 기준선·`hapax` CLI 에는 없다).
+//! 엔진 명령의 `--arm` 은 ws·m·g·m-mixed 다(g·m-mixed 는 W3 비교 팔이라 tantivy 기준선에는 없다). `hapax` CLI 와
+//! `cli-latency`·`cli-incremental` 은 ws·m·m-mixed 다(`hapax_cli::arm::CliArm`).
 //!
 //! 비공개 노트 말뭉치 평가(출력은 모두 비공개 — `data/private/` 아래나 저장소 밖에만 쓴다):
 //!
@@ -53,6 +54,9 @@
 //! # notes-copy 설정의 root 가 그 사본이어야 한다
 //! realpath /tmp/notes-copy > /tmp/notes-copy/.hapax-incr-copy
 //! hapax-bench cli-incremental --bin target/release/hapax --corpus notes-copy --root /tmp/notes-copy
+//! # 질의 하나(기본값 hapax) 대신 질의 목록을 회차마다 돌려 쓴다(snippet 비용은 질의를 따른다)
+//! hapax-bench cli-incremental --bin target/release/hapax --corpus notes-copy --root /tmp/notes-copy \
+//!   --arm m-mixed --edit modify-1 --trials 60 --topics topics.tsv --raw ~/.cache/hapax/incr.jsonl
 //! ```
 
 mod ab;
@@ -82,6 +86,7 @@ use clap::{Parser, Subcommand};
 use hapax_eval::trec::{Run, write_ranking};
 
 use baseline::{Arm, Morph};
+use hapax_cli::arm::CliArm;
 use miracl::Split;
 
 #[derive(Parser)]
@@ -428,7 +433,7 @@ enum Command {
         #[arg(long)]
         corpus: String,
         #[arg(long, value_enum)]
-        arm: Arm,
+        arm: CliArm,
         /// 질의 TSV(qid \t 질의)
         #[arg(long)]
         topics: PathBuf,
@@ -463,8 +468,8 @@ enum Command {
         #[arg(long)]
         root: PathBuf,
         /// 잴 arm(여러 번)
-        #[arg(long = "arm", value_enum, default_values_t = [Arm::Ws, Arm::M])]
-        arms: Vec<Arm>,
+        #[arg(long = "arm", value_enum, default_values_t = [CliArm::Ws, CliArm::M, CliArm::MMixed])]
+        arms: Vec<CliArm>,
         /// 편집 종류(여러 번): modify-<n>·add·delete
         #[arg(long = "edit", default_values_t = ["modify-1".to_owned(), "add".to_owned(),
               "delete".to_owned(), "modify-10".to_owned(), "modify-100".to_owned()])]
@@ -475,9 +480,15 @@ enum Command {
         /// 파일 하나를 고친 뒤 `hapax index`(병합)·`--full` 의 최대 RSS 를 재는 횟수(arm 마다)
         #[arg(long, default_value_t = 2)]
         rss_runs: usize,
-        /// 검색 질의(결과에는 쓰지 않는다)
+        /// 검색 질의(결과에는 쓰지 않는다). `--topics` 가 없을 때 모든 회차가 이 질의 하나를 쓴다
         #[arg(long, default_value = "hapax")]
         query: String,
+        /// 질의 TSV(qid, 질의). 주면 `--query` 대신 회차 t 가 t 번째 질의(질의 수로 나눈 나머지)를 쓴다
+        #[arg(long, conflicts_with = "query")]
+        topics: Option<PathBuf>,
+        /// 표본 원자료 JSONL(비공개 위치). 질의 글은 쓰지 않고 qid 만 쓴다
+        #[arg(long)]
+        raw: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         seed: u64,
     },
@@ -1413,8 +1424,14 @@ fn main() -> Result<()> {
             trials,
             rss_runs,
             query,
+            topics,
+            raw,
             seed,
         } => {
+            let queries = match &topics {
+                Some(path) => pool::read_unique_pairs(path)?,
+                None => vec![("q".to_owned(), query)],
+            };
             let options = cli_incremental::Options {
                 bin: &bin,
                 corpus: &corpus,
@@ -1427,7 +1444,8 @@ fn main() -> Result<()> {
                     .collect::<Result<_>>()?,
                 trials,
                 rss_runs,
-                query: &query,
+                queries,
+                raw: raw.as_deref(),
                 seed,
             };
             let summary = cli_incremental::run(&options)?;
@@ -1611,6 +1629,46 @@ mod tests {
         let (text, tokens, empty) = analyze_topics(&m, &topics).unwrap();
         assert_eq!(text, "q1\t형태 소 분석 기 검색 돕\nq2\t\n");
         assert_eq!((tokens, empty), (6, 1));
+    }
+
+    /// `cli-incremental` 의 기본 arm 은 CLI 의 셋(기본값 m-mixed 포함)이다. `--topics` 는 `--query` 와 함께 쓸 수
+    /// 없고, 없으면 질의 하나(`hapax`)다.
+    #[test]
+    fn cli_incremental_defaults_to_all_cli_arms_and_takes_topics() {
+        let base = [
+            "hapax-bench",
+            "cli-incremental",
+            "--bin",
+            "h",
+            "--corpus",
+            "c",
+            "--root",
+            "r",
+        ];
+        let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra));
+        let Command::CliIncremental {
+            arms,
+            query,
+            topics,
+            raw,
+            ..
+        } = parse(&[]).unwrap().command
+        else {
+            panic!("cli-incremental 가 아니다");
+        };
+        assert_eq!(arms, [CliArm::Ws, CliArm::M, CliArm::MMixed]);
+        assert!(arms.contains(&CliArm::DEFAULT));
+        assert_eq!((query.as_str(), topics, raw), ("hapax", None, None));
+        let Command::CliIncremental { topics, raw, .. } =
+            parse(&["--topics", "t.tsv", "--raw", "o.jsonl"])
+                .unwrap()
+                .command
+        else {
+            panic!("cli-incremental 가 아니다");
+        };
+        assert_eq!(topics, Some(PathBuf::from("t.tsv")));
+        assert_eq!(raw, Some(PathBuf::from("o.jsonl")));
+        assert!(parse(&["--topics", "t.tsv", "--query", "x"]).is_err());
     }
 
     /// 엔진 팔 넷을 명령행에서 받고(core `Arm` 은 g·m-mixed 를 명령행에서 숨긴다), m-mixed 는 사전이 분해하는

@@ -79,8 +79,9 @@ pub const NORI_PUNCT_CATEGORIES: [Gc; 16] = [
 
 /// 분석기 arm.
 ///
-/// `G`·`MMixed` 는 비교 팔이라 명령행 값(`clap`)에는 내놓지 않는다. 쓰는 도구가 따로 연다(`hapax-bench` 의
-/// `core-*`·`notes-core-*`). 기본값과 CLI 노출은 W4 에서 정한다.
+/// `G`·`MMixed` 는 비교 팔이라 명령행 값(`clap`)에는 내놓지 않는다(tantivy 기준선 명령이 이 값을 받는다). 쓰는
+/// 도구가 따로 연다: `hapax-bench` 의 `core-*`·`notes-core-*` 는 넷 다, `hapax` CLI 는 ws·m·m-mixed 를
+/// (`hapax_cli::arm::CliArm`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum Arm {
