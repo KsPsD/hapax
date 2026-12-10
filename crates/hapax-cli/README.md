@@ -1,6 +1,6 @@
 # hapax-cli
 
-에이전트가 셸에서 부르는 검색 CLI `hapax` 다. 데몬 없이 바이너리 하나와 말뭉치별 색인 파일로 돈다. 엔진은 [`hapax-core`](../hapax-core) 이고 tantivy 에 기대지 않는다.
+에이전트가 셸에서 부르는 검색 CLI `hapax` 다. MCP 도구로도 낸다([MCP 서버](#mcp-서버-hapax-mcp)). 데몬 없이 바이너리 하나와 말뭉치별 색인 파일로 돈다. 엔진은 [`hapax-core`](../hapax-core) 이고 tantivy 에 기대지 않는다.
 
 첫 소비자(에이전트)의 요구에 맞췄다.
 
@@ -16,6 +16,7 @@
 hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
 hapax index  --corpus <이름> [--arm ws|m] [--threads N] [--full] [--json]   # 무조건 다시 색인: 모든 파일을 읽어 내용이 바뀐 문서만 분석(--full: 모두 분석)
 hapax status --corpus <이름> [--json]                              # arm 마다 색인 유무·문서 수·낡은 정도·색인 시각·쓸 수 없는 까닭
+hapax mcp    --corpus <이름> [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never]   # stdio MCP 서버
 ```
 
 | 인자 | 기본값 | 뜻 |
@@ -33,6 +34,49 @@ hapax status --corpus <이름> [--json]                              # arm 마�
 - **(0.9, 0.4)**: MIRACL-ko 에서 두 arm 모두 (1.2, 0.75)보다 유의하게 나았다([results/w2-engine-core.md](../../results/w2-engine-core.md)).
 
 종료 코드: 성공 0, 오류 1(메시지는 stderr), 인자 오류 2. 오류일 때 stdout 은 비어 있다(`--json` 이어도 JSON 을 내지 않는다).
+
+## MCP 서버 (`hapax mcp`)
+
+검색을 MCP 도구 하나(`search`)로 낸다. 셸을 열지 않고 검색만 에이전트에게 줄 때 쓴다. 본실험 B 조건의 도구가 이것이다: A(Read·Grep·Glob) + `search` 하나.
+
+Claude Code 에 등록한다.
+
+```sh
+claude mcp add hapax -- /path/to/hapax mcp --corpus notes
+```
+
+또는 설정 파일을 만들어 `claude --mcp-config /path/to/mcp.json` 으로 넘긴다. Claude Code 에서 도구 이름은 `mcp__hapax__search` 다.
+
+```json
+{
+  "mcpServers": {
+    "hapax": {
+      "command": "/path/to/hapax",
+      "args": ["mcp", "--corpus", "notes"],
+      "env": {"HAPAX_CONFIG_DIR": "/path/to/config", "HAPAX_CACHE": "/path/to/cache"}
+    }
+  }
+}
+```
+
+`env` 는 설정·캐시를 기본 위치에 두지 않을 때만 필요하다.
+
+- `--corpus`·`--arm`·`--k1`·`--b`·`--refresh` 는 `hapax search` 와 같은 뜻이고 서버를 띄울 때 정한다. 에이전트는 바꿀 수 없다. 재색인 분석 스레드 수는 `search` 의 기본값이다.
+- 없는 말뭉치나 범위 밖 `--k1`·`--b` 는 띄울 때 오류로 끝난다(종료 1).
+
+도구 설명은 다음 글 그대로다.
+
+| 곳 | 원문 |
+|---|---|
+| 도구 `search` | 이 노트 폴더를 색인한 BM25 검색이다. 상위 k 개 hit 의 점수, 파일 경로, 줄 범위, 헤딩 경로, snippet 을 낸다. |
+| 인자 `query` (문자열, 필수) | 검색할 말 |
+| 인자 `k` (정수, 선택) | 받을 hit 수(1–50, 기본 20) |
+
+- 결과 글은 같은 선택지의 `hapax search` 사람용 출력과 바이트까지 같다(제어·서식 문자 가리기, 비밀 줄, `--refresh never` 의 경고 줄 포함). `--json`·`--explain` 꼴은 없다.
+- 호출마다 말뭉치 설정을 다시 읽고 [신선도](#신선도) 규칙을 `search` 와 같은 코드로 건다. 재색인·stale 안내는 stderr 에 쓰고 stdout 에는 프로토콜만 쓴다.
+- 검색 실패(빈 질의, 잘못된 인자, 범위 밖 `k`, 설정·색인 오류)는 `isError: true` 인 도구 결과이고 글에 이유가 있다. 서버는 계속 돈다. 없는 도구는 JSON-RPC 오류 `-32602`, 모르는 메서드는 `-32601` 이다.
+- 프로토콜 판은 2025-11-25·2025-06-18 이다. `initialize`·`ping`·`tools/list`·`tools/call` 을 구현하고 알림은 받기만 한다. stdin 이 끝나면 종료 0 이다.
+- 요청은 받은 순서로 하나씩 처리한다. 긴 재색인 동안에는 `ping` 에도 답하지 않고, `notifications/cancelled` 로 멈출 수 없다.
 
 ## 말뭉치 설정
 

@@ -1,4 +1,4 @@
-//! 검색 요청 한 번: 질의 검사 → 신선도 확인·재색인 → 검색 → 응답. `hapax search` 가 부른다.
+//! 검색 요청 한 번: 질의 검사 → 신선도 확인·재색인 → 검색 → 응답. `hapax search` 와 `hapax mcp` 가 같이 부른다.
 //! 안내(재색인·touch·stale)는 stderr 에 쓰고 stdout 은 건드리지 않는다.
 
 use anyhow::Result;

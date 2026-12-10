@@ -1,9 +1,10 @@
-//! `hapax` — 에이전트가 셸에서 부르는 검색 CLI.
+//! `hapax` — 에이전트가 셸에서 부르는 검색 CLI 와 MCP 서버.
 //!
 //! ```sh
 //! hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
 //! hapax index  --corpus <이름> [--arm ws|m] [--full] [--json]
 //! hapax status --corpus <이름> [--json]
+//! hapax mcp    --corpus <이름> [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never]
 //! ```
 
 use std::io::Write;
@@ -12,6 +13,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use hapax_cli::manifest::scan;
+use hapax_cli::mcp;
 use hapax_cli::paths::Corpus;
 use hapax_cli::query::{DEFAULT_K, MAX_K};
 use hapax_cli::run as request;
@@ -31,7 +33,7 @@ struct Cli {
     command: Command,
 }
 
-/// 어디를 어떻게 찾는가.
+/// 어디를 어떻게 찾는가. `search` 와 `mcp` 가 같은 선택지를 받는다.
 #[derive(Args)]
 struct Retrieval {
     /// 말뭉치 이름(`<설정 폴더>/corpora/<이름>.json`)
@@ -98,6 +100,11 @@ enum Command {
         corpus: String,
         #[arg(long)]
         json: bool,
+    },
+    /// 검색 도구 하나(`search`)를 내는 stdio MCP 서버. stdin 이 끝나면 끝난다.
+    Mcp {
+        #[command(flatten)]
+        retrieval: Retrieval,
     },
 }
 
@@ -254,6 +261,21 @@ fn run() -> Result<()> {
                     println!("  {}: {state}{detail}", s.arm);
                 }
             }
+        }
+        Command::Mcp { retrieval } => {
+            let params = Bm25::new(retrieval.k1, retrieval.b)?;
+            // 없는 말뭉치는 첫 호출이 아니라 띄울 때 알린다. 설정은 호출마다 다시 읽는다.
+            Corpus::load(&retrieval.corpus)?;
+            let (analyzer, analysis) = analyzer(retrieval.arm)?;
+            let server = mcp::Server {
+                corpus: retrieval.corpus,
+                analyzer,
+                analysis,
+                params,
+                refresh: retrieval.refresh,
+                threads: store::default_threads(),
+            };
+            server.serve(std::io::stdin().lock(), std::io::stdout().lock())?;
         }
     }
     Ok(())

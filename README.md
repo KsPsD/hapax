@@ -10,7 +10,7 @@
 
 <sub><i>hapax legomenon</i> — 말뭉치에 딱 한 번 나오는 단어. 드문 단어일수록 정보량이 크다(IDF 의 직관).</sub>
 
-[결과](#결과) · [빠른 시작](#빠른-시작) · [CLI](#cli-hapax-search) · [평가 방법](#평가-방법) · [구성](#구성) · [로드맵](#로드맵) · [개발](#개발) · [License](#license)
+[결과](#결과) · [빠른 시작](#빠른-시작) · [CLI](#cli-hapax-search) · [MCP](#mcp-hapax-mcp) · [평가 방법](#평가-방법) · [구성](#구성) · [로드맵](#로드맵) · [개발](#개발) · [License](#license)
 
 </div>
 
@@ -97,6 +97,18 @@ $B/hapax status --corpus notes                        # arm 마다 색인 유무
 - 노트 말뭉치 셋(178–8,170 파일)에서 질의마다 새 프로세스로 띄운 1회 왕복 p95 는 ws 14–117 ms, M 130–554 ms 다(말뭉치가 그대로이고 페이지 캐시가 데워진 상태). 파일 내용이 바뀐 뒤 첫 질의는 바뀐 파일만 분석해 이전 색인과 병합하므로, 가장 큰 말뭉치에서 파일 100개까지 고쳐도 0.7 s 안이다(전체 재색인은 ws 4.1 s). 내용 없이 크기·mtime 만 바뀌면 재색인하지 않는다. M 은 바이너리의 페이지 캐시가 비어 있으면 사전 적재가 약 0.6 s 늘어난다. 수치는 [results/w2-cli.md](results/w2-cli.md) 에 있다.
 - 응답 형식·신선도 규칙·snippet 고르는 법·캐시 배치는 [crates/hapax-cli/README.md](crates/hapax-cli/README.md) 에 있다.
 
+## MCP: `hapax mcp`
+
+같은 검색을 MCP 도구 하나(`search`)로 낸다. 본실험 B 조건의 도구다(A 의 Read·Grep·Glob + `search`).
+
+```sh
+claude mcp add hapax -- /path/to/hapax mcp --corpus notes
+```
+
+도구 설명 원문: "이 노트 폴더를 색인한 BM25 검색이다. 상위 k 개 hit 의 점수, 파일 경로, 줄 범위, 헤딩 경로, snippet 을 낸다."
+
+결과 글은 `hapax search` 의 사람용 출력 그대로다. 인자·`--mcp-config` 예·오류 처리는 [crates/hapax-cli/README.md](crates/hapax-cli/README.md#mcp-서버-hapax-mcp) 에 있다.
+
 ## 평가 방법
 
 |  | 공개 평가 | 비공개 평가 |
@@ -144,7 +156,7 @@ flowchart LR
 |---|---|
 | [`crates/hapax-eval`](crates/hapax-eval) | 평가기: TREC qrels·run, nDCG·Recall·MRR, paired bootstrap·randomization test·Holm, 승격 판정 |
 | [`crates/hapax-core`](crates/hapax-core) | 엔진: 분석(ws·M), 단일 파일 역색인(fst 사전·VByte 포스팅·위치), TAAT BM25, 대조용 oracle, 노트 말뭉치 읽기(`corpus`) |
-| [`crates/hapax-cli`](crates/hapax-cli) | 검색 CLI `hapax`: 이름으로 고른 말뭉치를 신선도 확인 뒤 검색, hit 마다 경로·줄 범위·헤딩·snippet |
+| [`crates/hapax-cli`](crates/hapax-cli) | 검색 CLI `hapax`: 이름으로 고른 말뭉치를 신선도 확인 뒤 검색, hit 마다 경로·줄 범위·헤딩·snippet. `hapax mcp` 는 같은 검색을 MCP 도구로 낸다 |
 | [`crates/hapax-bench`](crates/hapax-bench) | 벤치: MIRACL-ko 받기·검증, tantivy BM25 베이스라인(ws·M), hapax 엔진 색인·검색·oracle 대조, CLI 지연 측정 |
 | [`datasets/`](datasets) | 공개 데이터 매니페스트(URL·크기·sha256). 데이터 자체는 저장소에 넣지 않는다 |
 | [`results/`](results) | 측정 기록: 수치, 해석, 재현 절차 |

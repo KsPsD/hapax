@@ -8,10 +8,12 @@
 //! - [`snippet`]: snippet 창과 헤딩 경로.
 //! - [`secret`]: 출력 쪽 비밀 줄 판정(줄 문맥 포함). snippet·헤딩 경로·색인 글에 같이 쓴다.
 //! - [`output`]: 한 줄 JSON(64 KiB 상한)과 사람용 출력.
-//! - [`run`]: 검색 요청 한 번(신선도 확인·재색인·검색·응답). `hapax search` 가 부른다.
+//! - [`run`]: 검색 요청 한 번(신선도 확인·재색인·검색·응답). CLI 와 MCP 서버가 같이 부른다.
+//! - [`mcp`]: 검색 도구 하나를 내는 stdio MCP 서버.
 
 pub mod guard;
 pub mod manifest;
+pub mod mcp;
 pub mod output;
 pub mod paths;
 pub mod query;
