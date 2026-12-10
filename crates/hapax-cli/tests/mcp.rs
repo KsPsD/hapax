@@ -320,13 +320,24 @@ fn tool_text_is_the_search_stdout_byte_for_byte() {
 fn launch_options_mean_what_they_mean_for_search() {
     let f = Fixture::new();
     f.corpus();
-    let options = ["--arm", "m", "--k1", "1.2", "--b", "0.75"];
-    let mut server = f.server(&options);
-    server.initialize();
-    let text = server.ok(json!({"query": "공통낱말 검색"}));
-    assert_eq!(text, f.search("공통낱말 검색", &options));
-    // 점수가 기본값과 달라야 선택지가 실제로 전해진 것이다.
-    assert_ne!(text, f.search("공통낱말 검색", &[]));
+    for options in [
+        ["--arm", "m", "--k1", "1.2", "--b", "0.75"],
+        ["--arm", "m-mixed", "--k1", "1.2", "--b", "0.75"],
+    ] {
+        let mut server = f.server(&options);
+        server.initialize();
+        let text = server.ok(json!({"query": "공통낱말 검색"}));
+        assert_eq!(text, f.search("공통낱말 검색", &options), "{options:?}");
+        // 점수가 기본값과 달라야 선택지가 실제로 전해진 것이다.
+        assert_ne!(text, f.search("공통낱말 검색", &[]), "{options:?}");
+        assert!(server.close().success());
+    }
+    // m-mixed 서버는 m-mixed 색인을 쓴다(만든다).
+    assert!(
+        f.dir
+            .join("cache/hapax/corpora/t/index-m-mixed.idx")
+            .exists()
+    );
 }
 
 #[test]

@@ -15,6 +15,9 @@ use serde_json::Value;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// CLI 가 내놓는 arm 셋(`--arm` 값).
+const ARMS: [&str; 3] = ["ws", "m", "m-mixed"];
+
 struct Fixture {
     dir: PathBuf,
     root: PathBuf,
@@ -202,7 +205,7 @@ fn index_then_search_finds_the_expected_hit() {
 fn same_input_gives_the_same_index_bytes() {
     let f = Fixture::new();
     basic(&f);
-    for arm in ["ws", "m"] {
+    for arm in ARMS {
         f.index(arm);
         let first = f.index_bytes(arm);
         f.index(arm);
@@ -227,7 +230,7 @@ fn results_match_the_oracle() {
         );
     }
     let notes = read(&f.corpus_config()).unwrap();
-    for (arm_name, arm) in [("ws", Arm::Ws), ("m", Arm::M)] {
+    for (arm_name, arm) in [("ws", Arm::Ws), ("m", Arm::M), ("m-mixed", Arm::MMixed)] {
         let analyzer = Analyzer::new(arm).unwrap();
         let tokens: Vec<_> = notes
             .passages
@@ -261,12 +264,63 @@ fn results_match_the_oracle() {
     }
 }
 
+/// `--arm m-mixed` 는 core 의 M-mixed 분석기(벤치 `notes-core-index --arm m-mixed` 와 같은 분석 fingerprint)로 색인하고
+/// 질의를 나눈다. 복합어의 원형이 질의 단어가 되고(M 에는 없다), 긴 줄의 snippet 창도 그 분석기로 첫 일치를 찾는다.
+#[test]
+fn m_mixed_indexes_and_queries_with_the_core_analyzer() {
+    let f = Fixture::new();
+    f.write("flower.md", "# 꽃\n\n무궁화 꽃이 피었습니다\n");
+    f.write("pool.md", "수영장에선 갔다\n");
+    let filler = "가나다 ".repeat(120);
+    f.write("long.md", format!("{filler}무궁화 끝 {filler}\n"));
+    f.index("m-mixed");
+    let fingerprint = hex(&Analyzer::new(Arm::MMixed).unwrap().fingerprint().unwrap());
+    assert_eq!(f.manifest("m-mixed")["arm"], "m-mixed");
+    assert_eq!(f.manifest("m-mixed")["analysis_fingerprint"], fingerprint);
+    let header = index::read_header(&f.cache().join("index-m-mixed.idx")).unwrap();
+    assert_eq!(header.arm, Arm::MMixed);
+    assert_eq!(hex(&header.analysis), fingerprint);
+
+    let terms = |r: &Value| -> Vec<String> {
+        r["hits"][0]["explain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["term"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mixed = f.search("무궁화", &["--arm", "m-mixed", "--explain"]);
+    assert_eq!(mixed["arm"], "m-mixed");
+    assert_eq!(terms(&mixed), ["무궁화", "무궁", "화"]);
+    let m = f.search("무궁화", &["--arm", "m", "--explain"]);
+    assert_eq!(terms(&m), ["무궁", "화"]);
+    // 활용형 원형(`갔`)도 질의 단어다. M 은 `가` 만 남긴다.
+    let r = f.search("갔다", &["--arm", "m-mixed", "--explain"]);
+    assert_eq!(terms(&r), ["갔", "가"]);
+    assert!(paths(&r)[0].ends_with("/pool.md"), "{r}");
+
+    let hit = mixed["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["path"].as_str().unwrap().ends_with("/long.md"))
+        .unwrap();
+    let snippet = hit["snippet"].as_str().unwrap();
+    assert!(snippet.contains("무궁화"), "{snippet}");
+    assert!(
+        snippet.starts_with('…') && snippet.ends_with('…'),
+        "{snippet}"
+    );
+    assert!(snippet.chars().count() <= 320);
+    check_hit_ranges(hit);
+}
+
 #[test]
 fn explain_contributions_sum_to_the_score() {
     let f = Fixture::new();
     basic(&f);
     f.write("more.md", "Rust rust 검색 검색 검색 엔진 BM25\n");
-    for arm in ["ws", "m"] {
+    for arm in ARMS {
         let r = f.search("rust 검색 엔진 bm25 없는낱말", &["--arm", arm, "--explain"]);
         let hits = r["hits"].as_array().unwrap();
         assert!(!hits.is_empty());
@@ -741,7 +795,7 @@ fn secret_lines_never_reach_the_output() {
         format!("# 배포\ndeploy 절차\n{secret}\n다음 deploy 단계\n"),
     );
     f.write("short.md", format!("{secret}\n"));
-    for arm in ["ws", "m"] {
+    for arm in ARMS {
         let out = f.ok(&[
             "search",
             "deploy password",
@@ -859,7 +913,7 @@ fn secret_lines_are_neither_indexed_nor_shown() {
         &table_value,
         &query_value,
     ];
-    for arm in ["ws", "m"] {
+    for arm in ARMS {
         for value in values {
             // ws 는 40바이트 이상 낱말을 버리므로 긴 값은 질의가 단어 없음 오류로 끝난다. 그것도 못 찾는 것이다.
             let out = f.run(&["search", value, "--corpus", "t", "--json", "--arm", arm]);
@@ -952,7 +1006,7 @@ fn paths_urls_names_and_hashes_are_kept() {
     for (file, body, _, _) in cases {
         f.write(file, body);
     }
-    for arm in ["ws", "m"] {
+    for arm in ARMS {
         for (file, _, query, line) in cases {
             let r = f.search(query, &["--arm", arm]);
             let hit = r["hits"]
@@ -1132,7 +1186,7 @@ fn many_term_explain_queries_keep_their_hits() {
     }
     let query = words.join(" ");
     assert!(query.len() <= 4096);
-    for arm in ["ws", "m"] {
+    for arm in ARMS {
         for k in ["1", "20"] {
             let out = f.ok(&[
                 "search",
@@ -1452,6 +1506,9 @@ fn status_reports_each_arm() {
     assert_eq!(arms[0]["docs"], 4);
     assert_eq!(arms[1]["arm"], "m");
     assert_eq!(arms[1]["index"], false);
+    assert_eq!(arms[2]["arm"], "m-mixed");
+    assert_eq!(arms[2]["index"], false);
+    assert_eq!(arms.len(), 3);
     f.write("new.md", "새 노트\n");
     let s: Value =
         serde_json::from_slice(&f.ok(&["status", "--corpus", "t", "--json"]).stdout).unwrap();
@@ -1459,7 +1516,8 @@ fn status_reports_each_arm() {
     assert_eq!(s["arms"][0]["stale"]["added"], 1);
     let human = String::from_utf8(f.ok(&["status", "--corpus", "t"]).stdout).unwrap();
     assert!(human.contains("ws: 낡음: 추가 1"), "{human}");
-    assert!(human.contains("m: 색인 없음"), "{human}");
+    assert!(human.contains("  m: 색인 없음"), "{human}");
+    assert!(human.contains("  m-mixed: 색인 없음"), "{human}");
 }
 
 /// manifest 에서 만든 시각을 뺀 것. 병합과 전체 재색인의 manifest 를 견줄 때 쓴다.
@@ -1501,7 +1559,7 @@ fn edits_merge_to_the_same_bytes_as_a_full_rebuild() {
     f.write("skip/x.md", "제외 폴더 rust\n");
     f.write("bad.md", [0xC0u8, 0xFF, b'\n']);
     f.write("z-last.md", "마지막 파일 rust 엔진\n");
-    for arm in ["ws", "m"] {
+    for arm in ARMS {
         let first = f.search("rust", &["--arm", arm]);
         assert_eq!(first["refresh_kind"], "full", "{arm}");
         assert_eq!(
@@ -1584,7 +1642,7 @@ fn edits_merge_to_the_same_bytes_as_a_full_rebuild() {
     ];
     for (what, step) in &steps {
         step(&f);
-        for arm in ["ws", "m"] {
+        for arm in ARMS {
             let out = f.ok(&["search", "rust", "--corpus", "t", "--json", "--arm", arm]);
             let r: Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(r["refresh_kind"], "merge", "{arm} {what}");
@@ -1731,7 +1789,7 @@ fn index_merges_by_content_even_when_stat_hides_the_change() {
     f.config(&["a/b/"], &[]);
     f.write("same.md", "rust alpha\n");
     f.write("locked.md", "rust 잠긴 파일\n");
-    for arm in ["ws", "m"] {
+    for arm in ARMS {
         f.index(arm);
     }
     // E2: 같은 길이로 고치고 mtime 을 되돌린다.
@@ -1745,7 +1803,7 @@ fn index_merges_by_content_even_when_stat_hides_the_change() {
     let blocked = fs::read(&locked).is_err();
     // 다른 파일 하나를 고쳐 auto 가 병합하게 한다.
     f.write("rust.md", "# Rust\n\n고친 rust 파일\n");
-    for arm in ["ws", "m"] {
+    for arm in ARMS {
         let out = f.ok(&["search", "omega", "--corpus", "t", "--json", "--arm", arm]);
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(r["refresh_kind"], "merge", "{arm}");

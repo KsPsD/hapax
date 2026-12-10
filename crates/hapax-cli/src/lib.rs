@@ -1,5 +1,6 @@
 //! hapax 검색 CLI(`hapax`)의 본체. 데몬 없이 바이너리 하나와 말뭉치별 색인 파일로 돈다.
 //!
+//! - [`arm`]: CLI 가 내놓는 arm(ws·m·m-mixed).
 //! - [`paths`]: 설정·캐시 위치, 이름으로 말뭉치 설정 적재.
 //! - [`guard`]: 말뭉치 루트 안의 정규 파일만 읽기(링크·루트 밖 막기).
 //! - [`manifest`]: 색인이 무엇으로 만들어졌는지의 기록과 지금 폴더와의 차이(stat 만).
@@ -20,6 +21,7 @@ macro_rules! note {
     }};
 }
 
+pub mod arm;
 pub mod guard;
 pub mod manifest;
 pub mod mcp;

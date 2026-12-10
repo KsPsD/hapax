@@ -1,10 +1,10 @@
 //! `hapax` — 에이전트가 셸에서 부르는 검색 CLI 와 MCP 서버.
 //!
 //! ```sh
-//! hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
-//! hapax index  --corpus <이름> [--arm ws|m] [--full] [--json]
+//! hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
+//! hapax index  --corpus <이름> [--arm ws|m|m-mixed] [--full] [--json]
 //! hapax status --corpus <이름> [--json]
-//! hapax mcp    --corpus <이름> [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|never]
+//! hapax mcp    --corpus <이름> [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never]
 //! ```
 
 use std::io::Write;
@@ -12,6 +12,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use hapax_cli::arm::CliArm;
 use hapax_cli::manifest::scan;
 use hapax_cli::mcp;
 use hapax_cli::paths::Corpus;
@@ -19,7 +20,7 @@ use hapax_cli::query::{DEFAULT_K, MAX_K};
 use hapax_cli::run as request;
 use hapax_cli::store::{self, Refresh};
 use hapax_cli::timing::Timings;
-use hapax_core::analysis::{Analyzer, Arm, hex};
+use hapax_core::analysis::{Analyzer, hex};
 use hapax_core::search::Bm25;
 
 #[derive(Parser)]
@@ -39,8 +40,9 @@ struct Retrieval {
     /// 말뭉치 이름(`<설정 폴더>/corpora/<이름>.json`)
     #[arg(long)]
     corpus: String,
-    #[arg(long, value_enum, default_value_t = Arm::Ws)]
-    arm: Arm,
+    /// 분석: ws 어절, m 형태소, m-mixed 형태소 + 복합어·활용형 원형
+    #[arg(long, value_enum, default_value_t = CliArm::Ws)]
+    arm: CliArm,
     #[arg(long, default_value_t = 0.9)]
     k1: f64,
     #[arg(long, default_value_t = 0.4)]
@@ -81,8 +83,9 @@ enum Command {
     Index {
         #[arg(long)]
         corpus: String,
-        #[arg(long, value_enum, default_value_t = Arm::Ws)]
-        arm: Arm,
+        /// 분석: ws 어절, m 형태소, m-mixed 형태소 + 복합어·활용형 원형
+        #[arg(long, value_enum, default_value_t = CliArm::Ws)]
+        arm: CliArm,
         /// 병합하지 않고 모든 문서를 다시 분석한다
         #[arg(long)]
         full: bool,
@@ -108,8 +111,8 @@ enum Command {
     },
 }
 
-fn analyzer(arm: Arm) -> Result<(Analyzer, String)> {
-    let analyzer = Analyzer::new(arm)?;
+fn analyzer(arm: CliArm) -> Result<(Analyzer, String)> {
+    let analyzer = Analyzer::new(arm.arm())?;
     let fingerprint = hex(&analyzer.fingerprint()?);
     Ok((analyzer, fingerprint))
 }
@@ -213,9 +216,9 @@ fn run() -> Result<()> {
             let corpus = Corpus::load(&corpus)?;
             let current = scan(corpus.root())?;
             let mut arms = Vec::new();
-            for arm in [Arm::Ws, Arm::M] {
+            for arm in CliArm::ALL {
                 let (_, fingerprint) = analyzer(arm)?;
-                arms.push(store::status(&corpus, arm, &fingerprint, &current)?);
+                arms.push(store::status(&corpus, arm.arm(), &fingerprint, &current)?);
             }
             if json {
                 println!(

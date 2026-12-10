@@ -17,7 +17,8 @@
 //! hapax-bench core-fuse --run g.run --run m.run --out rrf.run         # RRF(팔별 top-100, k 60)
 //! ```
 //!
-//! 엔진 명령의 `--arm` 은 ws·m·g·m-mixed 다(g·m-mixed 는 W3 비교 팔이라 tantivy 기준선·`hapax` CLI 에는 없다).
+//! 엔진 명령의 `--arm` 은 ws·m·g·m-mixed 다(g·m-mixed 는 W3 비교 팔이라 tantivy 기준선에는 없다). `hapax` CLI 와
+//! `cli-latency`·`cli-incremental` 은 ws·m·m-mixed 다(`hapax_cli::arm::CliArm`).
 //!
 //! 비공개 노트 말뭉치 평가(출력은 모두 비공개 — `data/private/` 아래나 저장소 밖에만 쓴다):
 //!
@@ -82,6 +83,7 @@ use clap::{Parser, Subcommand};
 use hapax_eval::trec::{Run, write_ranking};
 
 use baseline::{Arm, Morph};
+use hapax_cli::arm::CliArm;
 use miracl::Split;
 
 #[derive(Parser)]
@@ -428,7 +430,7 @@ enum Command {
         #[arg(long)]
         corpus: String,
         #[arg(long, value_enum)]
-        arm: Arm,
+        arm: CliArm,
         /// 질의 TSV(qid \t 질의)
         #[arg(long)]
         topics: PathBuf,
@@ -463,8 +465,8 @@ enum Command {
         #[arg(long)]
         root: PathBuf,
         /// 잴 arm(여러 번)
-        #[arg(long = "arm", value_enum, default_values_t = [Arm::Ws, Arm::M])]
-        arms: Vec<Arm>,
+        #[arg(long = "arm", value_enum, default_values_t = [CliArm::Ws, CliArm::M])]
+        arms: Vec<CliArm>,
         /// 편집 종류(여러 번): modify-<n>·add·delete
         #[arg(long = "edit", default_values_t = ["modify-1".to_owned(), "add".to_owned(),
               "delete".to_owned(), "modify-10".to_owned(), "modify-100".to_owned()])]
