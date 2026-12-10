@@ -76,8 +76,8 @@ pub const CLAUDE_FLAGS: &[&str] = &[
 /// `ab-run` 과 같은 함수([`crate::ab::set_child_env`])로 띄운다. 부모 세션의 `CLAUDE_*`(플러그인 폴더·맥락 한도·
 /// 세션 연결), 셸의 비밀 토큰, 다른 에이전트로 가는 소켓이 판정자 프로세스에 가지 않는다.
 ///
-/// `ab-run` 과 달리 셸 시작 파일을 막는 `ZDOTDIR` 은 주지 않는다. 판정자는 도구가 없어(`--tools ""`) 셸 명령을
-/// 돌리지 않는다. 시작 파일이 변수를 다시 싣는 곳은 셸 명령의 환경뿐이라, 판정자에게는 그 길이 없다.
+/// `ab-run` 과 같이 `ZDOTDIR` 을 빈 임시 폴더로 준다. 판정자는 도구가 없어(`--tools ""`) 셸 명령을 돌리지 않으므로
+/// 시작 파일이 변수를 다시 실을 길은 원래 없다 — 실행 조건을 `ab-run` 과 맞추려는 것이고 판정 조건(이 값)은 그대로다.
 pub const ENV_ALLOWLIST: &str = "allowlist";
 /// 환경 조건 칸이 없는 옛 판정: 부모 환경을 그대로 물려받았다.
 pub const ENV_INHERIT: &str = "inherit";
@@ -227,11 +227,12 @@ fn call_claude(
     model: &str,
     prompt: &str,
     workdir: &Path,
+    zdotdir: &Path,
     env_pass: &[(String, String)],
 ) -> Result<(String, Option<String>)> {
     use std::io::Write as _;
     let mut command = Command::new(claude);
-    crate::ab::set_child_env(&mut command, env_pass, None, None)?;
+    crate::ab::set_child_env(&mut command, env_pass, None, Some(zdotdir))?;
     let mut child = command
         .args(CLAUDE_FLAGS)
         .args(["--model", model])
@@ -663,13 +664,35 @@ pub(crate) fn resolve_claude(claude: &str) -> Result<PathBuf> {
     }
 }
 
-fn temp_workdir() -> Result<PathBuf> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("hapax-judge-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+/// 판정 한 번의 임시 폴더: 빈 작업 폴더(`work/`)와 셸 시작 파일을 막는 빈 `ZDOTDIR`(`zdotdir/`). 놓을 때 지운다.
+struct TempRoot {
+    root: PathBuf,
+    work: PathBuf,
+    zdotdir: PathBuf,
+}
+
+impl TempRoot {
+    fn new() -> Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("hapax-judge-{}-{nanos}", std::process::id()));
+        let work = root.join("work");
+        let zdotdir = root.join("zdotdir");
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(&zdotdir)?;
+        Ok(Self {
+            root,
+            work,
+            zdotdir,
+        })
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 /// 판정자를 한 번 부르는 단위: 묶음 파일 하나(나뉘지 않은 질의는 `<qid>.md`, 나뉜 질의는 조각 하나).
@@ -828,7 +851,7 @@ struct Answered {
 fn answer(
     claude: &Path,
     options: &Options<'_>,
-    workdir: &Path,
+    temp: &TempRoot,
     unit: &Unit,
     expected: &QueryLog,
     models: &BTreeSet<String>,
@@ -842,7 +865,8 @@ fn answer(
             claude,
             options.model,
             &unit.prompt,
-            workdir,
+            &temp.work,
+            &temp.zdotdir,
             options.env_pass,
         )
         .with_context(|| format!("{label}: claude 를 띄우지 못했다"))?;
@@ -933,9 +957,10 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             .collect::<Result<_>>()?
     };
     fs::create_dir_all(options.out)?;
+    let temp = TempRoot::new()?;
     // 판 확인도 판정 호출과 같은 비운 환경으로 부른다(부모 환경이 판정자 실행 파일에 가지 않게).
     let mut version = Command::new(&claude);
-    crate::ab::set_child_env(&mut version, options.env_pass, None, None)?;
+    crate::ab::set_child_env(&mut version, options.env_pass, None, Some(&temp.zdotdir))?;
     let cli_version = version_of(version);
     // 판을 못 읽으면 실행 파일부터 잘못됐다. 판정 실패로 세지 않고 바로 멈춘다.
     ensure!(
@@ -1125,7 +1150,6 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
             "{qid}: 남은 판정과 지금 조건이 다르다 — 환경: 남은 판정 {env} · 지금 {ENV_ALLOWLIST}. 다른 --out 을 쓰거나 그 판정을 지워라"
         );
     }
-    let workdir = temp_workdir()?;
     let mut judged_now = 0usize;
     let mut skipped = 0usize;
     let result = (|| -> Result<()> {
@@ -1136,7 +1160,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                 continue;
             }
             if let [unit] = units.as_slice() {
-                let got = answer(&claude, options, &workdir, unit, &expected, &models, qid)?;
+                let got = answer(&claude, options, &temp, unit, &expected, &models, qid)?;
                 models.insert(got.call.model.clone());
                 let log = QueryLog {
                     pairs: got.judgments.len(),
@@ -1166,7 +1190,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
                     continue;
                 }
                 let label = format!("{qid} 조각 {}", unit.file);
-                let got = answer(&claude, options, &workdir, unit, &part, &models, &label)?;
+                let got = answer(&claude, options, &temp, unit, &part, &models, &label)?;
                 models.insert(got.call.model.clone());
                 let log = QueryLog {
                     pairs: got.judgments.len(),
@@ -1221,7 +1245,7 @@ pub fn run(options: &Options<'_>) -> Result<Summary> {
         }
         Ok(())
     })();
-    let _ = fs::remove_dir_all(&workdir);
+    drop(temp);
     result?;
     // 폴더 전체를 다시 대조하며 모은다. 다른 조건의 판정이 섞여 있으면 여기서 멈춘다.
     let snapshot = pool_meta
@@ -1725,6 +1749,7 @@ d=$(dirname "$0")
 input=$(cat)
 env | sed 's/=.*//' | sort > "$d/env.names"
 echo "${DISABLE_AUTOUPDATER:-unset}" > "$d/autoupdate"
+[ -d "$ZDOTDIR" ] && [ -z "$(ls -A "$ZDOTDIR")" ] && echo "$ZDOTDIR" > "$d/zdotdir"
 n=$(( $(cat "$d/calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$d/calls"
 case "$input" in
   *"# q1"*) answer='q1\ta\t2\tx' ;;
@@ -1755,14 +1780,18 @@ printf '{"type":"result","is_error":false,"result":"%s","total_cost_usd":0.5,"us
             (first.judged_now, first.env.as_str(), first.excerpt.as_str()),
             (2, ENV_ALLOWLIST, "v1")
         );
-        // 넘긴 것(과 sh 가 스스로 두는 PWD)과 자동 업데이트 끄기 말고는 아무것도 받지 않는다. 시험 프로세스에는 HOME 이 있다.
+        // 넘긴 것(과 sh 가 스스로 두는 PWD)과 자동 업데이트 끄기·빈 ZDOTDIR 말고는 아무것도 받지 않는다. 시험
+        // 프로세스에는 HOME 이 있다.
         let names = fs::read_to_string(dir.join("env.names")).unwrap();
         assert_eq!(
             names.lines().collect::<Vec<_>>(),
-            ["DISABLE_AUTOUPDATER", "LANG", "PATH", "PWD"]
+            ["DISABLE_AUTOUPDATER", "LANG", "PATH", "PWD", "ZDOTDIR"]
         );
         // 판 확인(`--version`)도 같은 환경으로 부른다.
         assert_eq!(fs::read_to_string(dir.join("version.env")).unwrap(), names);
+        // ZDOTDIR 은 빈 임시 폴더였고, 판정이 끝나면 지운다.
+        let zdotdir = fs::read_to_string(dir.join("zdotdir")).unwrap();
+        assert!(!Path::new(zdotdir.trim()).exists(), "{zdotdir}");
         assert_eq!(fs::read_to_string(dir.join("autoupdate")).unwrap(), "1\n");
         let meta = |qid: &str| out.join(format!("{qid}.meta.json"));
         let q2_meta = fs::read_to_string(meta("q2")).unwrap();
