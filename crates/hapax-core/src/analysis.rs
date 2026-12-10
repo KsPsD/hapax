@@ -277,11 +277,34 @@ impl Morph {
     pub fn mixed_pieces(&self, text: &str) -> Result<Vec<Piece>> {
         ensure!(self.is_mixed(), "mixed_pieces 는 M-mixed 분석기에서만 쓴다");
         let mut out = Vec::new();
-        self.push_pieces(text, &mut out)?;
+        self.push_pieces(text, &mut out, None)?;
         Ok(out)
     }
 
-    fn push_pieces(&self, text: &str, out: &mut Vec<Piece>) -> Result<()> {
+    /// [`Morph::mixed_pieces`] 와 같은 조각 열에 조각마다 ko-dic 품사 태그(토큰의 첫 상세 칸. 형태소가 여럿이면
+    /// `VCP+EF` 처럼 `+` 로 잇는다)를 붙인다. 원형은 사전의 태그를 그대로, 분해 조각은 제 태그를 갖는다. 미등록어에서
+    /// 떼어 낸 구두점 조각(`discard_punct` 가 꺼졌을 때만 남는다)은 빈 태그다. 조각은 [`Morph::mixed_pieces`] 와 한
+    /// 글자도 다르지 않다 — 분석 결과·fingerprint 와는 상관없고, 질의 꼴을 재는 도구(hapax-bench `ab-score` 의 문장형
+    /// 규칙)가 쓴다.
+    pub fn mixed_pieces_tagged(&self, text: &str) -> Result<Vec<(Piece, String)>> {
+        ensure!(
+            self.is_mixed(),
+            "mixed_pieces_tagged 는 M-mixed 분석기에서만 쓴다"
+        );
+        let mut out = Vec::new();
+        let mut tags = Vec::new();
+        self.push_pieces(text, &mut out, Some(&mut tags))?;
+        ensure!(out.len() == tags.len(), "조각과 태그 수가 다르다");
+        Ok(out.into_iter().zip(tags).collect())
+    }
+
+    /// `tags` 가 있으면 `out` 에 조각을 넣을 때마다 그 태그도 넣는다(색인 길에서는 None 이라 태그를 만들지 않는다).
+    fn push_pieces(
+        &self,
+        text: &str,
+        out: &mut Vec<Piece>,
+        mut tags: Option<&mut Vec<String>>,
+    ) -> Result<()> {
         let mut tokens = self
             .tokenizer
             .tokenize(text)
@@ -297,12 +320,15 @@ impl Morph {
             if token.word_id.is_unknown() && mixed {
                 for (punct, run) in punctuation_runs(surface) {
                     if !punct {
-                        self.push_pieces(run, out)?;
+                        self.push_pieces(run, out, tags.as_deref_mut())?;
                     } else if !self.discard_punct {
                         out.push(Piece {
                             text: run.to_owned(),
                             shares_position: false,
                         });
+                        if let Some(tags) = tags.as_deref_mut() {
+                            tags.push(String::new());
+                        }
                     }
                 }
                 previous = None;
@@ -312,11 +338,16 @@ impl Morph {
                 continue;
             }
             let shares = previous == Some(token.position);
-            for (i, piece) in surface.split_whitespace().enumerate() {
+            let pieces_before = out.len();
+            for (i, piece) in token.surface.split_whitespace().enumerate() {
                 out.push(Piece {
                     text: piece.to_owned(),
                     shares_position: shares && i == 0,
                 });
+            }
+            if let Some(tags) = tags.as_deref_mut() {
+                let tag = token.get_detail(0).unwrap_or("").to_owned();
+                tags.extend(std::iter::repeat_n(tag, out.len() - pieces_before));
             }
             previous = Some(token.position);
         }
@@ -1144,6 +1175,62 @@ mod tests {
         let morph = Morph::mixed(true).unwrap();
         assert!(morph.analyze("무궁화").is_err());
         assert!(Morph::new(true).unwrap().mixed_pieces("무궁화").is_err());
+        assert!(
+            Morph::new(true)
+                .unwrap()
+                .mixed_pieces_tagged("무궁화")
+                .is_err()
+        );
+    }
+
+    /// 태그를 붙인 조각은 [`Morph::mixed_pieces`] 와 같은 조각 열이다. 원형은 사전의 여러 형태소 태그를 갖는다.
+    #[test]
+    fn m_mixed_pieces_carry_dictionary_tags() {
+        for discard in [true, false] {
+            let morph = Morph::mixed(discard).unwrap();
+            for text in PROBE
+                .iter()
+                .chain(&PROBE_W3)
+                .chain(&["검색 평가 방법은 무엇인가요?", "도로ㆍ교량"])
+            {
+                let tagged = morph.mixed_pieces_tagged(text).unwrap();
+                let pieces: Vec<Piece> = tagged.iter().map(|(piece, _)| piece.clone()).collect();
+                assert_eq!(pieces, morph.mixed_pieces(text).unwrap(), "{text:?}");
+            }
+        }
+        let morph = Morph::mixed(true).unwrap();
+        let tag_of = |text: &str, piece: &str| -> Vec<String> {
+            morph
+                .mixed_pieces_tagged(text)
+                .unwrap()
+                .into_iter()
+                .filter(|(p, _)| p.text == piece)
+                .map(|(_, tag)| tag)
+                .collect()
+        };
+        // 활용형 원형과 그 조각(어미 조각은 정지 품사라 빠진다).
+        assert_eq!(tag_of("수영장에선 갔다", "갔"), ["VV+EP"]);
+        assert_eq!(tag_of("수영장에선 갔다", "가"), ["VV"]);
+        assert_eq!(tag_of("무궁화", "무궁화"), ["NNG"]);
+        // ko-dic 은 의문 어미 `-ㄴ가요` 를 연결 어미(EC)로 단다.
+        assert_eq!(tag_of("검색 평가 방법은 무엇인가요", "인가요"), ["VCP+EC"]);
+        // 구두점을 남기는 분석기에서 미등록어의 구두점 조각은 빈 태그다.
+        let keep = Morph::mixed(false).unwrap();
+        let tagged = keep.mixed_pieces_tagged("ㆍ교량 a.b").unwrap();
+        let tags: Vec<(&str, &str)> = tagged
+            .iter()
+            .map(|(p, tag)| (p.text.as_str(), tag.as_str()))
+            .collect();
+        assert_eq!(
+            tags,
+            [
+                ("ㆍ", ""),
+                ("교량", "NNG"),
+                ("a", "SL"),
+                (".", "SY"),
+                ("b", "SL")
+            ]
+        );
     }
 
     /// M-mixed = M 의 토큰 + 원형: M 의 단어는 모두 남고, (단어, 위치)는 겹치지 않으며 위치는 0 에서 0 또는 1 씩 는다.
