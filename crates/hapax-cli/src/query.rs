@@ -15,6 +15,8 @@ use crate::secret;
 use crate::snippet::{self, Terms};
 use crate::timing::Timings;
 
+/// hit 수 기본값.
+pub const DEFAULT_K: usize = 20;
 /// hit 수 상한.
 pub const MAX_K: usize = 50;
 /// 질의 길이 상한(바이트). 응답 64 KiB 안에 질의가 들어가야 한다.

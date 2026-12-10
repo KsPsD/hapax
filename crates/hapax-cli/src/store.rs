@@ -565,7 +565,7 @@ fn reindex(
             Ok(done) => return Ok(done),
             Err(e) => {
                 let reason = format!("{e:#}");
-                eprintln!(
+                note!(
                     "hapax: {} {} 색인을 병합하지 못해 전체 재색인한다: {reason}",
                     corpus.name,
                     analyzer.arm().name()
