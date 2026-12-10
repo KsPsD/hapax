@@ -186,3 +186,5 @@ hapax-bench judge    --packets packets-ab --model opus --claude <판 파일 경�
 hapax-bench ab-score --runs ab/runs --export export --qrels judgments/opus/all.qrels --qrels judgments/opus-ab/all.qrels --tasks needs.tsv --reps 3 --out ab/score
 hapax-eval  paired   --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv   # 지표마다
 ```
+
+본실험 실행기(결정 021) 뒤로는 파일럿 B 의 이름이 `b-bash` 다. 지금 실행기로 다시 돌리려면 `ab-run` 에 `--model sonnet --arm a --arm b-bash`, `ab-score` 에 `--arm a --arm b-bash` 를 더하고, 지표 파일은 `reach.b-bash.tsv` 다. 격리 플래그도 바뀌었다(`--safe-mode` 대신 `--settings '{"autoMemoryEnabled":false}'`, `ENABLE_TOOL_SEARCH=false`). 이 문서의 실행 기록(조건 `b`)은 채점기가 `b-bash` 로 읽는다.

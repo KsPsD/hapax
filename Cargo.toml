@@ -16,3 +16,7 @@ serde_json = "1"
 
 [profile.release]
 debug = "line-tables-only"
+
+# 시험(dev) 빌드에서도 sha256 을 최적화한다. b-mcp 준비 시험이 디버그 `hapax`(150 MB 남짓)를 여러 번 잰다.
+[profile.dev.package.sha2]
+opt-level = 3

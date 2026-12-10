@@ -88,13 +88,20 @@ hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.
 hapax-bench judge --packets packets --model opus --out judgments/opus [--qid q1]   # LLM 판정 → qrels
 
 # 에이전트 과제 A/B — 작업 폴더(내보낸 트리)는 git 저장소 밖에 둔다
-hapax-bench notes-export --corpus corpus.json --out ~/.cache/hapax/ab/export      # snapshot → 파일 트리
+hapax-bench notes-export --corpus corpus.json --out /path/to/ab/export           # snapshot → 파일 트리
 hapax-bench notes-query  --corpus corpus.json --arm ws -k 10 검색어               # 사람이 읽는 hit
-hapax-bench ab-run   --export ~/.cache/hapax/ab/export --corpus corpus.json --tasks needs.tsv \
-                     --reps 3 --jobs 2 --out "$PWD/ab/runs"                       # A·B 실행 기록
-hapax-bench ab-score --runs ab/runs --export ~/.cache/hapax/ab/export --qrels all.qrels \
-                     --tasks needs.tsv --reps 3 --out ab/score
-hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv                # 과제 paired 비교
+# b-mcp 서버는 hapax-cli 의 `hapax` 다. release 로 같이 빌드해 두면 ab-run 이 옆의 것을 쓴다(--hapax 로 바꾼다)
+# 본실험은 Claude Code 판 파일을 --claude 로 못 박는다(2.1.340). ab-run 이 출력 폴더 bin/claude 로 복사해 쓴다
+hapax-bench ab-run   --export /path/to/ab/export --tasks /path/to/evalset/needs.tsv \
+                     --topics /path/to/evalset/topics.tsv --split /path/to/evalset/split.tsv --part dev \
+                     --claude "$HOME/.local/share/claude/versions/2.1.340" \
+                     --model haiku --reps 3 --jobs 2 --out /path/to/ab/runs-haiku   # a·b-mcp 실행 기록
+hapax-bench ab-score --runs /path/to/ab/runs-haiku --export /path/to/ab/export \
+                     --qrels /path/to/dev.qrels --qrels /path/to/lock.qrels \
+                     --tasks /path/to/evalset/needs.tsv --split /path/to/evalset/split.tsv --part dev \
+                     --reps 3 --out /path/to/ab/score-haiku
+hapax-eval paired --a /path/to/ab/score-haiku/reach.a.tsv --b /path/to/ab/score-haiku/reach.b-mcp.tsv   # 과제 paired 비교
+# 파일럿(b-bash) 재현: ab-run 에 --corpus corpus.json --arm a --arm b-bash, 채점에 --arm a --arm b-bash
 ```
 
 - **말뭉치 설정**(JSON, 저장소 밖에 둔다): `{"name": "notes", "root": "/path/to/notes", "exclude_dirs": ["Archive/"], "exclude_if_contains": ["회사명"]}`. 무엇을 빼는지 자체가 사적 정보라서 설정 파일로 둔다. `exclude_dirs` 는 상대 경로의 문자열 접두라서 폴더는 끝에 `/` 를 붙인다. `exclude_if_contains` 는 파일 이름과 본문을 ASCII 대소문자 무시로 본다.
@@ -134,7 +141,7 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
     - 요약의 `cost_usd` 는 판정을 얻은 질의와 실패한 시도의 비용이다. 끝나지 않은 나뉜 질의에서 이미 끝난 조각의 수·비용은 `pending_parts`·`pending_parts_cost_usd` 에 따로 센다(나눈 묶음에서만 쓴다). `--qid` 로 나눠 돌렸을 때 쓴 돈을 여기서 본다. 나뉜 질의를 끝내지 않고 멈춘 실행은 요약을 쓰지 않으므로, 그 돈은 다음에 끝까지 돈 실행의 요약에서 본다.
     - 나뉜 질의를 그 자리에서 다시 판정하려면 조각 기록(`<qid>.part-*.json`·`.meta.json`)도 지운다. 질의 출력만 지우면 조각 기록으로 다시 쓰고 부르지 않는다.
   - 판정 일치도는 `hapax-eval agree` 로 잰다.
-  - 환경 허용 목록은 `ab-run` 과 같은 함수로 넘긴다(`HOME`·`PATH`·`USER`·`LOGNAME`·`SHELL`·`LANG`·`LANGUAGE`·`LC_*`·`TERM`·`TMPDIR`·`TZ`). Claude Code 세션 안에서 돌려도 부모 세션의 `CLAUDE_*` 변수(플러그인 폴더·context 한도 등), 셸의 비밀 토큰이 판정자 프로세스에 가지 않는다. 인증은 `HOME` 아래 구독 로그인을 쓴다(`ANTHROPIC_API_KEY` 등은 넘기지 않는다). `ab-run` 과 달리 `ZDOTDIR` 은 주지 않는다. 판정자는 도구가 없어 셸 명령을 돌리지 않으므로, 셸 시작 파일이 변수를 다시 실을 곳이 없다.
+  - 환경 허용 목록은 `ab-run` 과 같은 함수로 넘긴다(`HOME`·`PATH`·`USER`·`LOGNAME`·`SHELL`·`LANG`·`LANGUAGE`·`LC_*`·`TERM`·`TMPDIR`·`TZ`). Claude Code 세션 안에서 돌려도 부모 세션의 `CLAUDE_*` 변수(플러그인 폴더·context 한도 등), 셸의 비밀 토큰이 판정자 프로세스에 가지 않는다. 인증은 `HOME` 아래 구독 로그인을 쓴다(`ANTHROPIC_API_KEY` 등은 넘기지 않는다). `ZDOTDIR` 도 `ab-run` 처럼 빈 임시 폴더로 준다. 판정자는 도구가 없어 셸 명령을 돌리지 않지만 자식 환경 규칙을 하나로 맞춘다. 판정 작업 폴더와 그 폴더는 판정이 끝나면 지운다.
   - `--claude` 를 주지 않으면 PATH 의 `claude` 를 부를 때마다 찾는다. 판정 중에 다른 세션의 자동 업데이트가 링크를 바꾸면 판이 섞여 멈추므로, 판 파일 경로(예: `~/.local/share/claude/versions/<판>`)를 주는 것이 안전하다.
 - **잠금셋 판정 순서**(결정 017: 판정자 둘이 한 번씩, 갈린 쌍만 셋째 판정자, 쌍마다 중앙값). 판정자 둘은 같은 묶음을 판정하고, 셋째 판정자는 갈린 쌍만 담은 새 묶음을 판정한다. 모델 이름은 예시다. 둘째 판정자로 Haiku 를 쓴 것은, 파일럿 같은 묶음을 다시 판정했을 때 Opus 대비 κ 가 0.815 였기 때문이다.
 
@@ -157,30 +164,83 @@ hapax-eval paired --a ab/score/reach.a.tsv --b ab/score/reach.b.tsv             
   - 셋째 묶음은 `--like lock/packets` 로 만든다. 처음 묶음과 사본·`--seed`·`--max-chars`·`--excerpt`·`--max-packet-chars`·질의 파일·정보 요구 파일이 하나라도 다르면 묶음을 쓰기 전에 멈춘다. `--run` 은 사본 확인과 `pool.json` 기록에만 쓰인다(`--depth 0`).
   - `median --judged` 는 셋째 판정이 처음 두 판정과 같은 조건이고, 그 묶음의 `like` 가 처음 묶음을 가리키는지 본다. 셋째 판정자의 실제 모델이 처음 두 판정자 가운데 하나와 같아도 멈춘다. 합친 판정 옆 `merged.qrels.meta.json` 에 입력 sha256·판정 조건(모델 포함)·쌍 수(같음·중앙값)를 남긴다.
   - 한계: 셋째 판정자는 갈린 쌍만 든 묶음을 본다. 그래서 묶음 안 다른 문서(맥락)가 처음 두 판정자와 다르다. 묶음 안 다른 문서의 표시량이 쌍의 판정을 흔드는지는 파일럿에서 재판정 흔들림과 가르지 못했다(결정 011 의 "묶음 맥락 효과", 근거 약함). 셋째 등급은 맥락이 다른 판정이라는 것을 결과에 적는다.
-- **에이전트 과제 A/B**(결정 009)는 Claude Code 에이전트에게 정보 요구를 주고 맞는 노트를 최대 3개 고르게 한다. A 는 Read·Grep·Glob, B 는 A 에 Bash 로 `vault-search` 를 더한다(`--allowedTools "Bash(vault-search:*)"`).
-  - 한계: B 의 Bash 는 `vault-search` 하나로 묶이지 않는다. Claude Code 2.1.340 은 `dontAsk` 에서도 작업 폴더 안의 읽기 전용 명령(`ls`·`cat`·`grep`·`find`·`wc`, `vault-search … | head` 같은 파이프)을 허용 규칙과 따로 통과시켰다. 잰 꼴 가운데 환경 읽기(`printenv`·`echo $VAR`)·파일로 보내는 리다이렉트(`> f`)·쓰기(`touch`)·작업 폴더 밖 경로는 거절했다(2026-12-09 실측). `env`·`set`·`2>&1` 같은 꼴은 재지 않았다. `ab-score` 가 이런 명령 조각을 `other_bash` 로 센다.
+- **에이전트 과제 A/B**(결정 009·021)는 Claude Code 에이전트에게 정보 요구를 주고 맞는 노트를 최대 3개 고르게 한다. 조건은 셋이고(`--arm`), 이름이 실행 id(`<qid>.r<n>.<조건>`)·지표 파일(`<지표>.<조건>.tsv`)·요약에 그대로 남는다.
+  - `a`: Read·Grep·Glob(`--tools Read,Grep,Glob`). MCP 서버 없이 뜬다.
+  - `b-mcp`(본실험 B, 결정 021): A 에 `hapax mcp` 의 검색 도구 하나를 더한다(`--mcp-config <out>/mcp.json --allowedTools mcp__hapax__search`). Bash 는 없다.
+  - `b-bash`(W2 파일럿 B): A 에 Bash 로 `vault-search` 를 더한다(`--allowedTools "Bash(vault-search:*)"`). 파일럿을 다시 돌릴 수 있게 남겼다. 파일럿 기록의 조건 `b` 는 이것으로 읽는다.
   - `notes-export` 는 snapshot 을 파일 트리(`<out>/tree/`)로 풀고, snapshot·트리 fingerprint 를 트리 밖 `export.json` 에 남긴다. 파일 내용은 snapshot 본문에서 첫 제목 줄을 뗀 것이다(비밀처럼 보여 버린 줄은 snapshot 처럼 없다).
-  - `vault-search` 는 이 실행 파일의 다른 이름이다. `ab-run` 이 실행 파일을 출력 폴더의 `bin/vault-search` 로 복사해(실험 중 다시 빌드해도 바뀌지 않게) B 의 PATH 맨 앞에 두고, 말뭉치 설정과 기대 snapshot fingerprint 를 환경 변수(`HAPAX_VAULT_CORPUS`·`HAPAX_VAULT_SNAPSHOT`)로 알려 준다. 실험 중에 캐시의 snapshot 이 바뀌면 검색하지 않고 오류를 낸다. 출력은 `notes-query` 와 같다: 순위·경로·점수, 본문에서 질의 단어 종류가 가장 많이 든 줄 2개(줄 번호는 내보낸 파일 기준, 120자).
-  - `ab-run` 은 (과제, 반복, 조건)을 고정 시드로 섞어 `claude -p --restricted --safe-mode --setting-sources "" --effort high --strict-mcp-config --permission-mode dontAsk --output-format stream-json` 을 트리에서 돌린다.
-    - 자식 환경은 비우고 허용 목록(`HOME`·`PATH`·`USER`·`LOGNAME`·`SHELL`·`LANG`·`LANGUAGE`·`LC_*`·`TERM`·`TMPDIR`·`TZ`)만 넘긴다. 부모 세션의 `CLAUDE_*`, 셸의 비밀 토큰, 다른 에이전트로 가는 소켓이 `claude` 프로세스에 가지 않는다. 자동 업데이트는 끈다. 판 확인(`claude --version`)도 A 조건과 같은 환경(`ZDOTDIR` 포함)으로 부른다.
-    - 허용 목록은 `claude` 프로세스까지만 막는다. B 의 Bash 는 `$SHELL -c` 로 명령을 돌리고, zsh 는 그때마다 홈의 시작 파일(`~/.zshenv`)을 읽어 거기서 싣는 변수를 다시 넣는다. 그래서 `ZDOTDIR` 을 출력 폴더의 `empty-zdotdir/`(시작 파일 없음)로 준다. 진짜 `claude` 로 B 의 셸 명령이 받은 비밀 꼴 변수 이름(TOKEN·KEY 등)을 세었더니 이것 없이 11개, 이것과 함께 0개였다(2026-12-09). Ubuntu 의 `/etc/zsh/zshrc` 가 그 폴더에 `.zcompdump` 를 쓰는 것은 괜찮다. bash 는 `-c` 로 뜰 때 시작 파일을 읽지 않는다. 시스템 `zshenv` 가 `ZDOTDIR` 을 다시 정하는 장비에서는 이것으로 막히지 않는다(이 장비의 `/etc/zsh/zshenv` 에는 없다). 차단은 실행마다 재지 않고 조건 기록의 `shell_startup` 값으로만 남는다. `--out` 은 절대 경로로 준다(상대 경로면 zsh 가 그 경로를 내보낸 트리 기준으로 푼다).
-    - 인증은 `HOME` 아래 구독 로그인을 쓴다. `ANTHROPIC_API_KEY`·`CLAUDE_CONFIG_DIR`·프록시·사설 인증서 변수는 넘기지 않는다. 그런 변수에 기대는 환경에서는 모든 실행이 "응답 없음"으로 멈춘다(조용히 틀리지는 않는다).
-    - `claude` 는 시작할 때 판 파일 경로로 못 박는다(다른 세션의 자동 업데이트가 링크를 바꿔도 같은 판).
-    - 실행마다 init 줄로 도구·MCP·권한 모드·작업 폴더·CLI 판·플러그인(내장만)을 확인해 어긋나면 멈춘다. 실행이 끝날 때마다 트리 fingerprint 를 다시 잰다. 트리가 git 작업 트리 안이면 거부한다(Claude Code 가 저장소 상태를 context 에 넣는다).
-    - 한 출력 폴더에는 `ab-run` 하나만 돈다(`ab-run.lock`, 끝난 프로세스의 잠금은 치운다).
-    - 자식은 시간 초과 때 그룹째 끝내려고 따로 프로세스 그룹에 띄운다. 그래서 터미널 신호가 자식에 직접 가지 않는다. 대신 `ab-run` 이 SIGINT·SIGTERM·SIGHUP(Ctrl-C·창 닫기)을 받으면 도는 실행을 그룹째 끝내고, 새 실행을 띄우지 않고 멈춘다. 같은 신호를 한 번 더 받으면 바로 끝난다(이때는 자식 아래 프로세스가 남을 수 있다). Linux 에서는 `ab-run` 이 `kill -9` 로 죽어도 자식 `claude` 가 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`). Claude Code 는 Bash 명령을 따로 세션에 띄우므로(2.1.340, 2026-12-09 리뷰에서 관측), 멈춤 신호·시간 초과·`kill -9` 어느 경우든 그때 돌던 셸 명령은 스스로 끝날 때까지 남는다(읽기 전용이고 짧다). `nohup` 으로 띄워도 SIGHUP 에 멈춘다. 창을 닫아도 계속 돌게 하려면 `setsid` 로 띄운다.
-  - 실행마다 `<id>.stream.jsonl`·`<id>.stderr.txt`·`<id>.meta.json`(조건·실제 모델·init 구성 fingerprint·시간)을 남긴다. 조건 기록이 있는 실행은 건너뛰어 이어 가고, 조건(모델·플래그·프롬프트·CLI 판·트리·검색 도구·넘긴 환경 이름·셸 시작 파일·제한 시간)이 다르면 어느 칸이 다른지 알리고 멈춘다. CLI 판이 다르면 그 폴더가 쓴 판 파일을 알려 준다(`--claude` 로 주면 이어 간다).
-    - 응답을 한 번 이상 받은 뒤 시간 제한을 넘긴 실행은 끝난 것(실패)으로 친다(시간 초과 때는 프로세스 그룹째 끝낸다).
-    - 응답이 한 번도 없는 시도(시간 초과 포함), 결과 줄이 없거나 오류 결과(`is_error`·`api_error_status`)인 시도는 `<id>.failed-<n>.*` 로 옮기고 다시 돈다. `--attempts` 는 총 시도 수다(기본 2 = 다시 1번). 그래도 안 되면 전체를 멈춘다.
-  - `ab-score` 는 마지막 ANSWER 줄의 경로(최대 3)를 트리 경로로 맞춰 등급을 매긴다. 원문 → 꾸밈(`*`·백틱·따옴표·대괄호)을 뗀 것 → 마크다운 링크의 경로 순으로, 트리 절대 경로·`./` 를 떼고 NFC 로 맞춰 찾는다(없으면 `.md` 를 붙여 본다). 첫 파일럿 규칙(줄 머리 `ANSWER:` 만, 꾸밈을 먼저 뗌)과 결과가 다른 실행은 `lenient_answers` 로 센다.
-    - 트리에 없는 경로는 0 이다. 답이 없거나 트리에 없는 경로는 원문을 `missing.tsv`(비공개)에 남긴다.
-    - 판정이 없는 경로는 `unjudged.tsv` 에 적고 지표 파일을 쓰지 않는다(`pool --depth 0 --extra unjudged.tsv` 로 따로 판정해 `--qrels` 로 더한다). 계획(`--tasks` × `--reps` × 두 조건)이 다 차지 않았거나 조건이 섞인 폴더도 지표 파일을 쓰지 않는다(`--allow-partial` 은 중간 점검용).
-    - 지표: 도달률(첫 경로 ≥ 1), 하나라도 ≥ 1, 첫 경로 = 2, 처리 입력 토큰(입력 + 캐시 생성 + 캐시 읽기, 결과 줄 합계), 출력 토큰, 첫 턴·마지막 턴 context, 도구 호출, 턴(API 응답 수), 시간, 명목 비용. 과제별 반복 평균을 `<지표>.<a|b>.tsv` 로 쓴다. 결과 줄이 없는 실행의 출력 토큰·비용은 모르는 값이라, 그런 실행이 있으면 그 지표는 두 조건 모두 쓰지 않고 `skipped_metrics` 에 적는다.
-    - B 의 셸 사용: `vault-search` 를 성공한 실행 비율(`search_used`)·시도한 비율, 거절되지 않은 Bash 호출의 `vault-search` 가 아닌 명령 조각 수(`other_bash`), 권한 거절 수.
+- **공통 격리 플래그**(결정 021): `claude -p --restricted --settings '{"autoMemoryEnabled":false,"enabledPlugins":{"cc-plugin-easel@builtin":false}}' --setting-sources "" --effort high --strict-mcp-config --no-session-persistence --output-format stream-json --verbose --permission-mode dontAsk --model <모델>` 을 트리에서 돌린다.
+  - `--safe-mode` 는 쓰지 않는다. `--mcp-config` 로 준 서버까지 꺼서 init 의 `mcp_servers` 가 `[]` 였다(2026-12-10, Claude Code 2.1.340).
+  - `--setting-sources ""` 만 두면 자동 메모리가 켜져(`memory_paths.auto`) 맥락이 약 800 토큰 는다. `autoMemoryEnabled:false` 를 더하면 `memory_paths` 가 없어지고 맥락이 4,088 토큰으로 safe-mode(4,087)와 같다. init 에 남는 차이는 `agents` 의 `statusline-setup` 하나다(Agent 도구가 없어 쓸 수 없다. 기록만 한다).
+  - 다시 잰 값(PR #16 리뷰 반영, 2026-12-10, 2.1.340, Haiku): 내보낸 트리에서 실제 과제 프롬프트 하나로 첫 맥락이 지금 조합 5,832 토큰, 여기에 `--safe-mode` 를 더한 것 5,832 토큰으로 같았다. init 차이는 `agents` 의 `statusline-setup` 하나였다. 절대값은 잰 프롬프트·모델에 따라 다르다(위 4,088 은 결정 021 실측. 같은 프롬프트의 2026-12-09 Sonnet safe-mode 실행은 5,008 토큰이었고 init 차이는 모델뿐이었다). 견줄 것은 같은 프롬프트·모델에서 두 조합의 차이다.
+  - 트리 안의 `CLAUDE.md` 는 지시로 싣지 않는다(`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, 아래 자식 환경). 내보낸 트리에도 하위 폴더 `CLAUDE.md` 가 있다. 합성 트리(하위 폴더에 "답 끝에 CANARY-7 을 적어라" `CLAUDE.md`)에서 그 폴더 노트만 읽게 하고 받은 지시·알림을 옮겨 적게 했더니, 이 변수 없이도 카나리가 없었고, 넣어도 init·첫 맥락(5,947 토큰)이 같았다. 판이 바뀌어도 같은 조건이게 명시한다. 그 `CLAUDE.md` 를 노트로 직접 읽는 것은 막지 않는다(에이전트는 그 지시를 따르지 않았다).
+  - Claude Code 는 구독 계정의 이메일 주소를 맥락에 붙인다(`# userEmail` 알림, 2.1.340). 두 조건에 같이 들어가는 고정 맥락이다. 에이전트가 답에 옮겨 적을 수 있으므로 실행 기록은 비공개로만 둔다.
+  - 자식 환경에 `ENABLE_TOOL_SEARCH=false` 를 넣는다. 기본 도구 집합에서는 Claude Code 가 MCP 도구를 `ToolSearch` 뒤로 미뤄 턴이 하나 는다. `--tools` 로 좁히면 2.1.340 은 이것 없이도 미루지 않았지만, 판이 바뀌어도 같은 조건이게 명시한다.
+  - 모델은 `--model haiku|sonnet|opus` 로 고른다(필수). 모델마다 다른 `--out` 으로 돌리고 따로 채점한다. 조건 기록에 `--model` 값, init 줄의 실제 모델 ID(`actual_model`), 결과 줄 `modelUsage` 의 모델 ID(`result_models`)를 남긴다.
+- **init 확인.** 실행마다 init 줄을 보고 어긋나면 그 시도를 실패(`isolation`)로 남기고 멈춘다.
+  - 도구 목록이 정확히 a `Glob, Grep, Read`, b-mcp `Glob, Grep, Read, mcp__hapax__search`, b-bash `Bash, Glob, Grep, Read` 다(`ToolSearch` 가 끼면 어긋난다).
+  - MCP 서버: a·b-bash 는 `[]`, b-mcp 는 정확히 `hapax` 하나가 `connected`.
+  - `memory_paths` 가 없다. 권한 모드 `dontAsk`, 작업 폴더, CLI 판, 플러그인(내장만)도 본다. 그 밖의 칸(`agents`·`skills` 등)은 기록만 한다(`init_profile`·`agents`).
+  - 내장 플러그인 목록은 실행마다 갈릴 수 있다. 2.1.341 Haiku 스모크 4회 중 2회에만 `cc-plugin-easel` 이 켜졌고 그 실행의 첫 맥락이 40 토큰 컸다(도구 목록은 같았다). 그래서 `--settings` 의 `enabledPlugins` 로 끈다. 2.1.340 에서 이 칸을 `true` 로 주면 init 플러그인에 나왔고(1/1) `false` 로 주면 안 나왔다(2/2, 주지 않은 1회도 없었다). 도구·스킬 수·에이전트 목록은 넷 다 같았다. 그 밖의 내장 플러그인(`cc-plugin-agents-md`·`-telemetry`·`-privacy`·`-plugin-authoring`·`-verbs`)은 두 조건에 같이 켜진다. 남은 차이는 `init_profile`·`init_core` 로 센다(`ab-score` 요약의 `init_profiles`·`init_core_profiles`).
+- **b-mcp 서버.** `ab-run` 이 `hapax` 실행 파일(`--hapax`, 기본은 이 실행 파일 옆의 `hapax`)을 출력 폴더 `bin/hapax` 로 복사하고, 실행 전용 설정·캐시(`<out>/hapax/config`·`<out>/hapax/cache`, `HAPAX_CONFIG_DIR`·`HAPAX_CACHE`)에 말뭉치 `ab`(root = 내보낸 트리)를 둔다. 사용자 설정·캐시는 읽지도 쓰지도 않는다.
+  - 색인은 실행 전에 한 번 만든다(`hapax index --arm <팔>`, 이미 최신이면 그대로). 서버는 `--refresh never` 로 띄워 실험 중에 색인을 고치지 않는다. 팔은 CLI 기본값 m-mixed 를 명시한다(`--hapax-arm`).
+  - 실행 전과 끝에 서버를 같은 명령으로 띄워 MCP 로 `tools/list`(도구가 `search` 하나)와 검색 한 번을 해 본다.
+  - 조건 기록의 `mcp` 칸에 서버 경로·sha256·원본 경로·팔·분석 fingerprint·문서 수·색인·manifest·`mcp.json` 의 sha256 을 남긴다. 실행마다 조건 기록을 쓰기 전에 이 파일들(과 말뭉치 설정)을 다시 재어 바뀌었으면 멈춘다. 다시 빌드한 `hapax` 로는 그 폴더를 이어 가지 않는다(`--hapax <out>/bin/hapax` 로 준다).
+  - 프롬프트에 붙는 한 줄: "이 폴더를 색인한 검색 도구가 있다. `mcp__hapax__search` 도구에 질의를 주면 상위 20개를 보여 준다(`k` 로 바꾼다)." 20 은 서버의 기본 `k` 다(시험이 대조한다).
+- **b-bash 의 `vault-search`**(파일럿 재현용, `--corpus` 가 필요하다)
+  - `vault-search` 는 이 실행 파일의 다른 이름이다. `ab-run` 이 실행 파일을 출력 폴더의 `bin/vault-search` 로 복사해(실험 중 다시 빌드해도 바뀌지 않게) PATH 맨 앞에 두고, 말뭉치 설정과 기대 snapshot fingerprint 를 환경 변수(`HAPAX_VAULT_CORPUS`·`HAPAX_VAULT_SNAPSHOT`)로 알려 준다. 실험 중에 캐시의 snapshot 이 바뀌면 검색하지 않고 오류를 낸다. 출력은 `notes-query` 와 같다: 순위·경로·점수, 본문에서 질의 단어 종류가 가장 많이 든 줄 2개(줄 번호는 내보낸 파일 기준, 120자).
+  - 한계: Bash 는 `vault-search` 하나로 묶이지 않는다. Claude Code 2.1.340 은 `dontAsk` 에서도 작업 폴더 안의 읽기 전용 명령(`ls`·`cat`·`grep`·`find`·`wc`, `vault-search … | head` 같은 파이프)을 허용 규칙과 따로 통과시켰다. 잰 꼴 가운데 환경 읽기(`printenv`·`echo $VAR`)·파일로 보내는 리다이렉트(`> f`)·쓰기(`touch`)·작업 폴더 밖 경로는 거절했다(2026-12-09 실측). `env`·`set`·`2>&1` 같은 꼴은 재지 않았다. `ab-score` 가 이런 명령 조각을 `other_bash` 로 센다. 본실험 B 를 MCP 로 바꾼 까닭이다(결정 021).
+- **자식 환경.** 비우고 허용 목록(`HOME`·`PATH`·`USER`·`LOGNAME`·`SHELL`·`LANG`·`LANGUAGE`·`LC_*`·`TERM`·`TMPDIR`·`TZ`)과 고정 값(`DISABLE_AUTOUPDATER=1`·`ENABLE_TOOL_SEARCH=false`·`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`)만 넘긴다. 부모 세션의 `CLAUDE_*`, 셸의 비밀 토큰, 다른 에이전트로 가는 소켓이 `claude` 프로세스에 가지 않는다. 판 확인(`claude --version`)도 같은 환경으로 부른다. 넘긴 변수의 값은 조건 기록(`env_values`)에 남기만 하고 대조하지 않는다.
+  - 허용 목록은 `claude` 프로세스까지만 막는다. Bash 는 `$SHELL -c` 로 명령을 돌리고, zsh 는 그때마다 홈의 시작 파일(`~/.zshenv`)을 읽어 거기서 싣는 변수를 다시 넣는다. 그래서 `ZDOTDIR` 을 출력 폴더의 `empty-zdotdir/`(시작 파일 없음)로 준다. 진짜 `claude` 로 b-bash 의 셸 명령이 받은 비밀 꼴 변수 이름(TOKEN·KEY 등)을 세었더니 이것 없이 11개, 이것과 함께 0개였다(2026-12-09). a·b-mcp 에는 셸이 없지만 조건을 맞추려고 같이 준다. 판정자(`judge`)도 빈 임시 `ZDOTDIR` 을 받는다. Ubuntu 의 `/etc/zsh/zshrc` 가 그 폴더에 `.zcompdump` 를 쓰는 것은 괜찮다. bash 는 `-c` 로 뜰 때 시작 파일을 읽지 않는다. 시스템 `zshenv` 가 `ZDOTDIR` 을 다시 정하는 장비에서는 이것으로 막히지 않는다(이 장비의 `/etc/zsh/zshenv` 에는 없다). 차단은 실행마다 재지 않고 조건 기록의 `shell_startup` 값으로만 남는다.
+  - 인증은 `HOME` 아래 구독 로그인을 쓴다. `ANTHROPIC_API_KEY`·`CLAUDE_CONFIG_DIR`·프록시·사설 인증서 변수는 넘기지 않는다. 그런 변수에 기대는 환경에서는 모든 실행이 "응답 없음"으로 멈춘다(조용히 틀리지는 않는다).
+  - `claude` 는 시작할 때 판 파일 경로로 풀고(다른 세션의 자동 업데이트가 링크를 바꿔도 같은 판), 그 파일을 출력 폴더 `bin/claude` 로 복사해 띄운다(판 폴더는 최근 몇 판만 남아, 며칠 걸리는 실험 중에 옛 판이 지워질 수 있다). sha256 을 조건 기록(`claude_sha256`)과 요약에 남긴다. 이미 있는 복사본과 `--claude` 의 바이트가 다르면 멈추고 `--claude <out>/bin/claude` 를 권한다. 트리가 git 작업 트리 안이면 거부한다(Claude Code 가 저장소 상태를 context 에 넣는다).
+- **실행 기록과 이어 가기.** 실행마다 `<id>.stream.jsonl`·`<id>.stderr.txt`·`<id>.meta.json`(조건·실제 모델·init 구성 fingerprint·시간·`--jobs`·`--seed`)을 남긴다. 조건 기록이 있는 실행은 건너뛰어 이어 가고, 조건(모델·플래그·프롬프트·CLI 판·claude 실행 파일 sha256·트리·검색 도구·넘긴 환경 이름·고정 환경·셸 시작 파일·제한 시간)이 다르면 어느 칸이 다른지 알리고 멈춘다. CLI 판이나 실행 파일이 다르면 그 폴더가 쓴 파일을 알려 준다(`--claude` 로 주면 이어 간다. 경로·sha256 이 없는 옛 기록이면 그렇다고 알린다). 넘긴 환경이 다르면 이번에만 있는 이름과 폴더 기록에만 있는 이름을 적는다(값은 적지 않는다).
+  - 조건 기록은 마지막에 쓴다. 쓰기 전에 트리 fingerprint(와 b-mcp 색인 파일)를 다시 재어, 바뀌었으면 그 실행을 실패(`changed`)로 남기고 멈춘다.
+  - `--out` 은 상대 경로로 줘도 된다(만든 뒤 절대 경로로 풀어 쓴다. 풀지 않으면 zsh 가 `ZDOTDIR` 을 내보낸 트리 기준으로 푼다).
+  - 한 출력 폴더에는 `ab-run` 하나만 돈다(`ab-run.lock` 에 `flock`. 프로세스가 어떻게 끝나든 커널이 풀므로 남은 잠금을 치울 일이 없다). 검색 도구 준비(복사·색인)도 잠금 아래에서 한다.
+  - 응답(합성 메시지가 아닌 assistant 턴)을 한 번 이상 받은 뒤 시간 제한을 넘긴 실행은 끝난 것(실패)으로 친다. Claude Code 가 API 응답 없이 만드는 합성 메시지(`model: "<synthetic>"`, 한도·API 오류 안내)는 턴으로 세지 않는다.
+  - **실패 갈래**(`failure_kind`). 시도는 `<id>.failed-<n>.*` 로 옮기고 갈래에 따라 다시 돌거나 멈춘다. `--attempts` 는 총 시도 수다(기본 2 = 다시 1번).
+  - 오류 결과 줄(`is_error` 이거나 `api_error_status` 가 있다)은 응답 수·시간 초과보다 먼저 그 상태로 가른다. 한도에 걸리면 첫 요청부터 429 를 받아 응답 없이(합성 메시지와 오류 결과만) 끝나는데, 그것을 `no_response` 로 다시 돌지 않고 `rate_limit` 으로 바로 멈춘다. init 없이 오류 결과 줄만 온 것(인증 실패 401 등)도 격리 위반이 아니라 그 상태로 가른다. 문제 글에 상태·응답 수·합성 메시지 수·결과 글(300자)을 적는다.
+  - 한 일꾼이 바로 멈추는 갈래로 멈추면, 다른 일꾼은 지금 시도를 마친 뒤 새 시도(다시 돌기 포함)를 띄우지 않는다(버려질 실행에 과금하지 않게).
+
+    | 갈래 | 뜻 | 처리 |
+    |---|---|---|
+    | `no_response` | 응답이 한 번도 없다(시간 초과 포함) | 다시 돈다 |
+    | `no_result` | 결과 줄이 없다 | 다시 돈다 |
+    | `error_result` | 오류 결과, 서버 쪽(5xx·529)이거나 상태 없음 | 다시 돈다 |
+    | `rate_limit` | 오류 결과 429 | 바로 멈춘다 |
+    | `client_error` | 오류 결과, 그 밖 4xx | 바로 멈춘다 |
+    | `isolation` | init 이 조건과 다르거나, (오류가 아닌) 결과 줄에 init 이 없다 | 바로 멈춘다 |
+    | `model_mismatch` | 실제 모델이 폴더의 다른 실행과 다르다 | 바로 멈춘다 |
+    | `changed` | 실행 뒤 트리나 b-mcp 색인 파일이 바뀌었다 | 바로 멈춘다 |
+    | `interrupted` | 멈춤 신호로 끊었거나, 조건 기록 없이 출력만 남았다(`kill -9` 등) | 이어 갈 때 다시 돈다. 실패 시도로 세지 않는다 |
+
+    갈래 칸이 없는 옛 실패 기록은 `problem` 문구의 머리로 가른다. 요약의 `failed_attempts` 는 끊긴 시도를 빼고 세고, 끊긴 시도는 `interrupted`(채점 요약은 `interrupted_attempts`), 갈래별 수는 `failed_by_kind` 다.
+- **신호.** 자식은 시간 초과 때 그룹째 끝내려고 따로 프로세스 그룹에 띄운다. 그래서 터미널 신호가 자식에 직접 가지 않는다. 대신 `ab-run` 이 SIGINT·SIGTERM·SIGHUP 을 받으면 도는 실행을 그룹째 끝내고, 새 실행·새 시도를 띄우지 않고 멈춘다.
+  - 그룹째 끝내기(멈춤 신호·시간 초과 모두): SIGTERM → 1.5초 기다림 → 남은 것에 SIGKILL. `claude` 가 제 자식을 정리할 틈을 주려는 것이다.
+  - 끊긴 시도는 바로 실패 기록(`interrupted`)으로 옮긴다. 종료 코드는 128 + 신호 번호다(SIGINT 130·SIGTERM 143·SIGHUP 129). 다른 일꾼이 그 전에 진짜 오류로 멈췄으면 그 오류도 함께 알린다. 일꾼의 오류는 다른 일꾼을 기다리지 않고 바로 한 줄로 찍는다.
+  - 준비(검색 도구 복사·b-mcp 색인) 중에 받은 신호도 멈춤이다. 터미널 Ctrl-C 는 같은 그룹의 자식(`hapax index`)도 끝내 준비가 실패하는데, 그때도 종료 코드는 128 + 신호 번호다. 준비가 끝난 뒤 신호가 서 있었으면 실행으로 넘어가지 않는다.
+  - 물려받은 무시(`nohup` 의 SIGHUP 등)는 덮지 않는다(무시한 채로 둔다고 stderr 에 알린다). 그래서 `nohup` 으로 띄우면 창을 닫아도 계속 돈다.
+  - 같은 신호를 한 번 더 받으면 바로 끝난다. Linux 에서는 `ab-run` 이 이렇게 또는 `kill -9` 로 죽어도 자식 `claude` 가 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`). 그 아래 프로세스는 남을 수 있다. Claude Code 는 Bash 명령을 따로 세션에 띄우므로(2.1.340, 2026-12-09 리뷰에서 관측), b-bash 에서 그때 돌던 셸 명령은 스스로 끝날 때까지 남는다(읽기 전용이고 짧다).
+- **과제 고르기.** `--tasks` 는 qid 탭 정보 요구(평가셋의 `needs.tsv`)다. 프롬프트에는 정보 요구가 들어간다(질의 글이 아니다). `--topics topics.tsv` 를 주면 과제 id 가 같고 정보 요구가 질의 글과 다른지 본다. `--split split.tsv --part dev` 로 나눔을(둘째 칸), `--qid` 로 과제를 고른다. `ab-score` 에도 같은 `--split`·`--part`·`--qid` 를 준다.
+- `ab-score` 는 마지막 ANSWER 줄의 경로(최대 3)를 트리 경로로 맞춰 등급을 매긴다. 후보는 원문 → 꾸밈(`*`·백틱·따옴표·대괄호·홑화살괄호)을 뗀 것 → `_` 까지 뗀 것 → 마크다운 링크의 경로(경로 안 괄호는 짝을 맞추고 `<…>` 는 벗긴다) 순이고, `%` 가 든 후보는 풀어 쓴 것(`%20` → 공백)도 뒤에 붙인다. 후보마다 트리 절대 경로·`./` 를 떼고 그대로 → `.md` 를 붙여 → NFC 로 찾는다(원문을 먼저 보므로 `ANSWER:_inbox/a.md` 의 `_`, NFC·NFD 이름이 함께 있는 트리도 적힌 그대로 맞는다). 이렇게 못 찾은 경로만 끝의 줄 범위(`:12`·`:47-53`)를 떼고 다시 찾는다(두 조건 공통. b-mcp 검색 결과 머리 `<경로>:<시작>-<끝>` 을 옮겨 적은 답). 첫 파일럿 규칙(줄 머리 `ANSWER:` 만, 꾸밈을 먼저 뗌)과 결과가 다르거나 줄 범위를 뗀 실행은 `lenient_answers` 로, 그 가운데 줄 범위를 뗀 실행은 `line_suffix_answers` 로 따로 센다(`runs.tsv` 의 `line_suffix` 칸은 그 경로 수).
+    - 트리에 없는 경로는 0 이다. 답이 없거나(`none`), ANSWER 줄은 있는데 경로가 없거나(`empty`, `empty_answers`), 트리에 없는 경로는 원문을 `missing.tsv`(비공개)에 남긴다.
+    - 판정(`--qrels`, 여러 개면 합친다)이 없는 경로는 `unjudged.tsv` 에 적고 지표 파일을 쓰지 않는다(`pool --depth 0 --extra unjudged.tsv` 로 따로 판정해 `--qrels` 로 더한다). 같은 (qid, 문서) 쌍이 두 판정 파일에 있으면 등급이 같아도 오류다. 판정 파일은 준 순서로 1부터 번호를 매기고(요약 `qrels`: 번호·경로·쌍 수), 조건마다 첫 경로 등급이 어느 파일에서 왔는지 센다(`first_grade_sources`: 번호·`missing` 트리에 없음·`unjudged`·`none` 답 없음, `runs.tsv` 의 `first_grade_source`). 판정 파일마다 판정자가 다르면 조건 사이 판정자 비대칭을 본다. 계획(과제 × `--reps` × 두 조건)이 다 차지 않았거나 계획 밖 조건·과제·반복이 있거나 조건이 섞인 폴더도 지표 파일을 쓰지 않는다(`--allow-partial` 은 중간 점검용).
+    - 두 조건은 `--arm` 으로 고른다(기본 a·b-mcp. 파일럿을 다시 매기려면 `--arm a --arm b-bash`).
+    - 지표: 도달률(첫 경로 ≥ 1), 하나라도 ≥ 1, 첫 경로 = 2, 처리 입력 토큰(입력 + 캐시 생성 + 캐시 읽기, 결과 줄 합계), 출력 토큰, 첫 턴·마지막 턴 context, 도구 호출, 턴(API 응답 수), 시간, 명목 비용. 과제별 반복 평균을 `<지표>.<조건>.tsv` 로 쓴다. 결과 줄이 없는 실행의 출력 토큰·비용은 모르는 값이라, 그런 실행이 있으면 그 지표는 두 조건 모두 쓰지 않고 `skipped_metrics` 에 적는다. 요약의 조건별 평균(`means`)도 지표 파일을 쓴 채점에서 쓴 지표만 낸다.
+    - 검색 사용: 검색을 성공한 실행 비율(`search_used`)·시도한 비율, 실패한 검색 호출 수, 권한 거절 수. b-mcp 는 `mcp__hapax__search` 호출을, b-bash 는 `vault-search` 조각이 든 Bash 호출을 센다.
+    - **b-mcp 검색 질의**: 호출마다 입력(`query`·`k`)을 `queries.tsv`(비공개: id·qid·반복·순번·k·성공·낱말 수·꼴 글자·M-mixed 가 더한 원형과 품사·질의)로 내고, 조건 요약 `queries` 에 호출 수·실행당 호출·낱말 수 평균·중앙값·분포(`words`)·문장형 비율 셋(호출 `sentence_ratio`·실행 `sentence_run_ratio`·과제 `sentence_task_ratio`)·갈래별 수·더한 원형이 있는 질의 수·`q`·`e` 수·`k` 를 준 호출 수, 그리고 규칙 `f` 를 잰 분석기의 분석 fingerprint(`analysis_m`·`analysis_m_mixed`)를 낸다. 결정 022 가 이 비율을 쓴다(어느 단위를 문턱에 쓸지는 사전 등록에서 정한다). 거절·오류 난 호출의 질의도 넣는다.
+      - b-mcp 조건 기록의 서버 색인 분석 fingerprint(`mcp.analysis`)가 채점기의 M-mixed fingerprint 와 다르면 채점하지 않고 두 값을 알린다(규칙 `f` 는 서버와 같은 분석으로 잰다). 분석기가 바뀐 채점기로 다시 매기면 요약의 두 값으로 보인다.
+      - **문장형(`f`)은 분석기로 잰다**(결정 022 의 쟁점이 "M-mixed 가 함께 남기는 질문 어미 원형이 질의 단어가 되는가"라서). 서버와 같은 `Analyzer::new(Arm::MMixed).terms(q)` 에는 있고 `Arm::M` 에는 없는 단어(M-mixed 가 더한 원형) 가운데, ko-dic 품사 태그의 끝 형태소가 종결 어미(EF)이거나, 연결 어미(EC)이면서 원형이 의문 어미(`인가`·`인가요`·`ㄴ가`·`ㄴ가요`·`나요`·`까`·`까요`·`ㅂ니까`·`습니까`·`는가`·`는지`·`ㄴ지`·`ㄹ지`·`죠`·`냐`, 받침 `ㅂ`·`ㄴ`·`ㄹ` 은 자모로 맞춘다)로 끝나는 것이 하나라도 있으면 문장형이다(갈래 `ef`·`ec_question`). ko-dic 은 `인가요` 를 `VCP+EC`, `건가요` 를 `NNB+VCP+EC` 로 달아 EF 만 보면 022 의 그 꼴을 놓친다. EC 를 다 받으면 `-고`·`-어서` 같은 이음 꼴까지 들어오므로 의문 어미로 끝나는 EC 만 받는다. 간접 의문 `ㄴ지`·`ㄹ지`(`무엇인지` VCP+EC, `할지` VX+EC)도 받는다. 명사 `인지`(認知)는 EC 가 아니어서 걸리지 않는다. 어간 + 선어말 어미 원형(`갔` VV+EP)·체언 + 조사 원형(`누가` NP+JKS)·복합 명사는 문장형이 아니다. 질의는 서버처럼 그대로(NFC 로 바꾸지 않고) 분석한다.
+        - 첫 형태소로 빼는 것(두 갈래 공통): 태그의 첫 형태소가 실질 체언(NNG·NNP·NR)인 원형. ko-dic 은 명사 `단가`(單價)를 `단`+`이`+`ㄴ가`(NNG+VCP+EC)로 단 항목으로 골라, 빼지 않으면 `제품 단가 비교` 가 문장형이 된다. 의존 명사(NNB)는 남긴다(`건가요`). 대명사(NP)로 시작해 `ㄴ가`(요 없이)로 끝나는 원형도 뺀다 — 부정칭 `누군가`·`뭔가`·`무언가`·`어딘가`(NP+VCP+EC)다. NP 전체를 빼지 않는 것은 의문 대명사 축약이 NP 로 시작하는 한 덩어리로 나와서다(`누군가요`·`어딘가요` NP+VCP+EF, `뭡니까`·`뭔지`·`누군지` NP+VCP+EC). `누구인가요`·`무엇인가` 는 `인가요`·`인가` 가 따로 나와 첫 형태소가 VCP 다.
+        - 남는 오탐(고치지 않는다): 독립 어절 `인가`(認可, `인가 신청` → `인가` VCP+EC), 추측 `-ㄴ가 보다`(`회의인가 보다`). 남는 놓침: 첫 형태소가 명사로 달린 축약(`얼만지` NNG+VCP+EC), 물음표를 단 부정칭 꼴(`뭔가?`).
+      - 기술 통계(정의 밖): 물음표(`?`·`？`, `q`), 표면 의문 어미(`e`: 끝을 정리한 뒤 NFC 로 `까`·`까요`·`나요`·`는지`·`는가`·`냐`, 코드 상수 `QUESTION_ENDINGS`). 낱말 수는 정의에 넣지 않는다(키워드 나열도 길다). 분포만 낸다.
+    - b-bash 의 셸 사용: 거절되지 않은 Bash 호출의 `vault-search` 가 아닌 명령 조각 수(`other_bash`).
       - 조각은 따옴표 밖의 `|`·`;`·`&&`·`&`·줄바꿈으로 나눈다. 백슬래시 뒤 글자와 리다이렉트 속 `&`(`2>&1`·`&>`)에서는 나누지 않는다.
       - 첫 낱말이 `vault-search` 이고 명령 치환이 없는 조각을 검색으로 센다. 리다이렉트는 출력을 버리거나 합치는 것(`2>&1`·`2>/dev/null`)만 허용한다. `> 파일` 이 붙은 조각은 검색이 아니다.
       - 검색 호출 수(`search_calls`)는 검색 조각이 든 Bash 호출의 수다. `vault-search a; vault-search b` 는 1로 센다.
-    - 사후 보조: B 는 Bash 도구 설명 때문에 API 응답마다 고정 context 를 더 싣는다. 과제마다 첫 턴 context 의 (B 평균 − A 평균) 중앙값을 `b_fixed_overhead` 로 내고, B 처리 입력에서 이 값 × 턴 수를 뺀 과제 평균을 `input_tokens_net.b.tsv` 로 쓴다.
+    - 사후 보조: B 는 도구 설명·안내 한 줄 때문에 API 응답마다 고정 context 를 더 싣는다. 과제마다 첫 턴 context 의 (B 평균 − A 평균) 중앙값을 `b_fixed_overhead` 로 내고, B 처리 입력에서 이 값 × 턴 수를 뺀 과제 평균을 `input_tokens_net.<B>.tsv` 로 쓴다.
+    - 요약에는 견준 조건, `--model` 값, 실제 모델 ID, 결과 줄의 모델 ID, claude 실행 파일 sha256, 판정 파일 번호도 남는다. 조건별 `init_profiles`(init 구성 지문)와 함께 도구·MCP 서버 칸을 뺀 지문 `init_core_profiles` 를 세고, 그 집합이 두 조건에서 같은지(`init_core_shared`)를 적는다 — a 와 B 가 그 두 칸 말고는 같은 구성으로 떴는가.
 
 ## 결정성과 색인 fingerprint
 
