@@ -102,8 +102,10 @@ $B/hapax status --corpus notes                        # arm 마다 색인 유무
 같은 검색을 MCP 도구 하나(`search`)로 낸다. 본실험 B 조건의 도구다(A 의 Read·Grep·Glob + `search`).
 
 ```sh
-claude mcp add hapax -- /path/to/hapax mcp --corpus notes
+claude mcp add-json hapax '{"type":"stdio","command":"/path/to/hapax","args":["mcp","--corpus","notes"],"alwaysLoad":true}'
 ```
+
+서버 설정의 `"alwaysLoad": true` 는 Claude Code 가 시작할 때 이 서버의 연결을 기다리게 한다(5초 상한). `claude mcp add` 에는 이 선택지가 없다.
 
 도구 설명 원문: "이 노트 폴더를 색인한 BM25 검색이다. 상위 k 개 hit 의 점수, 파일 경로, 줄 범위, 헤딩 경로, snippet 을 낸다."
 

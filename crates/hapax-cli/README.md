@@ -39,10 +39,10 @@ hapax mcp    --corpus <이름> [--arm ws|m] [--k1 0.9 --b 0.4] [--refresh auto|n
 
 검색을 MCP 도구 하나(`search`)로 낸다. 셸을 열지 않고 검색만 에이전트에게 줄 때 쓴다. 본실험 B 조건의 도구가 이것이다: A(Read·Grep·Glob) + `search` 하나.
 
-Claude Code 에 등록한다.
+Claude Code 에 등록한다. `claude mcp add` 에는 서버 설정 `alwaysLoad` 를 넣는 선택지가 없어 `add-json` 을 쓴다.
 
 ```sh
-claude mcp add hapax -- /path/to/hapax mcp --corpus notes
+claude mcp add-json hapax '{"type":"stdio","command":"/path/to/hapax","args":["mcp","--corpus","notes"],"alwaysLoad":true}'
 ```
 
 또는 설정 파일을 만들어 `claude --mcp-config /path/to/mcp.json` 으로 넘긴다. Claude Code 에서 도구 이름은 `mcp__hapax__search` 다.
@@ -53,13 +53,16 @@ claude mcp add hapax -- /path/to/hapax mcp --corpus notes
     "hapax": {
       "command": "/path/to/hapax",
       "args": ["mcp", "--corpus", "notes"],
+      "alwaysLoad": true,
       "env": {"HAPAX_CONFIG_DIR": "/path/to/config", "HAPAX_CACHE": "/path/to/cache"}
     }
   }
 }
 ```
 
-`env` 는 설정·캐시를 기본 위치에 두지 않을 때만 필요하다.
+- `"alwaysLoad": true`(서버 설정): Claude Code 가 시작할 때 이 서버의 연결을 기다린다(5초 상한). 없으면 첫 요청의 도구 목록에 `search` 가 아직 없을 수 있다. 아래 도구 `_meta` 의 `anthropic/alwaysLoad` 는 도구를 tool search 뒤로 미루지 않게 할 뿐, 시작 때 연결을 기다리게 하지는 않는다.
+  - 서버는 `initialize` 에 답하기 전에 분석기를 싣는다. 띄우기부터 `initialize` 답까지 ws 는 3 ms, m·m-mixed 는 사전 적재로 약 0.1 s 다. 바이너리의 페이지 캐시가 비어 있으면 0.7 s 남짓이다. 둘 다 5초 상한 안이다.
+- `env` 는 설정·캐시를 기본 위치에 두지 않을 때만 필요하다.
 
 - `--corpus`·`--arm`·`--k1`·`--b`·`--refresh` 는 `hapax search` 와 같은 뜻이고 서버를 띄울 때 정한다. 에이전트는 바꿀 수 없다. 재색인 분석 스레드 수는 `search` 의 기본값이다.
 - 없는 말뭉치나 범위 밖 `--k1`·`--b` 는 띄울 때 오류로 끝난다(종료 1).
