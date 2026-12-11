@@ -71,7 +71,8 @@ enum Command {
         json: bool,
     },
     /// 단위(과제·질의)마다 값 하나씩인 두 표(`단위<탭>값`)의 쌍대 비교: Δ(B − A), bootstrap CI, 부호 뒤집기 p,
-    /// σ_d, 검출 한계. qrels·run 에서 나오지 않는 지표(에이전트 과제의 도달률·토큰 등)에 쓴다
+    /// σ_d, 검출 한계. qrels·run 에서 나오지 않는 지표(에이전트 과제의 도달률·토큰 등)에 쓴다. `--json` 에는 꼬리
+    /// 민감도(단위별 차이의 중앙값, 음·양·0 의 수, |차이| 상위 `--drop-top` 개를 뺀 평균)도 낸다
     Paired {
         #[arg(long)]
         a: PathBuf,
@@ -80,6 +81,9 @@ enum Command {
         /// 값 하나의 반올림 오차 상한(부호 뒤집기의 동점 판정 폭). 값을 그대로 적었으면 0
         #[arg(long, default_value_t = 0.0)]
         value_error: f64,
+        /// 꼬리 민감도에서 뺄 |차이| 상위 단위 수(`--json` 의 `trimmed_mean`)
+        #[arg(long, default_value_t = 5)]
+        drop_top: usize,
         /// bootstrap 재표집 횟수
         #[arg(long, default_value_t = 10_000)]
         bootstrap: usize,
@@ -247,6 +251,7 @@ fn main() -> Result<()> {
             a,
             b,
             value_error,
+            drop_top,
             bootstrap,
             permutations,
             seed,
@@ -264,7 +269,7 @@ fn main() -> Result<()> {
             };
             let a_values = hapax_eval::paired::read_values(&a)?;
             let b_values = hapax_eval::paired::read_values(&b)?;
-            let result = paired(&a_values, &b_values, value_error, &config)?;
+            let result = paired(&a_values, &b_values, value_error, drop_top, &config)?;
             let mut out = io::stdout().lock();
             if json {
                 serde_json::to_writer_pretty(&mut out, &result)?;

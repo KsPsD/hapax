@@ -49,6 +49,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+use hapax_cli::query::MAX_K;
 use hapax_eval::stats::SplitMix64;
 use hapax_eval::trec::Qrels;
 use serde::{Deserialize, Serialize};
@@ -2644,6 +2645,10 @@ pub struct RunScore {
     pub synthetic: usize,
     pub tool_calls: usize,
     pub tools_used: BTreeMap<String, usize>,
+    /// Read·Grep·Glob 호출 수([`RunScore::tools_used`] 의 그 이름 수). `tool_calls` 처럼 거절·오류 난 호출도 센다.
+    pub read_calls: usize,
+    pub grep_calls: usize,
+    pub glob_calls: usize,
     pub tool_errors: usize,
     /// 결과 줄의 권한 거절 수.
     pub permission_denials: usize,
@@ -2655,6 +2660,11 @@ pub struct RunScore {
     pub other_bash: usize,
     /// b-mcp 검색 호출의 입력(나온 순서).
     pub queries: Vec<SearchQuery>,
+    /// 이 실행의 MCP 검색 서버 hit 수 상한: 조건 기록의 `mcp.max_k`, 그 칸이나 서버 기록이 없으면(b-mcp·옛 기록)
+    /// `hapax_cli::query::MAX_K`(50). 검색 hit 가 이보다 많은 호출이 있으면 채점이 미완이다([`score`]).
+    pub search_max_k: usize,
+    /// 조건 기록의 실행 시작 시각(유닉스 초).
+    pub started_unix: u64,
     /// 모든 도구 결과 글의 UTF-8 바이트 합([`ToolOutput::bytes`], 오류 결과 포함)과 도구별 몫. 검색은 [`MCP_TOOL`],
     /// 그 밖(`other`)은 Bash(b-bash 의 `vault-search` 결과도 여기다)·이름 모를 결과 등이다.
     pub result_bytes: u64,
@@ -2895,6 +2905,12 @@ pub fn score_run(
         };
         bytes[slot] += output.bytes as u64;
     }
+    let calls_named = |name: &str| tools_used.get(name).copied().unwrap_or(0);
+    let (read_calls, grep_calls, glob_calls) = (
+        calls_named("Read"),
+        calls_named("Grep"),
+        calls_named("Glob"),
+    );
     RunScore {
         id: log.id.clone(),
         qid: log.qid.clone(),
@@ -2923,6 +2939,9 @@ pub fn score_run(
         synthetic: transcript.synthetic,
         tool_calls: transcript.tool_uses.len(),
         tools_used,
+        read_calls,
+        grep_calls,
+        glob_calls,
         tool_errors: transcript.tool_results.values().filter(|e| **e).count(),
         permission_denials: transcript
             .result
@@ -2933,6 +2952,8 @@ pub fn score_run(
         search_failures,
         other_bash,
         queries,
+        search_max_k: log.mcp.as_ref().and_then(|m| m.max_k).unwrap_or(MAX_K),
+        started_unix: log.started_unix,
         result_bytes: bytes.iter().sum(),
         search_result_bytes: bytes[0],
         read_result_bytes: bytes[1],
@@ -3061,6 +3082,17 @@ pub struct ArmSummary {
     pub init_core_profiles: BTreeMap<String, usize>,
     /// 플러그인 이름 묶음별 실행 수.
     pub plugin_sets: BTreeMap<String, usize>,
+    /// 이 조건 실행의 시작 시각 범위(조건 기록 `started_unix`). 채점에 든 실행만 본다 — 실패 시도
+    /// (`<id>.failed-<n>.meta.json`)는 id 가 본 실행과 같아 넣으면 두 번 센다.
+    pub started: StartedRange,
+}
+
+/// 조건별 실행 시작 시각 범위([`ArmSummary::started`]): 가장 이른·늦은 `started_unix`(유닉스 초)와 그 실행 수.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct StartedRange {
+    pub first_unix: u64,
+    pub last_unix: u64,
+    pub runs: usize,
 }
 
 /// 채점에 쓴 판정 파일(`--qrels` 순서, 번호는 1부터).
@@ -3110,6 +3142,108 @@ pub struct QueryStats {
     /// 여기서 보인다. MCP 검색 서버 색인의 분석 fingerprint 는 M-mixed 값과 같아야 채점이 돈다([`score`]).
     pub analysis_m: String,
     pub analysis_m_mixed: String,
+    /// 에이전트가 준 `k`(`queries.tsv` 의 `k` 칸 글, 주지 않았으면 `-`) → 호출 수. 거절·오류 난 호출도 센다. 수
+    /// 차례로 적는다([`KArg`]).
+    pub k_values: BTreeMap<KArg, usize>,
+    /// 그 실행의 서버 상한([`RunScore::search_max_k`])보다 큰 `k` 를 준 호출 수와, 그 가운데 거절·오류 난 호출 수(`ok`
+    /// 거짓). `k` 를 주지 않은 호출과 수로 읽히지 않는 `k` 는 세지 않는다. 문자열 `"30"` 은 `queries.tsv` 처럼 30 으로
+    /// 읽는다.
+    pub k_over_cap_calls: usize,
+    pub k_over_cap_failed: usize,
+    /// 성공한 호출 하나의 hit 수 최댓값. 성공한 호출이 없으면 쓰지 않는다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_hits: Option<usize>,
+    /// 검색 결과 안 관련 노트 순위의 구간(호출·실행 단위).
+    pub rel_ranks: SearchRanks,
+}
+
+/// [`QueryStats::k_values`] 의 열쇠: `queries.tsv` 의 `k` 칸 글. 생략(`-`), 수로 읽히는 글(값 차례, 같은 값이면 글자
+/// 차례), 그 밖의 글(글자 차례) 순으로 놓는다 — 글자 차례면 `5` 가 `30` 뒤에 온다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KArg(pub String);
+
+impl KArg {
+    /// 수로 읽은 값(유한한 것만).
+    fn number(&self) -> Option<f64> {
+        self.0.parse::<f64>().ok().filter(|v| v.is_finite())
+    }
+
+    fn class(&self) -> u8 {
+        if self.0 == "-" {
+            0
+        } else if self.number().is_some() {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+impl Ord for KArg {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.class()
+            .cmp(&other.class())
+            .then_with(|| match (self.number(), other.number()) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                _ => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| self.0.cmp(&other.0))
+    }
+}
+
+impl PartialOrd for KArg {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Serialize for KArg {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+/// 관련 노트 순위(1부터)의 구간별 수: 1–5, 6–10, 11–20, 21 이상, 없음(`-`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct RankBands {
+    #[serde(rename = "1-5")]
+    pub top5: usize,
+    #[serde(rename = "6-10")]
+    pub top10: usize,
+    #[serde(rename = "11-20")]
+    pub top20: usize,
+    #[serde(rename = "21-")]
+    pub beyond: usize,
+    pub none: usize,
+}
+
+impl RankBands {
+    fn add(&mut self, rank: Option<usize>) {
+        match rank {
+            None => self.none += 1,
+            Some(..=5) => self.top5 += 1,
+            Some(6..=10) => self.top10 += 1,
+            Some(11..=20) => self.top20 += 1,
+            Some(_) => self.beyond += 1,
+        }
+    }
+}
+
+/// MCP 검색 결과 안 관련 노트 순위의 구간([`QueryStats::rel_ranks`]). 판정 없는 hit 는 관련 아님으로 세므로 순위는
+/// 하한이고, `none` 은 "판정된 관련 노트가 없었다"다([`RunScore::search_rel_rank`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchRanks {
+    /// 호출 단위의 분모: 성공한 검색 호출 수(거절·오류 난 호출은 순위가 없어 어느 구간에도 들지 않는다).
+    pub calls: usize,
+    /// 호출마다 등급 ≥ 1·등급 2 첫 순위(`queries.tsv` 의 `rel_rank`·`rel2_rank`)의 구간.
+    pub call_rel: RankBands,
+    pub call_rel2: RankBands,
+    /// 실행 단위의 분모: 성공한 검색이 하나라도 있는 실행 수(검색이 없는 실행의 `-` 는 "관련 노트가 없었다"가 아니다).
+    pub runs: usize,
+    /// 실행마다 `search_rel_rank`·`first_search_rel_rank`·`search_rel2_rank` 의 구간.
+    pub run_rel: RankBands,
+    pub run_first_rel: RankBands,
+    pub run_rel2: RankBands,
 }
 
 fn ratio(n: usize, of: usize) -> f64 {
@@ -3167,6 +3301,33 @@ fn query_stats(
         task.1 |= any;
     }
     let sentence_tasks = tasks.values().filter(|(_, any)| *any).count();
+    // 준 `k`·상한 초과·hit 최댓값·관련 순위 구간(결정 026). 상한은 실행마다 조건 기록에서 온다.
+    let mut k_values: BTreeMap<KArg, usize> = BTreeMap::new();
+    let (mut k_over_cap_calls, mut k_over_cap_failed) = (0, 0);
+    let mut max_hits = None;
+    let mut rel_ranks = SearchRanks::default();
+    for run in runs {
+        for q in &run.queries {
+            let k = KArg(q.k.clone().unwrap_or_else(|| "-".to_owned()));
+            if q.k.is_some() && k.number().is_some_and(|k| k > run.search_max_k as f64) {
+                k_over_cap_calls += 1;
+                k_over_cap_failed += usize::from(!q.ok);
+            }
+            *k_values.entry(k).or_insert(0) += 1;
+            if let Some(h) = &q.hits {
+                max_hits = max_hits.max(Some(h.hits));
+                rel_ranks.calls += 1;
+                rel_ranks.call_rel.add(h.rel_rank);
+                rel_ranks.call_rel2.add(h.rel2_rank);
+            }
+        }
+        if run.search_calls > 0 {
+            rel_ranks.runs += 1;
+            rel_ranks.run_rel.add(run.search_rel_rank);
+            rel_ranks.run_first_rel.add(run.first_search_rel_rank);
+            rel_ranks.run_rel2.add(run.search_rel2_rank);
+        }
+    }
     Ok(Some(QueryStats {
         calls: queries.len(),
         calls_per_run: queries.len() as f64 / runs.len() as f64,
@@ -3188,6 +3349,11 @@ fn query_stats(
         with_k: queries.iter().filter(|q| q.k.is_some()).count(),
         analysis_m: fingerprints.m.clone(),
         analysis_m_mixed: fingerprints.m_mixed.clone(),
+        k_values,
+        k_over_cap_calls,
+        k_over_cap_failed,
+        max_hits,
+        rel_ranks,
     }))
 }
 
@@ -3212,7 +3378,8 @@ pub struct ScoreSummary {
     /// 과제·조건별 반복 수의 최소·최대.
     pub reps_min: usize,
     pub reps_max: usize,
-    /// 계획(과제 × 반복 × 두 조건)이 다 찼나. 어긋난 곳은 `incomplete`.
+    /// 계획(과제 × 반복 × 두 조건)이 다 찼고 서버가 상한을 지켰나. 어긋난 곳은 `incomplete`(검색 hit 가 그 실행의
+    /// 상한을 넘은 실행 포함).
     pub complete: bool,
     pub incomplete: Vec<String>,
     /// `--skip-arm` 으로 채점 전에 뺀 실행 수(조건별, 실패 시도는 세지 않는다). 뺀 것이 없으면 쓰지 않는다.
@@ -3234,7 +3401,7 @@ pub struct ScoreSummary {
 /// 지표 이름과 실행에서 값을 꺼내는 법(None = 아직 모름).
 type Metric = (&'static str, fn(&RunScore) -> Option<f64>);
 
-const METRICS: [Metric; 13] = [
+const METRICS: [Metric; 17] = [
     ("reach", |s| s.reach),
     ("any", |s| s.any),
     ("top2", |s| s.top2),
@@ -3250,16 +3417,35 @@ const METRICS: [Metric; 13] = [
     ("search_result_bytes", |s| {
         Some(s.search_result_bytes as f64)
     }),
+    // 결정 026: 성공한 검색 호출 수(`runs.tsv` 의 `search_calls` 칸과 같은 뜻)와 종류별 도구 호출 수(`tool_calls`
+    // 처럼 거절·오류 난 호출도 센다).
+    ("search_calls", |s| Some(s.search_calls as f64)),
+    ("read_calls", |s| Some(s.read_calls as f64)),
+    ("grep_calls", |s| Some(s.grep_calls as f64)),
+    ("glob_calls", |s| Some(s.glob_calls as f64)),
 ];
 
 /// 지표 파일은 쓰지 않고 요약의 조건별 평균(`means`)에만 내는 값.
 const MEAN_ONLY: [Metric; 1] = [("search_hits", |s| Some(s.search_hits as f64))];
 
-/// MCP 검색 결과(b-mcp·b-mcp-k10)에서만 재는 값. b-bash 의 검색(`vault-search`)은 Bash 결과라 검색 바이트·hit 로
-/// 가르지 못한다. 한쪽이 b-bash 면 0 이 "검색 결과 0 B·hit 0"으로 읽히지 않게 지표 파일·평균을 내지 않고
-/// `skipped_metrics` 에 [`B_MCP_ONLY_REASON`] 으로 적는다.
-const B_MCP_ONLY: [&str; 2] = ["search_result_bytes", "search_hits"];
+/// MCP 검색(b-mcp·b-mcp-k10)에서만 재는 값과, 한쪽이 b-bash 일 때 빼는 사유. 한쪽이 b-bash 면 지표 파일·평균을 내지
+/// 않고 `skipped_metrics` 에 사유를 적는다.
+/// - 결과 바이트·hit: b-bash 의 검색(`vault-search`)은 Bash 결과라 검색 바이트·hit 로 가르지 못한다(0 이 "검색 결과
+///   0 B·hit 0"으로 읽히지 않게).
+/// - 검색 호출 수: b-bash 는 `vault-search` 조각이 든 Bash 호출 수라(`vault-search a; vault-search b` 가 1) MCP 검색
+///   호출과 단위가 다르다.
+const B_MCP_ONLY: [(&str, &str); 3] = [
+    ("search_result_bytes", B_MCP_ONLY_REASON),
+    ("search_hits", B_MCP_ONLY_REASON),
+    ("search_calls", B_BASH_CALLS_REASON),
+];
 const B_MCP_ONLY_REASON: &str = "b-bash 의 검색 결과는 Bash 결과(other_result_bytes)에 든다";
+const B_BASH_CALLS_REASON: &str =
+    "b-bash 의 검색 호출은 vault-search 조각이 든 Bash 호출 수라 MCP 검색 호출과 단위가 다르다";
+
+/// 반복이 둘 이상인 채점에서 반복마다 따로도 쓰는 지표(`<지표>.<조건>.r<n>.tsv`, 과제별 그 반복의 값). 같은 조건의
+/// 반복끼리 견주는 보정(A/A)용이다(결정 026).
+const PER_REP: [&str; 2] = ["reach", "input_tokens"];
 
 /// 지표 파일이 아닌 덧붙인 출력의 이름 머리(`<머리>.<조건>.tsv`). 지난 채점의 것을 지울 때 함께 지운다.
 const EXTRA_OUTPUTS: [&str; 2] = ["search_used", "input_tokens_net"];
@@ -3269,6 +3455,7 @@ fn all_tools() -> &'static [Tools] {
 }
 
 /// 조건 이름이 붙은 지난 채점 출력인가(모든 조건 이름을 본다 — 조건을 바꿔 다시 채점해도 옛 파일이 남지 않게).
+/// 반복별 파일([`PER_REP`])은 반복 번호와 상관없이 지운다(반복 수를 줄여 다시 채점해도 남지 않게).
 fn is_metric_output(name: &str) -> bool {
     let all = all_tools();
     METRICS
@@ -3285,6 +3472,13 @@ fn is_metric_output(name: &str) -> bool {
             .map(|(metric, _)| *metric)
             .chain(EXTRA_OUTPUTS)
             .any(|head| name == format!("{head}.b.tsv"))
+        || PER_REP.iter().any(|head| {
+            all.iter().any(|tools| {
+                name.strip_prefix(&format!("{head}.{}.r", tools.name()))
+                    .and_then(|rest| rest.strip_suffix(".tsv"))
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
 }
 
 fn mean(values: &[f64]) -> f64 {
@@ -3486,10 +3680,10 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         }
     }
 
-    // 새 칸(`line_suffix`·`first_grade_source`·`init_core`, 도구 결과 크기·검색 hit 칸)은 끝에 붙인다(앞 칸의
-    // 자리는 그대로).
+    // 새 칸(`line_suffix`·`first_grade_source`·`init_core`, 도구 결과 크기·검색 hit 칸, 종류별 도구 호출 수)은 끝에
+    // 붙인다(앞 칸의 자리는 그대로).
     let mut table = String::from(
-        "id\tqid\trep\ttools\ttimed_out\tresult_before_timeout\tanswered\tanswer_format\tgrades\tmissing\treach\tany\ttop2\tinput_tokens\toutput_tokens\tthinking_tokens\tfirst_context\tlast_context\tturn_input_tokens\tturns\ttool_calls\ttools_used\ttool_errors\tpermission_denials\tsearch_calls\tsearch_failures\tother_bash\twall_secs\tcost_usd\tinit_profile\tline_suffix\tfirst_grade_source\tinit_core\tresult_bytes\tsearch_result_bytes\tread_result_bytes\tgrep_result_bytes\tglob_result_bytes\tother_result_bytes\tsearch_hits\tsearch_unjudged_hits\tsearch_offtree_hits\tsearch_rel_rank\tfirst_search_rel_rank\tsearch_rel2_rank\n",
+        "id\tqid\trep\ttools\ttimed_out\tresult_before_timeout\tanswered\tanswer_format\tgrades\tmissing\treach\tany\ttop2\tinput_tokens\toutput_tokens\tthinking_tokens\tfirst_context\tlast_context\tturn_input_tokens\tturns\ttool_calls\ttools_used\ttool_errors\tpermission_denials\tsearch_calls\tsearch_failures\tother_bash\twall_secs\tcost_usd\tinit_profile\tline_suffix\tfirst_grade_source\tinit_core\tresult_bytes\tsearch_result_bytes\tread_result_bytes\tgrep_result_bytes\tglob_result_bytes\tother_result_bytes\tsearch_hits\tsearch_unjudged_hits\tsearch_offtree_hits\tsearch_rel_rank\tfirst_search_rel_rank\tsearch_rel2_rank\tread_calls\tgrep_calls\tglob_calls\n",
     );
     // 순위가 없으면 `-`(queries.tsv 와 같다).
     let rank = |r: Option<usize>| r.map_or("-".to_owned(), |r| r.to_string());
@@ -3546,7 +3740,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         )?;
         writeln!(
             table,
-            "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             s.result_bytes,
             s.search_result_bytes,
             s.read_result_bytes,
@@ -3558,7 +3752,10 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             s.search_offtree_hits,
             rank(s.search_rel_rank),
             rank(s.first_search_rel_rank),
-            rank(s.search_rel2_rank)
+            rank(s.search_rel2_rank),
+            s.read_calls,
+            s.grep_calls,
+            s.glob_calls
         )?;
         // 답이 없거나 트리에 없는 경로는 원문을 남겨 형식 탓인지 눈으로 볼 수 있게 한다(비공개 출력).
         if !s.answered {
@@ -3666,6 +3863,21 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             incomplete.push(format!("{}: 계획 밖 반복", s.id));
         }
     }
+    // 검색 hit 가 그 실행의 서버 상한을 넘는 호출이 있으면 상한 조건이 선 것이 아니다(결정 026). 실행마다 한 줄,
+    // N 은 그 실행 호출의 hit 최댓값이다.
+    for s in &scores {
+        let most = s
+            .queries
+            .iter()
+            .filter_map(|q| q.hits.map(|h| h.hits))
+            .max();
+        if let Some(most) = most.filter(|most| *most > s.search_max_k) {
+            incomplete.push(format!(
+                "{}: 검색 hit {most} 이 상한 {} 을 넘는다",
+                s.id, s.search_max_k
+            ));
+        }
+    }
     let complete = incomplete.is_empty();
     let tasks: BTreeSet<&str> = scores.iter().map(|s| s.qid.as_str()).collect();
     let paired: Vec<&str> = tasks
@@ -3689,8 +3901,8 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
     let mut b_fixed_overhead = None;
     if metrics_written {
         if options.arms.contains(&Tools::BBash) {
-            for metric in B_MCP_ONLY {
-                skipped_metrics.insert(metric.to_owned(), B_MCP_ONLY_REASON.to_owned());
+            for (metric, reason) in B_MCP_ONLY {
+                skipped_metrics.insert(metric.to_owned(), reason.to_owned());
             }
         }
         for (metric, value) in METRICS {
@@ -3722,6 +3934,37 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
                     options.out.join(format!("{metric}.{}.tsv", tools.name())),
                     &texts[slot],
                 )?;
+            }
+        }
+        // 반복별 파일(보정용 A/A, 결정 026): 반복이 둘 이상이면 과제마다 그 반복 실행 하나의 값. 과제 평균 파일을
+        // 쓴 지표만 쓴다(값이 빠진 실행이 있으면 위에서 빠졌다). 그 반복이 없는 과제(`--allow-partial`)는 줄이 없다.
+        if options.reps >= 2 {
+            for (metric, value) in METRICS
+                .into_iter()
+                .filter(|(metric, _)| PER_REP.contains(metric))
+            {
+                if skipped_metrics.contains_key(metric) {
+                    continue;
+                }
+                for tools in options.arms {
+                    for rep in 1..=options.reps {
+                        let mut text = String::new();
+                        for qid in &paired {
+                            let run = groups[&((*qid).to_owned(), tools)]
+                                .iter()
+                                .find(|s| s.rep == rep);
+                            if let Some(v) = run.and_then(|s| value(s)) {
+                                writeln!(text, "{qid}\t{v}")?;
+                            }
+                        }
+                        fs::write(
+                            options
+                                .out
+                                .join(format!("{metric}.{}.r{rep}.tsv", tools.name())),
+                            text,
+                        )?;
+                    }
+                }
             }
         }
         // 검색 도구가 있는 조건마다(a 는 없다).
@@ -3822,6 +4065,11 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             init_profiles: BTreeMap::new(),
             init_core_profiles: BTreeMap::new(),
             plugin_sets: BTreeMap::new(),
+            started: StartedRange {
+                first_unix: runs.iter().map(|s| s.started_unix).min().unwrap_or(0),
+                last_unix: runs.iter().map(|s| s.started_unix).max().unwrap_or(0),
+                runs: runs.len(),
+            },
         };
         if metrics_written {
             for (metric, value) in METRICS.into_iter().chain(MEAN_ONLY) {
@@ -4210,6 +4458,26 @@ echo "$result"
         };
         assert!(raw("p1.r1.b-mcp")["mcp"].get("max_k").is_none());
         assert_eq!(raw("p1.r1.b-mcp-k10")["mcp"]["max_k"], 10);
+        // 사전 확인에서 본 자르기(`cut_check`)도 상한 조건의 기록에만 실린다(준비물의 것 그대로, 두 실행 모두).
+        for id in ["p1.r1.b-mcp-k10", "p2.r1.b-mcp-k10"] {
+            assert_eq!(
+                raw(id)["mcp"]["cut_check"],
+                serde_json::json!({"query": "노트", "uncapped_hits": 20, "capped_hits": 10, "tested": true}),
+                "{id}"
+            );
+        }
+        for id in ["p1.r1.b-mcp", "p2.r1.b-mcp"] {
+            assert!(raw(id)["mcp"].get("cut_check").is_none(), "{id}");
+        }
+        assert_eq!(
+            k10.mcp
+                .as_ref()
+                .unwrap()
+                .cut_check
+                .as_ref()
+                .map(|c| c.capped_hits),
+            Some(10)
+        );
         // 조건 대조에서 두 조건은 플래그·프롬프트·검색 도구만 다르다.
         assert_eq!(
             k10.condition_differences(&b_mcp),
@@ -6415,13 +6683,21 @@ echo "$result"
         assert_eq!(
             header.strip_prefix(old),
             Some(
-                "\tresult_bytes\tsearch_result_bytes\tread_result_bytes\tgrep_result_bytes\tglob_result_bytes\tother_result_bytes\tsearch_hits\tsearch_unjudged_hits\tsearch_offtree_hits\tsearch_rel_rank\tfirst_search_rel_rank\tsearch_rel2_rank"
+                "\tresult_bytes\tsearch_result_bytes\tread_result_bytes\tgrep_result_bytes\tglob_result_bytes\tother_result_bytes\tsearch_hits\tsearch_unjudged_hits\tsearch_offtree_hits\tsearch_rel_rank\tfirst_search_rel_rank\tsearch_rel2_rank\tread_calls\tgrep_calls\tglob_calls"
             )
         );
-        assert!(rows.iter().all(|row| row.len() == 45), "{table}");
+        assert!(rows.iter().all(|row| row.len() == 48), "{table}");
         let new = |id: &str| -> Vec<&str> {
-            rows.iter().find(|row| row[0] == id).unwrap()[33..].to_vec()
+            rows.iter().find(|row| row[0] == id).unwrap()[33..45].to_vec()
         };
+        // 종류별 도구 호출 수(PR #20 칸): 두 실행 모두 Read 하나.
+        for id in ["p1.r1.a", "p1.r1.b-mcp"] {
+            assert_eq!(
+                rows.iter().find(|row| row[0] == id).unwrap()[45..],
+                ["1", "0", "0"],
+                "{id}"
+            );
+        }
         // 검색 바이트에는 실패한 호출의 오류 결과도 든다. 트리에 없는 zz.md 는 트리 밖이자 판정 없음이다.
         let search = (hits.len() + failed.len()).to_string();
         let total = (hits.len() + failed.len() + 2).to_string();
@@ -6476,6 +6752,17 @@ echo "$result"
             (hits.len() + failed.len()) as f64
         );
         assert_eq!(means("a")["result_bytes"], 2.0);
+        // 검색 호출 수(성공만): a 는 0 으로 써서 쌍대 비교가 된다. 종류별 호출 수도 두 조건 모두.
+        assert_eq!(read_out(&out, "search_calls.a.tsv"), "p1\t0\n");
+        assert_eq!(read_out(&out, "search_calls.b-mcp.tsv"), "p1\t1\n");
+        assert_eq!(read_out(&out, "read_calls.a.tsv"), "p1\t1\n");
+        assert_eq!(read_out(&out, "read_calls.b-mcp.tsv"), "p1\t1\n");
+        assert_eq!(read_out(&out, "grep_calls.b-mcp.tsv"), "p1\t0\n");
+        assert_eq!(means("b-mcp")["search_calls"], 1.0);
+        // 반복이 하나면 반복별 파일이 없다.
+        assert!(
+            !out.join("reach.a.r1.tsv").exists() && !out.join("input_tokens.b-mcp.r1.tsv").exists()
+        );
         // search_hits 는 지표 파일을 쓰지 않는다. b-mcp 와 견주면 검색 칸을 빼지 않는다.
         assert!(!out.join("search_hits.a.tsv").exists());
         assert!(
@@ -6513,6 +6800,24 @@ echo "$result"
             !out_bash.join("search_result_bytes.a.tsv").exists()
                 && !out_bash.join("search_result_bytes.b-bash.tsv").exists()
         );
+        // 검색 호출 수도 뺀다(b-bash 는 vault-search 조각이 든 Bash 호출 수라 단위가 다르다). 종류별 호출 수는 낸다.
+        assert_eq!(
+            summary
+                .skipped_metrics
+                .get("search_calls")
+                .map(String::as_str),
+            Some(B_BASH_CALLS_REASON)
+        );
+        assert!(
+            !out_bash.join("search_calls.a.tsv").exists()
+                && !out_bash.join("search_calls.b-bash.tsv").exists()
+        );
+        assert!(
+            !summary.arms["a"].means.contains_key("search_calls")
+                && !summary.arms["b-bash"].means.contains_key("search_calls")
+        );
+        assert_eq!(read_out(&out_bash, "read_calls.a.tsv"), "p1\t1\n");
+        assert_eq!(read_out(&out_bash, "read_calls.b-bash.tsv"), "p1\t0\n");
         assert_eq!(read_out(&out_bash, "result_bytes.a.tsv"), "p1\t2\n");
         assert!(summary.arms["b-bash"].means.contains_key("result_bytes"));
         fs::remove_dir_all(&dir).unwrap();
@@ -6778,5 +7083,454 @@ echo "$result"
             "{error:#}"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 결정 026 이 보고할 수: 검색·종류별 도구 호출 수 지표 파일, 준 `k` 분포·상한 초과·호출당 최대 hit, 관련 순위
+    /// 구간(호출·실행 단위), 반복별 파일, 조건별 시작 시각 범위. hit 가 그 실행의 서버 상한을 넘으면 미완이다.
+    #[test]
+    fn score_reports_k_ranks_calls_and_reps() {
+        let dir = std::env::temp_dir().join(format!("hapax-ab-extras-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (tree, runs, out) = (dir.join("tree"), dir.join("runs"), dir.join("score"));
+        fs::create_dir_all(&tree).unwrap();
+        fs::create_dir_all(&runs).unwrap();
+        let names: Vec<String> = (0..25).map(|i| format!("n{i:02}.md")).collect();
+        for name in &names {
+            fs::write(tree.join(name), "x\n").unwrap();
+        }
+        let (fp, _, _) = notes::tree_fingerprint(&tree).unwrap();
+        // p1: n02 등급 1, n12 등급 2. p2: n07 등급 2, n23 등급 1. 나머지는 0.
+        let graded = |qid: &str, i: usize| match (qid, i) {
+            ("p1", 2) | ("p2", 23) => 1,
+            ("p1", 12) | ("p2", 7) => 2,
+            _ => 0,
+        };
+        let mut judged = String::new();
+        for qid in ["p1", "p2"] {
+            for (i, name) in names.iter().enumerate() {
+                judged.push_str(&format!(
+                    "{qid} 0 {} {}\n",
+                    notes::docid(name),
+                    graded(qid, i)
+                ));
+            }
+        }
+        let qrels = dir.join("all.qrels");
+        fs::write(&qrels, judged).unwrap();
+        let root = tree.to_str().unwrap();
+        let paths: Vec<String> = names.iter().map(|name| format!("{root}/{name}")).collect();
+        let hits_text = |hits: &[usize]| {
+            let hits: Vec<FakeHit<'_>> = hits
+                .iter()
+                .map(|&i| (paths[i].as_str(), Some([1, 1]), &[][..]))
+                .collect();
+            search_output(&hits, false)
+        };
+        // 검색 호출(준 k, 성공, hit 노트 번호)과 다른 도구 호출(이름, 오류)을 한 턴에 넣는다. 실패한 검색은 오류 결과다.
+        type Call = (Option<Value>, bool, Vec<usize>);
+        let events = |calls: &[Call], others: &[(&str, bool)]| -> Vec<Value> {
+            let mut uses = Vec::new();
+            let mut results = Vec::new();
+            for (n, (k, ok, hits)) in calls.iter().enumerate() {
+                let mut input = serde_json::json!({"query": "노트"});
+                if let Some(k) = k {
+                    input["k"] = k.clone();
+                }
+                let id = format!("s{n}");
+                uses.push(serde_json::json!({"type": "tool_use", "id": id, "name": MCP_TOOL, "input": input}));
+                let text = if *ok {
+                    hits_text(hits)
+                } else {
+                    "검색 실패".to_owned()
+                };
+                results.push(
+                    serde_json::json!({"type": "tool_result", "tool_use_id": id, "is_error": !ok,
+                    "content": [{"type": "text", "text": text}]}),
+                );
+            }
+            for (n, (name, error)) in others.iter().enumerate() {
+                let id = format!("t{n}");
+                uses.push(
+                    serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": {}}),
+                );
+                results.push(serde_json::json!({"type": "tool_result", "tool_use_id": id, "is_error": error, "content": "x"}));
+            }
+            vec![
+                serde_json::json!({"type": "assistant", "message": {"content": uses}}),
+                serde_json::json!({"type": "user", "message": {"content": results}}),
+            ]
+        };
+        let analysis = hapax_core::analysis::hex(
+            &hapax_core::analysis::Analyzer::new(hapax_core::analysis::Arm::MMixed)
+                .unwrap()
+                .fingerprint()
+                .unwrap(),
+        );
+        // 실행 하나: 조건 기록의 서버 상한(b-mcp 는 칸 없음)·시작 시각·처리 입력(결과 줄 1 + 캐시 읽기)을 채운다.
+        let write = |id: &str,
+                     answer: &str,
+                     calls: &[Call],
+                     others: &[(&str, bool)],
+                     started: u64,
+                     input: u64| {
+            let tools = if id.ends_with("k10") {
+                Tools::BMcpK10
+            } else {
+                Tools::BMcp
+            };
+            write_run_with(&runs, id, tools, answer, &fp, &events(calls, others));
+            let meta = runs.join(format!("{id}.meta.json"));
+            let mut log: RunLog = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+            log.mcp = Some(McpRecord {
+                binary: "/o/bin/hapax".into(),
+                binary_sha256: "b".into(),
+                source: "/x/hapax".into(),
+                arm: "m-mixed".into(),
+                analysis: analysis.clone(),
+                refresh: "never".into(),
+                corpus: "ab".into(),
+                docs: 25,
+                index_sha256: "i".into(),
+                manifest_sha256: "m".into(),
+                config_sha256: "c".into(),
+                max_k: tools.mcp_max_k(),
+                cut_check: None,
+            });
+            log.started_unix = started;
+            fs::write(&meta, serde_json::to_string(&log).unwrap()).unwrap();
+            let stream = runs.join(format!("{id}.stream.jsonl"));
+            let text = fs::read_to_string(&stream).unwrap();
+            let text = text.replace(
+                "\"cache_read_input_tokens\":9",
+                &format!("\"cache_read_input_tokens\":{}", input - 1),
+            );
+            fs::write(&stream, text).unwrap();
+        };
+        let k = |v: Value| Some(v);
+        let all: Vec<usize> = (0..25).collect();
+        // p2 의 관련 노트(n07·n23)가 24위에야 나오는 결과: 둘을 빼고 나머지 23개 뒤에 n23.
+        let late: Vec<usize> = (0..25)
+            .filter(|i| *i != 7 && *i != 23)
+            .chain([23])
+            .collect();
+        // b-mcp(상한 50).
+        write(
+            "p1.r1.b-mcp",
+            "n02.md",
+            &[
+                (None, true, all.clone()), // 등급 ≥ 1 은 3위, 등급 2 는 13위
+                (k(serde_json::json!(30)), false, vec![]), // 실패(상한 아래)
+            ],
+            &[("Read", false), ("Read", true), ("Glob", false)],
+            100,
+            100,
+        );
+        write(
+            "p1.r2.b-mcp",
+            "n00.md",
+            &[
+                (k(serde_json::json!(51)), false, vec![]), // 상한 50 초과, 서버 오류
+                (k(serde_json::json!(5)), true, vec![12, 0, 1, 3, 4]), // 둘 다 1위
+            ],
+            &[("Grep", false)],
+            300,
+            200,
+        );
+        write("p2.r1.b-mcp", "n07.md", &[], &[("Read", false)], 200, 300);
+        write(
+            "p2.r2.b-mcp",
+            "n07.md",
+            &[(k(serde_json::json!(20)), true, late.clone())], // 등급 ≥ 1 은 24위, 등급 2 없음
+            &[],
+            400,
+            400,
+        );
+        // b-mcp-k10(상한 10). 에이전트는 20·15·"12" 처럼 상한보다 큰 k 도 준다.
+        write(
+            "p1.r1.b-mcp-k10",
+            "n12.md",
+            &[
+                (k(serde_json::json!(20)), true, (13..23).collect()), // 관련 없음
+                (k(serde_json::json!(10)), true, (10..20).collect()), // 둘 다 3위
+            ],
+            &[],
+            150,
+            500,
+        );
+        write(
+            "p1.r2.b-mcp-k10",
+            "n00.md",
+            &[
+                (k(serde_json::json!(15)), false, vec![]), // 상한 초과, 거절
+                (None, true, (13..23).collect()),
+            ],
+            &[],
+            350,
+            600,
+        );
+        write(
+            "p2.r1.b-mcp-k10",
+            "n00.md",
+            &[(k(serde_json::json!(10)), true, (0..10).collect())], // 둘 다 8위
+            &[],
+            250,
+            700,
+        );
+        write(
+            "p2.r2.b-mcp-k10",
+            "n23.md",
+            &[(k(serde_json::json!("12")), true, (10..20).collect())],
+            &[],
+            450,
+            800,
+        );
+        let tasks = vec!["p1".to_owned(), "p2".to_owned()];
+        let options = ScoreOptions {
+            runs: &runs,
+            qrels: std::slice::from_ref(&qrels),
+            tree: &tree,
+            tree_fingerprint: &fp,
+            tasks: &tasks,
+            reps: 2,
+            arms: [Tools::BMcp, Tools::BMcpK10],
+            allow_partial: false,
+            skip_arms: &[],
+            out: &out,
+        };
+        let summary = score(&options).unwrap();
+        assert!(
+            summary.complete && summary.metrics_written,
+            "{:?}",
+            summary.incomplete
+        );
+        let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+        // 검색 호출(성공만)·종류별 도구 호출(거절·오류 포함) 지표 파일.
+        assert_eq!(read("search_calls.b-mcp.tsv"), "p1\t1\np2\t0.5\n");
+        assert_eq!(read("search_calls.b-mcp-k10.tsv"), "p1\t1.5\np2\t1\n");
+        assert_eq!(read("read_calls.b-mcp.tsv"), "p1\t1\np2\t0.5\n");
+        assert_eq!(read("grep_calls.b-mcp.tsv"), "p1\t0.5\np2\t0\n");
+        assert_eq!(read("glob_calls.b-mcp.tsv"), "p1\t0.5\np2\t0\n");
+        assert_eq!(read("read_calls.b-mcp-k10.tsv"), "p1\t0\np2\t0\n");
+        // runs.tsv 끝 세 칸. 도구 호출 = 종류별 + 성공한 검색 + 실패한 검색.
+        let table = read("runs.tsv");
+        assert!(
+            table
+                .lines()
+                .next()
+                .unwrap()
+                .ends_with("\tsearch_rel2_rank\tread_calls\tgrep_calls\tglob_calls")
+        );
+        let row = |id: &str| -> Vec<String> {
+            table
+                .lines()
+                .map(|l| l.split('\t').map(str::to_owned).collect::<Vec<_>>())
+                .find(|row| row[0] == id)
+                .unwrap()
+        };
+        assert!(table.lines().all(|l| l.split('\t').count() == 48));
+        let p1 = row("p1.r1.b-mcp");
+        assert_eq!(p1[45..], ["2", "0", "1"]);
+        assert_eq!(
+            (p1[20].as_str(), p1[24].as_str(), p1[25].as_str()),
+            ("5", "1", "1")
+        );
+        assert_eq!(row("p1.r2.b-mcp")[45..], ["0", "1", "0"]);
+        // 준 k(수 차례, 생략은 `-`)·상한 초과(b-mcp 50, k10 10)·호출당 최대 hit.
+        let stats = |arm: &str| summary.arms[arm].queries.as_ref().unwrap();
+        let k_values = |arm: &str| {
+            stats(arm)
+                .k_values
+                .iter()
+                .map(|(k, n)| (k.0.clone(), *n))
+                .collect::<Vec<_>>()
+        };
+        let pairs = |list: &[(&str, usize)]| {
+            list.iter()
+                .map(|(k, n)| ((*k).to_owned(), *n))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            k_values("b-mcp"),
+            pairs(&[("-", 1), ("5", 1), ("20", 1), ("30", 1), ("51", 1)])
+        );
+        assert_eq!(
+            k_values("b-mcp-k10"),
+            pairs(&[("-", 1), ("10", 2), ("12", 1), ("15", 1), ("20", 1)])
+        );
+        assert_eq!(
+            (
+                stats("b-mcp").k_over_cap_calls,
+                stats("b-mcp").k_over_cap_failed
+            ),
+            (1, 1)
+        );
+        assert_eq!(
+            (
+                stats("b-mcp-k10").k_over_cap_calls,
+                stats("b-mcp-k10").k_over_cap_failed
+            ),
+            (3, 1)
+        );
+        assert_eq!(
+            (stats("b-mcp").max_hits, stats("b-mcp-k10").max_hits),
+            (Some(25), Some(10))
+        );
+        // 관련 순위 구간: 호출 단위는 성공한 호출, 실행 단위는 성공한 검색이 있는 실행이 분모다.
+        let bands = |top5, top10, top20, beyond, none| RankBands {
+            top5,
+            top10,
+            top20,
+            beyond,
+            none,
+        };
+        assert_eq!(
+            stats("b-mcp").rel_ranks,
+            SearchRanks {
+                calls: 3,
+                call_rel: bands(2, 0, 0, 1, 0),
+                call_rel2: bands(1, 0, 1, 0, 1),
+                runs: 3,
+                run_rel: bands(2, 0, 0, 1, 0),
+                run_first_rel: bands(2, 0, 0, 1, 0),
+                run_rel2: bands(1, 0, 1, 0, 1),
+            }
+        );
+        assert_eq!(
+            stats("b-mcp-k10").rel_ranks,
+            SearchRanks {
+                calls: 5,
+                call_rel: bands(1, 1, 0, 0, 3),
+                call_rel2: bands(1, 1, 0, 0, 3),
+                runs: 4,
+                run_rel: bands(1, 1, 0, 0, 2),
+                run_first_rel: bands(0, 1, 0, 0, 3),
+                run_rel2: bands(1, 1, 0, 0, 2),
+            }
+        );
+        // queries.tsv 에서 센 것과 같다(호출 단위 등급 ≥ 1 순위).
+        let queries = read("queries.tsv");
+        let call_ranks: Vec<&str> = queries
+            .lines()
+            .skip(1)
+            .filter(|l| l.starts_with("p1.r1.b-mcp\t"))
+            .map(|l| l.split('\t').nth(12).unwrap())
+            .collect();
+        assert_eq!(call_ranks, ["3", "-"]);
+        // 요약 JSON: 구간 이름과 k 열쇠 차례.
+        let json: Value = serde_json::from_str(&read("summary.json")).unwrap();
+        let q = &json["arms"]["b-mcp"]["queries"];
+        assert_eq!(
+            q["rel_ranks"]["call_rel2"],
+            serde_json::json!({"1-5": 1, "6-10": 0, "11-20": 1, "21-": 0, "none": 1})
+        );
+        // 글자 차례가 아니라 수 차례다(첫 `k_values` 는 b-mcp 의 것).
+        let text = read("summary.json");
+        let start = text.find("\"k_values\": {").unwrap();
+        let body = &text[start..start + text[start..].find('}').unwrap()];
+        let keys: Vec<&str> = body
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.trim().split('"').nth(1))
+            .collect();
+        assert_eq!(keys, ["-", "5", "20", "30", "51"]);
+        // 조건별 시작 시각 범위(채점에 든 실행만).
+        assert_eq!(
+            summary.arms["b-mcp"].started,
+            StartedRange {
+                first_unix: 100,
+                last_unix: 400,
+                runs: 4
+            }
+        );
+        assert_eq!(
+            summary.arms["b-mcp-k10"].started,
+            StartedRange {
+                first_unix: 150,
+                last_unix: 450,
+                runs: 4
+            }
+        );
+        // 반복별 파일: 과제마다 그 반복 실행 하나의 값. 과제 평균 파일은 그대로다.
+        assert_eq!(read("reach.b-mcp.r1.tsv"), "p1\t1\np2\t1\n");
+        assert_eq!(read("reach.b-mcp.r2.tsv"), "p1\t0\np2\t1\n");
+        assert_eq!(read("reach.b-mcp-k10.r1.tsv"), "p1\t1\np2\t0\n");
+        assert_eq!(read("reach.b-mcp-k10.r2.tsv"), "p1\t0\np2\t1\n");
+        assert_eq!(read("reach.b-mcp.tsv"), "p1\t0.5\np2\t1\n");
+        assert_eq!(read("input_tokens.b-mcp.r1.tsv"), "p1\t100\np2\t300\n");
+        assert_eq!(read("input_tokens.b-mcp.r2.tsv"), "p1\t200\np2\t400\n");
+        assert_eq!(read("input_tokens.b-mcp-k10.r2.tsv"), "p1\t600\np2\t800\n");
+        assert_eq!(read("input_tokens.b-mcp.tsv"), "p1\t150\np2\t350\n");
+        assert!(!out.join("turns.b-mcp.r1.tsv").exists());
+        assert!(!out.join("reach.b-mcp.r3.tsv").exists());
+        // 지난 채점의 반복별 파일은 지운다: 반복 1 로 다시 매기면(중간 점검) 반복별 파일이 하나도 없다. 남의 파일은 둔다.
+        fs::write(out.join("reach.b-mcp.r9.tsv"), "옛 파일").unwrap();
+        fs::write(out.join("reach.b-mcp.rx.tsv"), "남의 파일").unwrap();
+        let summary = score(&ScoreOptions {
+            reps: 1,
+            allow_partial: true,
+            ..options
+        })
+        .unwrap();
+        assert!(summary.metrics_written && !summary.complete);
+        let left: Vec<String> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".r") && name.ends_with(".tsv"))
+            .collect();
+        assert_eq!(left, ["reach.b-mcp.rx.tsv"]);
+        assert!(out.join("reach.b-mcp.tsv").exists());
+        for name in [
+            "reach.b-mcp.r1.tsv",
+            "input_tokens.b-mcp-k10.r12.tsv",
+            "reach.b-mcp-k10.r2.tsv",
+        ] {
+            assert!(is_metric_output(name), "{name}");
+        }
+        for name in [
+            "reach.b-mcp.r.tsv",
+            "reach.b-mcp.r1a.tsv",
+            "turns.b-mcp.r1.tsv",
+            "reach.b-mcp-k20.r1.tsv",
+            "reach.b-mcp.r1.tsv.bak",
+        ] {
+            assert!(!is_metric_output(name), "{name}");
+        }
+        for name in [
+            "search_calls.a.tsv",
+            "read_calls.b-mcp-k10.tsv",
+            "glob_calls.b.tsv",
+        ] {
+            assert!(is_metric_output(name), "{name}");
+        }
+        // hit 가 그 실행의 상한을 넘으면(k10 에 hit 12) 미완이고 지표 파일을 쓰지 않는다. b-mcp 의 hit 25 는 상한 50
+        // 아래다.
+        write(
+            "p2.r2.b-mcp-k10",
+            "n23.md",
+            &[(k(serde_json::json!("12")), true, (10..22).collect())],
+            &[],
+            450,
+            800,
+        );
+        let summary = score(&options).unwrap();
+        assert_eq!(
+            summary.incomplete,
+            ["p2.r2.b-mcp-k10: 검색 hit 12 이 상한 10 을 넘는다"]
+        );
+        assert!(!summary.complete && !summary.metrics_written);
+        assert!(!out.join("search_calls.b-mcp.tsv").exists());
+        assert!(!out.join("reach.b-mcp.r1.tsv").exists());
+        assert_eq!(stats_max_hits(&summary, "b-mcp-k10"), Some(12));
+        // 서버 기록이 없으면 상한은 50 이다(그래서 같은 hit 12 가 미완이 아니다).
+        let meta = runs.join("p2.r2.b-mcp-k10.meta.json");
+        let mut log: RunLog = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        log.mcp.as_mut().unwrap().max_k = None;
+        fs::write(&meta, serde_json::to_string(&log).unwrap()).unwrap();
+        assert!(score(&options).unwrap().complete);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn stats_max_hits(summary: &ScoreSummary, arm: &str) -> Option<usize> {
+        summary.arms[arm].queries.as_ref().unwrap().max_hits
     }
 }

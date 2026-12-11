@@ -611,6 +611,13 @@ impl McpSetup {
         let config_file = file(&tools.mcp_config_file().expect("MCP 조건"));
         // 사전 확인의 k 50 검색 hit: 상한 없이 20, 상한 서버는 그것을 자른 수.
         set_fake_hits(dir, 20, max_k.map_or(20, |max_k| max_k.min(20)));
+        // 상한 조건은 `ab-run` 처럼 사전 확인에서 본 자르기를 기록에 싣는다(위 가짜 hit 그대로, 질의는 `ab-run` 의 것).
+        let cut_check = max_k.map(|max_k| CutCheck {
+            query: "노트".to_owned(),
+            uncapped_hits: 20,
+            capped_hits: max_k.min(20),
+            tested: 20 > max_k,
+        });
         let sha = |path: &Path| sha256_file(path).unwrap();
         let record = McpRecord {
             binary: binary.to_string_lossy().into_owned(),
@@ -625,7 +632,7 @@ impl McpSetup {
             manifest_sha256: sha(&manifest),
             config_sha256: sha(&config_file),
             max_k,
-            cut_check: None,
+            cut_check,
         };
         Self {
             tools,
