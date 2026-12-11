@@ -3101,8 +3101,8 @@ pub struct ScoreSummary {
     pub unjudged_pairs: usize,
     /// 지표 파일을 썼나(판정이 다 있고, 계획이 다 찼거나 `allow_partial`).
     pub metrics_written: bool,
-    /// 값이 없는 실행이 있어 두 조건 모두 쓰지 않은 지표와 사유. b-bash 와 견주면 `search_result_bytes` 도 뺀다(b-bash 의
-    /// 검색 결과는 Bash 결과라 검색 바이트로 가르지 못한다).
+    /// 값이 없는 실행이 있어 두 조건 모두 쓰지 않은 지표와 사유. b-bash 와 견주면 [`B_MCP_ONLY`]
+    /// (`search_result_bytes`·`search_hits`)도 뺀다.
     pub skipped_metrics: BTreeMap<String, String>,
     /// B 가 API 응답마다 더 싣는 고정 맥락: 과제마다 첫 턴 맥락의 (B 평균 − A 평균), 그 중앙값.
     /// `input_tokens_net.<B>.tsv`(B 처리 입력 − 이 값 × 턴 수)를 낸다. 사후 보조 분석용이다.
@@ -3133,6 +3133,12 @@ const METRICS: [Metric; 13] = [
 
 /// 지표 파일은 쓰지 않고 요약의 조건별 평균(`means`)에만 내는 값.
 const MEAN_ONLY: [Metric; 1] = [("search_hits", |s| Some(s.search_hits as f64))];
+
+/// b-mcp 검색 결과에서만 재는 값. b-bash 의 검색(`vault-search`)은 Bash 결과라 검색 바이트·hit 로 가르지 못한다.
+/// b-bash 와 견주면 0 이 "검색 결과 0 B·hit 0"으로 읽히지 않게 지표 파일·평균을 내지 않고 `skipped_metrics` 에
+/// [`B_MCP_ONLY_REASON`] 으로 적는다.
+const B_MCP_ONLY: [&str; 2] = ["search_result_bytes", "search_hits"];
+const B_MCP_ONLY_REASON: &str = "b-bash 의 검색 결과는 Bash 결과(other_result_bytes)에 든다";
 
 /// 지표 파일이 아닌 덧붙인 출력의 이름 머리(`<머리>.<조건>.tsv`). 지난 채점의 것을 지울 때 함께 지운다.
 const EXTRA_OUTPUTS: [&str; 2] = ["search_used", "input_tokens_net"];
@@ -3538,14 +3544,13 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
     let mut skipped_metrics = BTreeMap::new();
     let mut b_fixed_overhead = None;
     if metrics_written {
+        if arm_b == Tools::BBash {
+            for metric in B_MCP_ONLY {
+                skipped_metrics.insert(metric.to_owned(), B_MCP_ONLY_REASON.to_owned());
+            }
+        }
         for (metric, value) in METRICS {
-            // b-bash 의 검색(`vault-search`)은 Bash 결과라 검색 바이트로 가르지 못한다. 0 이 "검색 결과 0 B"로
-            // 읽히지 않게 쓰지 않는다.
-            if metric == "search_result_bytes" && arm_b == Tools::BBash {
-                skipped_metrics.insert(
-                    metric.to_owned(),
-                    "b-bash 의 검색 결과는 Bash 결과(other_result_bytes)에 든다".to_owned(),
-                );
+            if skipped_metrics.contains_key(metric) {
                 continue;
             }
             let mut texts = [String::new(), String::new()];
@@ -6025,8 +6030,12 @@ echo "$result"
             (hits.len() + failed.len()) as f64
         );
         assert_eq!(means("a")["result_bytes"], 2.0);
-        // search_hits 는 지표 파일을 쓰지 않는다.
+        // search_hits 는 지표 파일을 쓰지 않는다. b-mcp 와 견주면 검색 칸을 빼지 않는다.
         assert!(!out.join("search_hits.a.tsv").exists());
+        assert!(
+            !summary.skipped_metrics.contains_key("search_hits")
+                && !summary.skipped_metrics.contains_key("search_result_bytes")
+        );
         // b-bash 와 견주면 검색 바이트 지표는 쓰지 않는다(b-bash 의 검색 결과는 Bash 결과다).
         let (runs_bash, out_bash) = (dir.join("runs-bash"), dir.join("score-bash"));
         fs::create_dir_all(&runs_bash).unwrap();
@@ -6040,13 +6049,25 @@ echo "$result"
         })
         .unwrap();
         assert!(summary.metrics_written);
-        assert!(summary.skipped_metrics.contains_key("search_result_bytes"));
+        // 검색 바이트(지표 파일)와 검색 hit 평균(means 만)을 둘 다 같은 사유로 뺀다.
+        for metric in ["search_result_bytes", "search_hits"] {
+            assert_eq!(
+                summary.skipped_metrics.get(metric).map(String::as_str),
+                Some(B_MCP_ONLY_REASON),
+                "{metric}"
+            );
+            for arm in ["a", "b-bash"] {
+                assert!(
+                    !summary.arms[arm].means.contains_key(metric),
+                    "{arm} {metric}"
+                );
+            }
+        }
         assert!(
             !out_bash.join("search_result_bytes.a.tsv").exists()
                 && !out_bash.join("search_result_bytes.b-bash.tsv").exists()
         );
         assert_eq!(read_out(&out_bash, "result_bytes.a.tsv"), "p1\t2\n");
-        assert!(!summary.arms["a"].means.contains_key("search_result_bytes"));
         assert!(summary.arms["b-bash"].means.contains_key("result_bytes"));
         fs::remove_dir_all(&dir).unwrap();
     }
