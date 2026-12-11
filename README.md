@@ -103,7 +103,7 @@ $B/hapax status --corpus notes                        # arm 마다 색인 유무
 
 ## MCP: `hapax mcp`
 
-같은 검색을 MCP 도구 하나(`search`)로 낸다. 본실험 B 조건의 도구다(A 의 Read·Grep·Glob + `search`).
+같은 검색을 MCP 도구 하나(`search`)로 낸다. 에이전트 A/B 의 B 조건이 이 도구다(A 의 Read·Grep·Glob + `search`). W3 본실험의 B 는 상한 없는 서버(지금의 `--max-k 50`)였고, W4 의 B-k10 이 지금의 기본값이다.
 
 ```sh
 claude mcp add-json hapax '{"type":"stdio","command":"/path/to/hapax","args":["mcp","--corpus","notes"],"alwaysLoad":true}'
@@ -111,7 +111,7 @@ claude mcp add-json hapax '{"type":"stdio","command":"/path/to/hapax","args":["m
 
 서버 설정의 `"alwaysLoad": true` 는 Claude Code 가 시작할 때 이 서버의 연결을 기다리게 한다(5초 상한, Claude Code 문서 기준이고 직접 재지 않았다). `claude mcp add` 에는 이 선택지가 없다.
 
-도구는 hit 를 10개까지 낸다(`--max-k` 기본 10: `k` 기본 10·최대 10). 예전처럼 상한 없이(`k` 기본 20·최대 50) 쓰려면 `args` 에 `--max-k 50` 을 더한다.
+도구는 hit 를 10개까지 낸다(`--max-k` 기본 10: `k` 기본 10·최대 10). 예전처럼 상한 없이(`k` 기본 20·최대 50) 쓰려면 `args` 에 `--max-k 50` 을 더한다. 인자 없이 등록한 기존 설정도 바이너리를 올리면 10개가 된다. 에이전트가 `k` 를 11–50 으로 주면 오류나 알림 없이 10개를 받는다.
 
 도구 설명 원문: "이 노트 폴더를 색인한 BM25 검색이다. 상위 k 개 hit 의 점수, 파일 경로, 줄 범위, 헤딩 경로, snippet 을 낸다."
 

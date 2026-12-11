@@ -25,7 +25,7 @@
 | | 도구 |
 |---|---|
 | A | Read · Grep · Glob (Claude Code 내장. Grep 은 ripgrep). MCP 서버 없음 |
-| B (`b-mcp`) | A + MCP 도구 `mcp__hapax__search` 하나(`hapax mcp --arm m-mixed --refresh never`) |
+| B (`b-mcp`) | A + MCP 도구 `mcp__hapax__search` 하나(`hapax mcp --arm m-mixed --refresh never`. 그때 빌드는 상한이 없었다. W4 뒤 빌드에서 같은 서버는 `--max-k 50`) |
 
 - **격리**: 두 조건이 같은 플래그·자식 환경으로 뜬다(실행기 README 의 "공통 격리 플래그"). 조건마다 다른 것은 MCP 설정과 B 의 허용 규칙뿐이다.
   - 실행마다 init 줄로 도구 목록·MCP 서버·메모리 경로를 대조했다. 800회 모두 맞았다.
