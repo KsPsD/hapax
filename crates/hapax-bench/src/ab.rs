@@ -462,6 +462,21 @@ pub struct McpRecord {
     /// `hapax mcp --max-k` 값(서버의 hit 수 상한, [`Tools::mcp_max_k`]). 상한 없이 띄운 b-mcp 와 옛 기록에는 없다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_k: Option<usize>,
+    /// 실행 전 사전 확인에서 본 자르기([`CutCheck`]). 상한 없는 조건과 옛 기록에는 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_check: Option<CutCheck>,
+}
+
+/// 상한 조건의 사전 확인에서 본 자르기([`crate::ab_mcp::McpSetup::preflight`]): 같은 질의를 `k` =
+/// `hapax_cli::query::MAX_K` 로 상한 없이 띄운 서버와 상한 서버에 물은 hit 수.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutCheck {
+    pub query: String,
+    pub uncapped_hits: usize,
+    pub capped_hits: usize,
+    /// 상한 없는 hit 가 상한을 넘어 자르기를 실제로 시험했나. false 면 "자르기를 시험하지 못했다"(실행은 멈추지
+    /// 않는다).
+    pub tested: bool,
 }
 
 /// 실패한 시도의 원인 갈래. 다시 돌지(`retry`) 바로 멈출지가 갈래로 정해진다.
@@ -2471,7 +2486,7 @@ fn is_search_segment(segment: &Segment) -> bool {
 pub struct SearchQuery {
     /// `query` 인자(문자열이 아니면 JSON 글).
     pub query: String,
-    /// `k` 인자(없으면 None — 서버 기본값 20).
+    /// `k` 인자(없으면 None — 서버 기본값 min(20, 상한): b-mcp 20, b-mcp-k10 10).
     pub k: Option<String>,
     /// 거절·오류 없이 결과를 받았나.
     pub ok: bool,
@@ -2969,16 +2984,18 @@ pub struct ScoreOptions<'a> {
     pub out: &'a Path,
 }
 
-/// `ab-score` 의 `--arm`·`--skip-arm` 으로 견줄 두 조건을 정한다. `--arm` 을 안 주면 a·b-mcp 다. 준 조건은 이름순
-/// (a < b-bash < b-mcp < b-mcp-k10)으로 정렬해 중복을 없앤 뒤 정확히 둘이어야 하고 앞이 기준이다. `--skip-arm` 과
-/// 겹치면 오류다.
+/// `ab-score` 의 `--arm`·`--skip-arm` 으로 견줄 두 조건을 정한다. `--arm` 을 안 주면 a·b-mcp 다. 준 조건은 이름
+/// ([`Tools::name`]) 글자순(a < b-bash < b-mcp < b-mcp-k10)으로 정렬해 중복을 없앤 뒤 정확히 둘이어야 하고 앞이
+/// 기준이다. enum 선언 순서가 아니라 이름으로 정렬하므로 조건을 더해도(예: b-mcp-k5 는 b-mcp-k10 뒤) 문서와 같다.
+/// `--skip-arm` 과 겹치면 오류다.
 pub fn score_pair(arms: &[Tools], skip_arms: &[Tools]) -> Result<[Tools; 2]> {
-    let mut arms = if arms.is_empty() {
+    let defaulted = arms.is_empty();
+    let mut arms = if defaulted {
         vec![Tools::A, Tools::BMcp]
     } else {
         arms.to_vec()
     };
-    arms.sort();
+    arms.sort_by_key(|tools| tools.name());
     arms.dedup();
     let pair = match arms[..] {
         [first, second] => [first, second],
@@ -2986,8 +3003,13 @@ pub fn score_pair(arms: &[Tools], skip_arms: &[Tools]) -> Result<[Tools; 2]> {
     };
     if let Some(both) = pair.iter().find(|tools| skip_arms.contains(tools)) {
         bail!(
-            "{} 를 --arm 과 --skip-arm 에 함께 줬다 — 견줄 조건은 뺄 수 없다",
-            both.name()
+            "{} 를 --arm 과 --skip-arm 에 함께 줬다{} — 견줄 조건은 뺄 수 없다",
+            both.name(),
+            if defaulted {
+                "(--arm 생략 시 a·b-mcp)"
+            } else {
+                ""
+            }
         );
     }
     Ok(pair)
@@ -3241,7 +3263,7 @@ const B_MCP_ONLY_REASON: &str = "b-bash 의 검색 결과는 Bash 결과(other_r
 
 /// 지표 파일이 아닌 덧붙인 출력의 이름 머리(`<머리>.<조건>.tsv`). 지난 채점의 것을 지울 때 함께 지운다.
 const EXTRA_OUTPUTS: [&str; 2] = ["search_used", "input_tokens_net"];
-/// 모든 조건(이름순). 새 조건도 여기 저절로 든다.
+/// 모든 조건(enum 선언 순서). 새 조건도 여기 저절로 든다.
 fn all_tools() -> &'static [Tools] {
     <Tools as clap::ValueEnum>::value_variants()
 }
@@ -4877,9 +4899,26 @@ echo "$result"
             );
         }
         let error = score_pair(&[BMcp, BMcpK10], &[BMcp]).unwrap_err();
-        assert!(format!("{error:#}").contains("--skip-arm"), "{error:#}");
-        // --arm 을 생략하면 a·b-mcp 이므로 그 둘도 뺄 수 없다.
-        assert!(score_pair(&[], &[A]).is_err());
+        assert_eq!(
+            format!("{error:#}"),
+            "b-mcp 를 --arm 과 --skip-arm 에 함께 줬다 — 견줄 조건은 뺄 수 없다"
+        );
+        // --arm 을 생략하면 a·b-mcp 이므로 그 둘도 뺄 수 없다(글에 생략된 기본값을 적는다).
+        let error = score_pair(&[], &[A]).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "a 를 --arm 과 --skip-arm 에 함께 줬다(--arm 생략 시 a·b-mcp) — 견줄 조건은 뺄 수 없다"
+        );
+        // 기준은 enum 순서가 아니라 이름 글자순으로 정한다: 모든 쌍에서 결과 == 이름으로 정렬한 것.
+        let all = all_tools();
+        for &x in all {
+            for &y in all.iter().filter(|&&y| y != x) {
+                let mut by_name = [x, y];
+                by_name.sort_by_key(|tools| tools.name());
+                assert_eq!(score_pair(&[x, y], &[]).unwrap(), by_name, "{x:?} {y:?}");
+                assert!(by_name[0].name() < by_name[1].name());
+            }
+        }
     }
 
     /// 조건 이름은 실행 id·지표 파일·조건 기록(serde)·`--arm`(clap) 어디서나 같다.
@@ -5274,6 +5313,7 @@ echo "$result"
                 manifest_sha256: "m".into(),
                 config_sha256: "c".into(),
                 max_k: None,
+                cut_check: None,
             });
             fs::write(&meta, serde_json::to_string(&log).unwrap()).unwrap();
         };

@@ -26,7 +26,7 @@ use hapax_cli::query::MAX_K;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::ab::{MCP_SERVER, McpRecord, Tools, short_sha};
+use crate::ab::{CutCheck, MCP_SERVER, McpRecord, Tools, short_sha};
 
 /// 서버가 쓰는 말뭉치 이름(실행 전용 설정 폴더 안).
 pub const CORPUS: &str = "ab";
@@ -250,19 +250,22 @@ pub fn prepare(
         command.args(["index", "--corpus", CORPUS, "--arm", arm.name(), "--json"]);
         let report = run_json(command, "hapax index")?;
         eprintln!(
-            "b-mcp 색인을 만들었다: 문서 {} · 팔 {}",
+            "MCP 검색 색인을 만들었다({} 준비, MCP 조건이 함께 쓴다): 문서 {} · 팔 {}",
+            tools.name(),
             report["docs"],
             arm.name()
         );
         let (index_ok, fresh, problem) = arm_status(&layout, env_pass)?;
         ensure!(
             index_ok && fresh,
-            "만든 b-mcp 색인이 최신이 아니다: {problem}"
+            "만든 MCP 검색 색인이 최신이 아니다({}): {problem}",
+            tools.name()
         );
     } else if !fresh {
         bail!(
-            "{} 의 b-mcp 색인이 트리와 맞지 않는다({problem}) — 트리가 바뀌었으면 다른 --out 을 써라",
-            cache_dir.display()
+            "{} 의 MCP 검색 색인이 트리와 맞지 않는다({}: {problem}) — 트리가 바뀌었으면 다른 --out 을 써라",
+            cache_dir.display(),
+            tools.name()
         );
     }
 
@@ -330,6 +333,7 @@ pub fn prepare(
         manifest_sha256: sha256_file(&manifest)?,
         config_sha256: sha256_file(&config_file)?,
         max_k,
+        cut_check: None,
     };
     let head = |sha: &str| sha.get(..16).unwrap_or(sha).to_owned();
     let mut condition = format!(
@@ -383,37 +387,121 @@ impl McpSetup {
 
     /// 서버를 `--mcp-config` 와 같은 명령·환경으로 한 번 띄워 MCP 로 묻는다: 도구 목록이 `search` 하나이고, 그 `k`
     /// 의 `maximum` 이 이 조건의 상한(없으면 `hapax_cli::query::MAX_K`)이며, `query` 로 부른 검색이 오류 없이 hit 글을
-    /// 낸다. 상한이 있으면 `k` 를 `MAX_K` 로 준 검색의 hit 가 상한 이하인지도 본다. 실험 앞뒤로 부른다.
-    pub fn preflight(&self, env_pass: &[(String, String)], query: &str) -> Result<()> {
+    /// 낸다. 실험 앞뒤로 부른다.
+    ///
+    /// 상한이 있으면 자르기도 본다. `k` 를 `MAX_K` 로 준 검색이 hit 를 1개 이상·상한 이하로 내야 한다. 같은 실행 파일·
+    /// 색인을 상한 없이 한 번 더 띄워 같은 검색의 hit 를 세고, 그것이 상한을 넘으면 상한 서버의 hit 는 정확히 상한이어야
+    /// 한다. 넘지 않으면 멈추지 않고 "자르기를 시험하지 못했다"고 stderr 에 알린다. 본 수는 [`CutCheck`] 로 돌려준다
+    /// (상한 없는 조건은 None). 조건 기록 [`McpRecord::cut_check`] 에 넣는 것은 부르는 쪽이 한다.
+    pub fn preflight(
+        &self,
+        env_pass: &[(String, String)],
+        query: &str,
+    ) -> Result<Option<CutCheck>> {
+        let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "hapax-bench", "version": env!("CARGO_PKG_VERSION")},
+        }});
+        let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let search_k = |id: u64, k: usize| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                "name": hapax_cli::mcp::TOOL_NAME,
+                "arguments": {"query": query, "k": k},
+            }})
+        };
+        let mut requests = vec![
+            initialize.clone(),
+            initialized.clone(),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            search_k(3, 3),
+        ];
+        if self.record.max_k.is_some() {
+            requests.push(search_k(4, MAX_K));
+        }
+        let responses = self.ask(self.record.max_k, env_pass, &requests)?;
+        let by_id = |id: u64| responses.iter().find(|r| r["id"] == id);
+        let listed = by_id(2)
+            .and_then(|r| r["result"]["tools"].as_array())
+            .context("tools/list 응답이 없다")?;
+        let tools: Vec<&str> = listed
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        ensure!(
+            tools == [hapax_cli::mcp::TOOL_NAME],
+            "hapax mcp 도구 {tools:?} 가 search 하나가 아니다"
+        );
+        let maximum = &listed[0]["inputSchema"]["properties"]["k"]["maximum"];
+        let expected = self.record.max_k.unwrap_or(MAX_K);
+        ensure!(
+            maximum.as_u64() == Some(expected as u64),
+            "{} 의 hapax mcp 가 낸 k 상한(maximum) {maximum} 가 {expected} 가 아니다",
+            self.tools.name()
+        );
+        let call = &by_id(3).context("tools/call 응답이 없다")?["result"];
+        let text = call["content"][0]["text"].as_str().unwrap_or("");
+        ensure!(
+            call["isError"] == false && !text.trim().is_empty(),
+            "hapax mcp 검색이 실패했다: {text}"
+        );
+        let Some(max_k) = self.record.max_k else {
+            return Ok(None);
+        };
+        let name = self.tools.name();
+        let capped_hits = full_search_hits(&responses, "상한")?;
+        ensure!(
+            capped_hits >= 1,
+            "{name} 의 hapax mcp 가 질의 {query:?} k {MAX_K} 에 hit 를 하나도 내지 않았다 — 자르기를 볼 수 없다"
+        );
+        ensure!(
+            capped_hits <= max_k,
+            "{name} 의 hapax mcp 가 k {MAX_K} 에 hit {capped_hits} 개를 냈다(상한 {max_k})"
+        );
+        // 같은 실행 파일·색인을 상한 없이 띄워 같은 검색이 상한을 넘는지 본다(넘어야 자르기를 시험한 것이다).
+        let uncapped = self.ask(
+            None,
+            env_pass,
+            &[initialize, initialized, search_k(4, MAX_K)],
+        )?;
+        let uncapped_hits = full_search_hits(&uncapped, "상한 없는")?;
+        let tested = uncapped_hits > max_k;
+        if tested {
+            ensure!(
+                capped_hits == max_k,
+                "{name} 의 hapax mcp 가 k {MAX_K} 에 hit {capped_hits} 개를 냈다 — 상한 없이는 {uncapped_hits} 개라 상한 {max_k} 개로 잘라야 한다"
+            );
+        } else {
+            eprintln!(
+                "참고: {name} 의 자르기를 시험하지 못했다 — 상한 없는 서버도 질의 {query:?} k {MAX_K} 에 hit {uncapped_hits} 개(상한 {max_k} 이하)를 낸다(상한 서버 {capped_hits} 개)"
+            );
+        }
+        Ok(Some(CutCheck {
+            query: query.to_owned(),
+            uncapped_hits,
+            capped_hits,
+            tested,
+        }))
+    }
+
+    /// 이 조건의 실행 파일·설정·캐시로 `hapax mcp` 를 띄워(상한 `max_k`) `requests` 를 한 줄씩 보내고 stdin 을 닫은
+    /// 뒤 받은 답들. 서버가 실패하거나 [`PREFLIGHT_TIMEOUT`] 안에 끝나지 않으면 오류다.
+    fn ask(
+        &self,
+        max_k: Option<usize>,
+        env_pass: &[(String, String)],
+        requests: &[Value],
+    ) -> Result<Vec<Value>> {
         let mut command = hapax_command(&self.binary, &self.config_dir, &self.cache_dir, env_pass);
         command
-            .args(server_args(self.arm, self.record.max_k))
+            .args(server_args(self.arm, max_k))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().context("hapax mcp 를 띄우지 못했다")?;
-        let requests = [
-            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "hapax-bench", "version": env!("CARGO_PKG_VERSION")},
-            }}),
-            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-                "name": hapax_cli::mcp::TOOL_NAME,
-                "arguments": {"query": query, "k": 3},
-            }}),
-        ];
-        let capped = self.record.max_k.map(|_| {
-            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
-                "name": hapax_cli::mcp::TOOL_NAME,
-                "arguments": {"query": query, "k": MAX_K},
-            }})
-        });
         {
             let mut stdin = child.stdin.take().context("stdin 이 없다")?;
-            for request in requests.iter().chain(&capped) {
+            for request in requests {
                 writeln!(stdin, "{request}")?;
             }
             // 닫으면 서버가 남은 요청을 답하고 끝난다.
@@ -453,65 +541,51 @@ impl McpSetup {
             "hapax mcp 가 실패했다({status}): {}",
             stderr_text.trim()
         );
-        let responses: Vec<Value> = lines
+        lines
             .iter()
             .filter(|line| !line.trim().is_empty())
             .map(|line| serde_json::from_str(line))
             .collect::<Result<_, _>>()
-            .context("hapax mcp 응답이 JSON 이 아니다")?;
-        let by_id = |id: u64| responses.iter().find(|r| r["id"] == id);
-        let listed = by_id(2)
-            .and_then(|r| r["result"]["tools"].as_array())
-            .context("tools/list 응답이 없다")?;
-        let tools: Vec<&str> = listed
-            .iter()
-            .filter_map(|tool| tool["name"].as_str())
-            .collect();
-        ensure!(
-            tools == [hapax_cli::mcp::TOOL_NAME],
-            "hapax mcp 도구 {tools:?} 가 search 하나가 아니다"
-        );
-        let maximum = &listed[0]["inputSchema"]["properties"]["k"]["maximum"];
-        let expected = self.record.max_k.unwrap_or(MAX_K);
-        ensure!(
-            maximum.as_u64() == Some(expected as u64),
-            "{} 의 hapax mcp 가 낸 k 상한(maximum) {maximum} 가 {expected} 가 아니다",
-            self.tools.name()
-        );
-        let call = &by_id(3).context("tools/call 응답이 없다")?["result"];
-        let text = call["content"][0]["text"].as_str().unwrap_or("");
-        ensure!(
-            call["isError"] == false && !text.trim().is_empty(),
-            "hapax mcp 검색이 실패했다: {text}"
-        );
-        if let Some(max_k) = self.record.max_k {
-            let call = &by_id(4).context("상한 확인 tools/call 응답이 없다")?["result"];
-            let text = call["content"][0]["text"].as_str().unwrap_or("");
-            ensure!(
-                call["isError"] == false,
-                "hapax mcp 가 k {MAX_K} 검색을 거절했다(상한은 자르기만 해야 한다): {text}"
-            );
-            let hits = crate::ab::search_hit_paths(text).len();
-            ensure!(
-                hits <= max_k,
-                "{} 의 hapax mcp 가 k {MAX_K} 에 hit {hits} 개를 냈다(상한 {max_k})",
-                self.tools.name()
-            );
-        }
-        Ok(())
+            .context("hapax mcp 응답이 JSON 이 아니다")
     }
 }
 
+/// 사전 확인의 `k` = `MAX_K` 검색(id 4) 답에서 hit 수. 거절·오류면 오류다(상한은 자르기만 해야 한다).
+fn full_search_hits(responses: &[Value], which: &str) -> Result<usize> {
+    let call = &responses
+        .iter()
+        .find(|r| r["id"] == 4)
+        .with_context(|| format!("{which} 서버의 k {MAX_K} tools/call 응답이 없다"))?["result"];
+    let text = call["content"][0]["text"].as_str().unwrap_or("");
+    ensure!(
+        call["isError"] == false,
+        "{which} 서버의 hapax mcp 가 k {MAX_K} 검색을 거절했다(상한은 자르기만 해야 한다): {text}"
+    );
+    Ok(crate::ab::search_hit_paths(text).len())
+}
+
 /// 시험용 가짜 서버: 요청을 읽지 않고 [`McpSetup::preflight`] 가 묻는 요청들의 답을 고정으로 낸다(`k` 상한은
-/// `@MAX@`). 상한 확인(id 4)의 답은 묻지 않아도 낸다 — 묻지 않은 id 의 답은 사전 확인이 보지 않는다.
+/// `@MAX@`). `k` = `MAX_K` 검색(id 4)의 답은 hit 머리 줄 n 개이고, n 은 실행 파일 옆 `hits`(상한 없이 띄울 때)·
+/// `hits-capped`(`--max-k` 로 띄울 때) 파일에서 읽는다. 묻지 않은 id 의 답은 사전 확인이 보지 않는다.
 #[cfg(test)]
 const FAKE_SERVER: &str = r#"#!/bin/sh
 cat > /dev/null
-echo '{"jsonrpc":"2.0","id":1,"result":{}}'
-echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search","inputSchema":{"properties":{"k":{"maximum":@MAX@}}}}]}}'
-echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"1. a.md"}],"isError":false}}'
-echo '{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"1. a.md"}],"isError":false}}'
+d=$(dirname "$0")
+case " $* " in *" --max-k "*) n=$(cat "$d/hits-capped") ;; *) n=$(cat "$d/hits") ;; esac
+text=""; i=0
+while [ "$i" -lt "$n" ]; do text="${text}0.90  /t/n$i.md:1-2\\n"; i=$((i + 1)); done
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search","inputSchema":{"properties":{"k":{"maximum":@MAX@}}}}]}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"1. a.md"}],"isError":false}}'
+printf '{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "$text"
 "#;
+
+/// 시험용: 가짜 서버가 `k` = `MAX_K` 검색에 낼 hit 수(상한 없이 띄울 때 `uncapped`, `--max-k` 로 띄울 때 `capped`).
+#[cfg(test)]
+pub(crate) fn set_fake_hits(dir: &Path, uncapped: usize, capped: usize) {
+    fs::write(dir.join("hits"), uncapped.to_string()).unwrap();
+    fs::write(dir.join("hits-capped"), capped.to_string()).unwrap();
+}
 
 #[cfg(test)]
 impl McpSetup {
@@ -534,6 +608,8 @@ impl McpSetup {
         let manifest = file("manifest.json");
         let corpus_config = file("ab.json");
         let config_file = file(&tools.mcp_config_file().expect("MCP 조건"));
+        // 사전 확인의 k 50 검색 hit: 상한 없이 20, 상한 서버는 그것을 자른 수.
+        set_fake_hits(dir, 20, max_k.map_or(20, |max_k| max_k.min(20)));
         let sha = |path: &Path| sha256_file(path).unwrap();
         let record = McpRecord {
             binary: binary.to_string_lossy().into_owned(),
@@ -548,6 +624,7 @@ impl McpSetup {
             manifest_sha256: sha(&manifest),
             config_sha256: sha(&config_file),
             max_k,
+            cut_check: None,
         };
         Self {
             tools,
@@ -598,6 +675,14 @@ mod tests {
         fs::create_dir_all(&out).unwrap();
         fs::write(tree.join("a.md"), "# 회의록\n\n노트 정리 방법을 적었다.\n").unwrap();
         fs::write(tree.join("d/b.md"), "# 여행\n\n부산 여행 노트.\n").unwrap();
+        // "노트" 가 든 문서가 상한(10)보다 많아야 k10 의 자르기를 실제로 시험한다.
+        for i in 0..11 {
+            fs::write(
+                tree.join(format!("d/m{i:02}.md")),
+                format!("# 메모 {i}\n\n짧은 노트 {i}.\n"),
+            )
+            .unwrap();
+        }
         let env: Vec<(String, String)> = std::env::vars()
             .filter(|(name, _)| name == "PATH" || name == "HOME")
             .collect();
@@ -617,7 +702,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(setup.record.arm, "m-mixed");
-        assert_eq!(setup.record.docs, 2);
+        assert_eq!(setup.record.docs, 13);
         assert_eq!(setup.record.refresh, "never");
         assert!(setup.index.starts_with(fs::canonicalize(&out).unwrap()));
         let config: Value = serde_json::from_slice(&fs::read(&setup.config_file).unwrap()).unwrap();
@@ -639,7 +724,7 @@ mod tests {
             server["env"]["HAPAX_CACHE"],
             setup.cache_dir.to_str().unwrap()
         );
-        setup.preflight(&env, "노트").unwrap();
+        assert_eq!(setup.preflight(&env, "노트").unwrap(), None);
         assert_eq!(setup.changed_files().unwrap(), None);
 
         // 이어 가기: 같은 조건이 나오고 색인을 다시 만들지 않는다.
@@ -676,7 +761,16 @@ mod tests {
         );
         assert_ne!(k10.record.config_sha256, setup.record.config_sha256);
         assert!(k10.condition.ends_with(" max-k:10"), "{}", k10.condition);
-        k10.preflight(&env, "노트").unwrap();
+        // 실제 서버: 상한 없이 13개, 상한 서버는 10개로 자른다.
+        assert_eq!(
+            k10.preflight(&env, "노트").unwrap(),
+            Some(CutCheck {
+                query: "노트".to_owned(),
+                uncapped_hits: 13,
+                capped_hits: 10,
+                tested: true
+            })
+        );
         assert_eq!(k10.changed_files().unwrap(), None);
 
         // 색인이 바뀌면 드러난다.
@@ -695,18 +789,67 @@ mod tests {
     }
 
     /// 사전 확인은 서버가 낸 `k` 상한(`maximum`)을 조건의 상한과 대조한다. 상한을 모르는 서버(50)는 b-mcp-k10 에서
-    /// 멈춘다.
+    /// 멈춘다. 상한 서버의 k 50 검색은 hit 가 1개 이상·상한 이하여야 하고, 같은 서버를 상한 없이 띄운 hit 가 상한을
+    /// 넘으면 정확히 상한이어야 한다. 넘지 않으면 멈추지 않고 시험하지 못했다고 남긴다.
     #[cfg(unix)]
     #[test]
     fn preflight_checks_the_k_cap_the_server_lists() {
         let dir = std::env::temp_dir().join(format!("hapax-ab-mcp-cap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let env = vec![("PATH".to_owned(), std::env::var("PATH").unwrap())];
-        for tools in [Tools::BMcp, Tools::BMcpK10] {
-            McpSetup::fake(&dir.join(tools.name()), tools)
-                .preflight(&env, "노트")
-                .unwrap();
-        }
+        let b_mcp = McpSetup::fake(&dir.join("b-mcp"), Tools::BMcp);
+        assert_eq!(b_mcp.preflight(&env, "노트").unwrap(), None);
+        let k10_dir = dir.join("b-mcp-k10");
+        let k10 = McpSetup::fake(&k10_dir, Tools::BMcpK10);
+        let check = |uncapped: usize, capped: usize, query: &str| {
+            set_fake_hits(&k10_dir, uncapped, capped);
+            k10.preflight(&env, query).map_err(|e| format!("{e:#}"))
+        };
+        let cut = |uncapped, capped, tested| {
+            Ok(Some(CutCheck {
+                query: "노트".to_owned(),
+                uncapped_hits: uncapped,
+                capped_hits: capped,
+                tested,
+            }))
+        };
+        // 자른다: 상한 없이 20(또는 11), 상한 서버 10.
+        assert_eq!(check(20, 10, "노트"), cut(20, 10, true));
+        assert_eq!(check(11, 10, "노트"), cut(11, 10, true));
+        // 시험하지 못했다: 상한 없이도 상한 이하(멈추지 않는다).
+        assert_eq!(check(3, 3, "노트"), cut(3, 3, false));
+        assert_eq!(check(10, 10, "노트"), cut(10, 10, false));
+        // 자르지 않는 서버(상한 10 인데 11개), 덜 내는 서버, hit 없는 서버는 멈춘다.
+        let error = check(20, 11, "노트").unwrap_err();
+        assert!(
+            error.contains("b-mcp-k10 의 hapax mcp 가 k 50 에 hit 11 개를 냈다(상한 10)"),
+            "{error}"
+        );
+        let error = check(20, 9, "노트").unwrap_err();
+        assert!(
+            error.contains("hit 9 개를 냈다 — 상한 없이는 20 개라 상한 10 개로 잘라야 한다"),
+            "{error}"
+        );
+        let error = check(0, 0, "노트").unwrap_err();
+        assert!(error.contains("hit 를 하나도 내지 않았다"), "{error}");
+        // 조건 기록에 넣으면 상한 조건만 칸이 생긴다.
+        let record = McpRecord {
+            cut_check: check(20, 10, "노트").unwrap(),
+            ..k10.record.clone()
+        };
+        let value = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            value["cut_check"],
+            json!({"query": "노트", "uncapped_hits": 20, "capped_hits": 10, "tested": true})
+        );
+        assert!(
+            serde_json::to_value(&b_mcp.record)
+                .unwrap()
+                .get("cut_check")
+                .is_none()
+        );
+        let back: McpRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(back, record);
         let uncapped = McpSetup::fake(&dir.join("uncapped"), Tools::BMcp);
         let wrong = McpSetup {
             tools: Tools::BMcpK10,

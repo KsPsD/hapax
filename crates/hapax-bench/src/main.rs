@@ -441,7 +441,7 @@ enum Command {
         qids: Vec<String>,
         #[arg(long, default_value_t = 3)]
         reps: usize,
-        /// 견줄 조건 둘(생략하면 a·b-mcp. 이름순으로 앞이 기준이다. 파일럿을 다시 매기려면 --arm a --arm b-bash,
+        /// 견줄 조건 둘(생략하면 a·b-mcp. 이름 글자순으로 앞이 기준이다. 파일럿을 다시 매기려면 --arm a --arm b-bash,
         /// 결과 크기 팔은 --arm b-mcp --arm b-mcp-k10)
         #[arg(long = "arm", value_enum)]
         arms: Vec<ab::Tools>,
@@ -1253,18 +1253,26 @@ fn main() -> Result<()> {
                             .context("지금 실행 파일을 찾지 못했다")?
                             .with_file_name("hapax"),
                     };
-                    let setup = ab_mcp::prepare(&out, &tree, &source, hapax_arm, tools, &env_pass)?;
-                    setup.preflight(&env_pass, "노트")?;
+                    let mut setup =
+                        ab_mcp::prepare(&out, &tree, &source, hapax_arm, tools, &env_pass)?;
+                    // 상한 조건은 자르기 확인 결과를 조건 기록에 남긴다(상한 없는 조건은 None 이라 기록이 그대로다).
+                    setup.record.cut_check = setup.preflight(&env_pass, "노트")?;
+                    let cap = match (&setup.record.max_k, &setup.record.cut_check) {
+                        (Some(max_k), Some(check)) if check.tested => format!(
+                            ", k 상한 {max_k}: k {} 검색 hit {} → {}",
+                            hapax_cli::query::MAX_K,
+                            check.uncapped_hits,
+                            check.capped_hits
+                        ),
+                        (Some(max_k), _) => format!(", k 상한 {max_k}: 자르기를 시험하지 못했다"),
+                        (None, _) => String::new(),
+                    };
                     eprintln!(
-                        "hapax mcp 시험 호출 통과({}: 문서 {}, 팔 {}, 분석 {}{})",
+                        "hapax mcp 시험 호출 통과({}: 문서 {}, 팔 {}, 분석 {}{cap})",
                         tools.name(),
                         setup.record.docs,
                         setup.record.arm,
                         &setup.record.analysis[..16.min(setup.record.analysis.len())],
-                        setup
-                            .record
-                            .max_k
-                            .map_or(String::new(), |max_k| format!(", k 상한 {max_k}"))
                     );
                     mcp.push(setup);
                 }
@@ -1331,7 +1339,7 @@ fn main() -> Result<()> {
                 .into_iter()
                 .map(|(qid, _)| qid)
                 .collect();
-            // 견줄 두 조건은 이름순(a < b-bash < b-mcp < b-mcp-k10)으로 앞이 기준이다.
+            // 견줄 두 조건은 이름 글자순(a < b-bash < b-mcp < b-mcp-k10)으로 앞이 기준이다.
             let arms = ab::score_pair(&arms, &skip_arms)?;
             let summary = ab::score(&ab::ScoreOptions {
                 runs: &runs,

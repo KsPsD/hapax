@@ -299,7 +299,7 @@ fn a_capped_server_lists_the_cap_in_the_k_schema() {
 }
 
 /// `--max-k 10`: `k` 를 안 주면 10, 10 이하는 그대로, 10 위(50 까지)는 10 으로 자른다. 범위 밖은 상한이 없을 때와
-/// 같은 오류다. 결과 글은 그 hit 수의 `hapax search` 와 같다.
+/// 같은 오류에 자르는 규칙을 덧붙인다. 결과 글은 그 hit 수의 `hapax search` 와 같다.
 #[test]
 fn a_capped_server_cuts_k_to_the_cap() {
     let f = Fixture::new();
@@ -321,7 +321,12 @@ fn a_capped_server_cuts_k_to_the_cap() {
     for k in [json!(0), json!(51), json!("3"), json!(2.5)] {
         let (text, is_error) = server.call(json!({"query": "공통낱말", "k": k}));
         assert!(is_error, "{k}: {text}");
-        assert!(text.contains("k 는 1 이상 50 이하의 정수다"), "{k}: {text}");
+        assert!(
+            text.ends_with(&format!(
+                "k 는 1 이상 50 이하의 정수다(받은 값 {k}) — 이 서버는 k 가 10 보다 크면 hit 를 10개로 자른다"
+            )),
+            "{k}: {text}"
+        );
     }
     assert!(server.close().success());
 }

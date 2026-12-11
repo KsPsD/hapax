@@ -103,7 +103,8 @@ fn tool(max_k: usize) -> Value {
 }
 
 /// 도구 인자에서 (질의, k). `k` 를 주지 않으면 min([`DEFAULT_K`], `max_k`), `max_k` < k ≤ [`MAX_K`] 면 오류 없이
-/// `max_k` 로 자른다. 정수가 아니거나 1–[`MAX_K`] 밖이면 상한과 상관없이 오류다(상한이 없을 때와 같은 글).
+/// `max_k` 로 자른다. 정수가 아니거나 1–[`MAX_K`] 밖이면 상한과 상관없이 오류다. 오류 글은 상한이 없을 때와 같고,
+/// 상한이 있으면 끝에 자르는 규칙을 덧붙인다(schema 의 `maximum` 은 상한인데 글은 1–[`MAX_K`] 라서).
 fn arguments(arguments: Option<&Value>, max_k: usize) -> Result<(&str, usize)> {
     let Some(arguments) = arguments else {
         bail!("query 가 필요하다");
@@ -128,7 +129,14 @@ fn arguments(arguments: Option<&Value>, max_k: usize) -> Result<(&str, usize)> {
             .as_u64()
             .and_then(|k| usize::try_from(k).ok())
             .filter(|k| (1..=MAX_K).contains(k))
-            .ok_or_else(|| anyhow!("k 는 1 이상 {MAX_K} 이하의 정수다(받은 값 {value})"))?
+            .ok_or_else(|| {
+                let cut = if max_k < MAX_K {
+                    format!(" — 이 서버는 k 가 {max_k} 보다 크면 hit 를 {max_k}개로 자른다")
+                } else {
+                    String::new()
+                };
+                anyhow!("k 는 1 이상 {MAX_K} 이하의 정수다(받은 값 {value}){cut}")
+            })?
             .min(max_k),
     };
     Ok((query, k))
@@ -362,7 +370,8 @@ mod tests {
         assert_eq!(capped, tool(MAX_K));
     }
 
-    /// 상한 안의 `k` 는 그대로, 상한 위(`MAX_K` 까지)는 상한으로 자르고, 범위 밖은 상한과 상관없이 같은 오류다.
+    /// 상한 안의 `k` 는 그대로, 상한 위(`MAX_K` 까지)는 상한으로 자르고, 범위 밖은 상한과 상관없이 오류다. 상한이
+    /// 있을 때만 오류 글 끝에 자르는 규칙이 붙는다(상한 없는 서버의 글은 그대로).
     #[test]
     fn k_above_the_cap_is_cut_and_out_of_range_k_is_an_error() {
         let k = |args: Value, max_k: usize| {
@@ -378,10 +387,15 @@ mod tests {
             assert_eq!(k(q(json!(10)), max_k), Ok(10));
             assert_eq!(k(q(json!(20)), max_k), Ok(20.min(max_k)));
             assert_eq!(k(q(json!(MAX_K)), max_k), Ok(max_k));
+            let cut = if max_k == 10 {
+                " — 이 서버는 k 가 10 보다 크면 hit 를 10개로 자른다"
+            } else {
+                ""
+            };
             for bad in [json!(0), json!(51), json!(-1), json!(2.5), json!("3")] {
                 assert_eq!(
                     k(q(bad.clone()), max_k),
-                    Err(format!("k 는 1 이상 50 이하의 정수다(받은 값 {bad})")),
+                    Err(format!("k 는 1 이상 50 이하의 정수다(받은 값 {bad}){cut}")),
                     "{max_k} {bad}"
                 );
             }
