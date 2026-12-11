@@ -271,6 +271,66 @@ fn handshake_lists_exactly_one_search_tool_and_ends_on_eof() {
     assert!(server.close().success());
 }
 
+/// `--max-k 10`: `k` 항목의 범위·기본값·설명이 10 이고 도구의 다른 칸은 그대로다.
+#[test]
+fn a_capped_server_lists_the_cap_in_the_k_schema() {
+    let f = Fixture::new();
+    let mut plain = f.server(&[]);
+    plain.initialize();
+    let mut expected = plain.request("tools/list", json!({}))["result"].clone();
+    assert!(plain.close().success());
+    expected["tools"][0]["inputSchema"]["properties"]["k"] = json!({
+        "type": "integer", "description": "받을 hit 수(1–10, 기본 10)",
+        "minimum": 1, "maximum": 10, "default": 10,
+    });
+    let mut server = f.server(&["--max-k", "10"]);
+    server.initialize();
+    assert_eq!(server.request("tools/list", json!({}))["result"], expected);
+    assert!(server.close().success());
+    // 상한을 50 으로 주면 주지 않은 것과 같다.
+    let mut server = f.server(&["--max-k", "50"]);
+    server.initialize();
+    let list = server.request("tools/list", json!({}));
+    assert_eq!(
+        list["result"]["tools"][0]["inputSchema"]["properties"]["k"]["description"],
+        K_DESCRIPTION
+    );
+    assert!(server.close().success());
+}
+
+/// `--max-k 10`: `k` 를 안 주면 10, 10 이하는 그대로, 10 위(50 까지)는 10 으로 자른다. 범위 밖은 상한이 없을 때와
+/// 같은 오류에 자르는 규칙을 덧붙인다. 결과 글은 그 hit 수의 `hapax search` 와 같다.
+#[test]
+fn a_capped_server_cuts_k_to_the_cap() {
+    let f = Fixture::new();
+    f.corpus();
+    let mut server = f.server(&["--max-k", "10"]);
+    server.initialize();
+    let hits = |text: &str| text.lines().filter(|l| !l.starts_with("    ")).count();
+    let ten = f.search("공통낱말", &["-k", "10"]);
+    assert_eq!(server.ok(json!({"query": "공통낱말"})), ten);
+    for (k, expected) in [(1, 1), (5, 5), (10, 10), (11, 10), (20, 10), (50, 10)] {
+        let text = server.ok(json!({"query": "공통낱말", "k": k}));
+        assert_eq!(hits(&text), expected, "{k}");
+        assert_eq!(
+            text,
+            f.search("공통낱말", &["-k", &expected.to_string()]),
+            "{k}"
+        );
+    }
+    for k in [json!(0), json!(51), json!("3"), json!(2.5)] {
+        let (text, is_error) = server.call(json!({"query": "공통낱말", "k": k}));
+        assert!(is_error, "{k}: {text}");
+        assert!(
+            text.ends_with(&format!(
+                "k 는 1 이상 50 이하의 정수다(받은 값 {k}) — 이 서버는 k 가 11–50 이면 hit 를 10개로 자른다"
+            )),
+            "{k}: {text}"
+        );
+    }
+    assert!(server.close().success());
+}
+
 #[test]
 fn protocol_version_is_echoed_when_known_and_latest_otherwise() {
     let f = Fixture::new();
@@ -587,6 +647,9 @@ fn a_bad_launch_fails_before_serving() {
         (&["mcp"][..], 2),
         (&["mcp", "--corpus", "none"][..], 1),
         (&["mcp", "--corpus", "t", "--b", "2"][..], 1),
+        (&["mcp", "--corpus", "t", "--max-k", "0"][..], 2),
+        (&["mcp", "--corpus", "t", "--max-k", "51"][..], 2),
+        (&["mcp", "--corpus", "t", "--max-k", "x"][..], 2),
     ] {
         let out = f.run(args);
         assert_eq!(out.status.code(), Some(code), "{args:?}");
@@ -607,4 +670,7 @@ fn the_readmes_quote_the_tool_description() {
     assert!(readme.contains(QUERY_DESCRIPTION) && readme.contains(K_DESCRIPTION));
     assert!(readme.contains("`anthropic/maxResultSizeChars`: `200000`"));
     assert!(readme.contains("`anthropic/alwaysLoad`: `true`"));
+    assert!(
+        readme.contains("`--max-k <N>`") && readme.contains("받을 hit 수(1–N, 기본 min(20, N))")
+    );
 }

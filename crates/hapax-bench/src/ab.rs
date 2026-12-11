@@ -1,8 +1,10 @@
 //! 에이전트 과제 A/B(결정 009·021) — Claude Code 에이전트가 노트 사본 트리에서 정보 요구에 맞는 노트를 찾게 하고,
-//! 도구 조건에 따른 차이를 잰다. 조건은 셋이다([`Tools`]).
+//! 도구 조건에 따른 차이를 잰다. 조건은 넷이다([`Tools`]).
 //! - `a`: Read·Grep·Glob.
 //! - `b-mcp`(본실험 B, 결정 021): A + `hapax mcp` 의 `search` 도구 하나(`mcp__hapax__search`). 서버는 출력 폴더에 복사한
 //!   `hapax` 바이너리가 실행 전용 설정·캐시 폴더로 내보낸 트리를 색인한 것을 쓴다([`crate::ab_mcp`]).
+//! - `b-mcp-k10`(W4 결과 크기 팔, 결정 025): b-mcp 와 같고 서버를 `--max-k 10` 으로 띄운다(검색 hit 수 상한 10).
+//!   `--mcp-config` 파일(`mcp.b-mcp-k10.json`)과 프롬프트의 검색 안내 한 줄([`mcp_search_note`])만 다르다.
 //! - `b-bash`(W2 파일럿 B): A + Bash 로 `vault-search` 하나. 파일럿을 다시 돌릴 수 있게 남겼다. 옛 기록의 `b` 가 이것이다.
 //!
 //! - [`run`]: (과제, 반복, 조건)을 고정 시드로 섞어 한 번씩 돌린다. 실행마다 원래 stream-json(`<id>.stream.jsonl`)·
@@ -24,7 +26,7 @@
 //!     명령에 다시 들어온다(W2 파일럿 뒤 진짜 `claude` 로 잼: 비밀 꼴 이름 11개). 그래서 `ZDOTDIR` 을 출력 폴더의
 //!     빈 폴더([`EMPTY_ZDOTDIR`])로 준다(같은 측정에서 0개). b-mcp 에는 셸이 없지만 조건을 맞추려고 같이 준다.
 //!   - 실행마다 init 줄로 도구(정확히)·MCP 서버·`memory_paths`·권한 모드·작업 폴더·CLI 판·플러그인을 확인하고,
-//!     어긋나면 그 시도를 실패로 기록하고 멈춘다. 조건 기록을 쓰기 전에 작업 폴더 지문(과 b-mcp 의 색인 파일)을 다시 잰다.
+//!     어긋나면 그 시도를 실패로 기록하고 멈춘다. 조건 기록을 쓰기 전에 작업 폴더 지문(과 MCP 검색 색인 파일)을 다시 잰다.
 //!   - 멈춤 신호(SIGINT·SIGTERM·SIGHUP, [`install_stop_signals`])를 받으면 도는 실행을 프로세스 그룹째 끝내고
 //!     (SIGTERM → [`STOP_GRACE`] → SIGKILL) 멈춘다. 물려받은 무시(`nohup` 의 SIGHUP)는 그대로 둔다. Linux 에서는
 //!     `ab-run` 이 어떻게 끝나든(`kill -9` 포함) 자식 `claude` 도 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`).
@@ -82,6 +84,12 @@ pub enum Tools {
     #[serde(rename = "b-mcp")]
     #[value(name = "b-mcp")]
     BMcp,
+    /// W4 결과 크기 팔(결정 025): b-mcp 와 같고 서버의 hit 수 상한이 [`MCP_K10_MAX_K`] 다(`hapax mcp --max-k`).
+    /// 상한이 다른 팔(예: `b-mcp-k5`)은 변형 하나를 더하고 [`Tools::name`]·[`Tools::mcp_max_k`] 에 한 줄씩 넣는다
+    /// (나머지 MCP 갈래는 컴파일러가 짚는다).
+    #[serde(rename = "b-mcp-k10")]
+    #[value(name = "b-mcp-k10")]
+    BMcpK10,
 }
 
 impl Tools {
@@ -91,10 +99,11 @@ impl Tools {
             Self::A => "a",
             Self::BBash => "b-bash",
             Self::BMcp => "b-mcp",
+            Self::BMcpK10 => "b-mcp-k10",
         }
     }
 
-    /// 조건마다 다른 플래그. b-mcp 는 여기에 `--mcp-config <출력 폴더>/`[`MCP_CONFIG_FILE`] 이 붙는다.
+    /// 조건마다 다른 플래그. MCP 조건은 여기에 `--mcp-config <출력 폴더>/<`[`Tools::mcp_config_file`]`>` 이 붙는다.
     pub fn args(self) -> &'static [&'static str] {
         match self {
             Self::A => &["--tools", "Read,Grep,Glob"],
@@ -104,12 +113,36 @@ impl Tools {
                 "--allowedTools",
                 "Bash(vault-search:*)",
             ],
-            Self::BMcp => &["--tools", "Read,Grep,Glob", "--allowedTools", MCP_TOOL],
+            Self::BMcp | Self::BMcpK10 => {
+                &["--tools", "Read,Grep,Glob", "--allowedTools", MCP_TOOL]
+            }
         }
     }
 
+    /// `hapax mcp` 검색 서버를 쓰는 조건(b-mcp 와 그 결과 크기 팔).
     pub fn uses_mcp(self) -> bool {
-        self == Self::BMcp
+        match self {
+            Self::A | Self::BBash => false,
+            Self::BMcp | Self::BMcpK10 => true,
+        }
+    }
+
+    /// MCP 조건의 서버 hit 수 상한(`hapax mcp --max-k`). b-mcp 와 MCP 가 아닌 조건은 None(상한 없음).
+    pub fn mcp_max_k(self) -> Option<usize> {
+        match self {
+            Self::A | Self::BBash | Self::BMcp => None,
+            Self::BMcpK10 => Some(MCP_K10_MAX_K),
+        }
+    }
+
+    /// MCP 조건의 `--mcp-config` 파일 이름(출력 폴더 안). b-mcp 는 처음부터 쓰던 [`MCP_CONFIG_FILE`], 다른 MCP 조건은
+    /// `mcp.<조건>.json` 이다(한 출력 폴더에서 두 MCP 조건을 돌려도 겹치지 않게). MCP 가 아니면 None.
+    pub fn mcp_config_file(self) -> Option<String> {
+        match self {
+            Self::A | Self::BBash => None,
+            Self::BMcp => Some(MCP_CONFIG_FILE.to_owned()),
+            Self::BMcpK10 => Some(format!("mcp.{}.json", self.name())),
+        }
     }
 
     /// init 줄의 도구 목록이 정확히 이것이어야 한다(이름순). 하나라도 더 있거나(예: 도구를 미뤄 두는 `ToolSearch`)
@@ -118,7 +151,7 @@ impl Tools {
         match self {
             Self::A => &["Glob", "Grep", "Read"],
             Self::BBash => &["Bash", "Glob", "Grep", "Read"],
-            Self::BMcp => &["Glob", "Grep", "Read", MCP_TOOL],
+            Self::BMcp | Self::BMcpK10 => &["Glob", "Grep", "Read", MCP_TOOL],
         }
     }
 }
@@ -128,8 +161,11 @@ impl Tools {
 pub const MCP_SERVER: &str = "hapax";
 /// Claude Code 에서 보이는 b-mcp 검색 도구 이름(`mcp__<서버>__<도구>`).
 pub const MCP_TOOL: &str = "mcp__hapax__search";
-/// b-mcp 의 `--mcp-config` 파일 이름(출력 폴더 안). 조건 기록의 플래그에는 이 이름으로 적는다.
+/// b-mcp 의 `--mcp-config` 파일 이름(출력 폴더 안). 조건 기록의 플래그에는 이 이름으로 적는다. 다른 MCP 조건의
+/// 이름은 [`Tools::mcp_config_file`].
 pub const MCP_CONFIG_FILE: &str = "mcp.json";
+/// b-mcp-k10 의 서버 hit 수 상한(`hapax mcp --max-k`, 결정 025).
+pub const MCP_K10_MAX_K: usize = 10;
 
 /// 두 조건 공통 `--settings` 값.
 /// - 설정 파일을 하나도 읽지 않아도(`--setting-sources ""`) 자동 메모리는 켜져 `memory_paths.auto` 가 init 에 나오고
@@ -195,6 +231,18 @@ pub const SEARCH_NOTE: &str = "이 폴더를 색인한 검색 도구가 있다. 
 /// `hapax_cli::query::DEFAULT_K`, 시험이 대조한다). 도구 설명은 서버가 낸다(hapax-cli README).
 pub const MCP_SEARCH_NOTE: &str = "이 폴더를 색인한 검색 도구가 있다. `mcp__hapax__search` 도구에 질의를 주면 상위 20개를 보여 준다(`k` 로 바꾼다).";
 
+/// MCP 조건의 검색 안내 한 줄. 상한이 없으면(b-mcp) [`MCP_SEARCH_NOTE`] 그대로다. 상한 N 이 있으면 같은 꼴에 보이는
+/// 기본 개수를 서버와 같은 min(`DEFAULT_K`, N)으로 하고 "최대 N" 을 더한다.
+pub fn mcp_search_note(max_k: Option<usize>) -> String {
+    match max_k {
+        None => MCP_SEARCH_NOTE.to_owned(),
+        Some(max_k) => format!(
+            "이 폴더를 색인한 검색 도구가 있다. `{MCP_TOOL}` 도구에 질의를 주면 상위 {}개를 보여 준다(`k` 로 바꾼다, 최대 {max_k}).",
+            hapax_cli::query::DEFAULT_K.min(max_k)
+        ),
+    }
+}
+
 pub fn prompt(tools: Tools, need: &str) -> String {
     let mut text = INSTRUCTION.to_owned();
     match tools {
@@ -203,9 +251,9 @@ pub fn prompt(tools: Tools, need: &str) -> String {
             text.push('\n');
             text.push_str(SEARCH_NOTE);
         }
-        Tools::BMcp => {
+        Tools::BMcp | Tools::BMcpK10 => {
             text.push('\n');
-            text.push_str(MCP_SEARCH_NOTE);
+            text.push_str(&mcp_search_note(tools.mcp_max_k()));
         }
     }
     text.push_str("\n\n질문: ");
@@ -213,17 +261,18 @@ pub fn prompt(tools: Tools, need: &str) -> String {
     text
 }
 
-/// 사람이 읽는 플래그 꼴(빈 인자는 `""`, JSON 은 작은따옴표로 감싼다). b-mcp 의 `--mcp-config` 는 출력 폴더 안의
-/// 파일 이름([`MCP_CONFIG_FILE`])으로 적는다 — 실제로는 절대 경로를 넘긴다.
+/// 사람이 읽는 플래그 꼴(빈 인자는 `""`, JSON 은 작은따옴표로 감싼다). MCP 조건의 `--mcp-config` 는 출력 폴더 안의
+/// 파일 이름([`Tools::mcp_config_file`])으로 적는다 — 실제로는 절대 경로를 넘긴다.
 pub fn flags_label(tools: Tools) -> String {
-    let mcp: &[&str] = if tools.uses_mcp() {
-        &["--mcp-config", MCP_CONFIG_FILE]
-    } else {
-        &[]
-    };
+    let config = tools.mcp_config_file();
+    let mcp = config
+        .as_deref()
+        .into_iter()
+        .flat_map(|file| ["--mcp-config", file]);
     AGENT_FLAGS
         .iter()
         .chain(tools.args())
+        .copied()
         .chain(mcp)
         .map(|arg| {
             if arg.is_empty() {
@@ -233,7 +282,7 @@ pub fn flags_label(tools: Tools) -> String {
             } else if arg.contains(['(', ')', '*', ' ']) {
                 format!("\"{arg}\"")
             } else {
-                (*arg).to_owned()
+                arg.to_owned()
             }
         })
         .collect::<Vec<_>>()
@@ -410,6 +459,24 @@ pub struct McpRecord {
     pub manifest_sha256: String,
     /// `--mcp-config` 파일의 sha256.
     pub config_sha256: String,
+    /// `hapax mcp --max-k` 값(서버의 hit 수 상한, [`Tools::mcp_max_k`]). 상한 없이 띄운 b-mcp 와 옛 기록에는 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_k: Option<usize>,
+    /// 실행 전 사전 확인에서 본 자르기([`CutCheck`]). 상한 없는 조건과 옛 기록에는 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_check: Option<CutCheck>,
+}
+
+/// 상한 조건의 사전 확인에서 본 자르기([`crate::ab_mcp::McpSetup::preflight`]): 같은 질의를 `k` =
+/// `hapax_cli::query::MAX_K` 로 상한 없이 띄운 서버와 상한 서버에 물은 hit 수.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutCheck {
+    pub query: String,
+    pub uncapped_hits: usize,
+    pub capped_hits: usize,
+    /// 상한 없는 hit 가 상한을 넘어 자르기를 실제로 시험했나. false 면 "자르기를 시험하지 못했다"(실행은 멈추지
+    /// 않는다).
+    pub tested: bool,
 }
 
 /// 실패한 시도의 원인 갈래. 다시 돌지(`retry`) 바로 멈출지가 갈래로 정해진다.
@@ -431,7 +498,7 @@ pub enum FailureKind {
     Isolation,
     /// 실제 모델이 이 폴더의 실행과 다르다.
     ModelMismatch,
-    /// 실행 뒤 작업 폴더나 b-mcp 색인이 바뀌었다.
+    /// 실행 뒤 작업 폴더나 MCP 검색 색인이 바뀌었다.
     Changed,
 }
 
@@ -838,8 +905,9 @@ pub struct RunOptions<'a> {
     pub out: &'a Path,
     /// b-bash 를 돌리면 필요하다.
     pub search: Option<&'a SearchSetup>,
-    /// b-mcp 를 돌리면 필요하다.
-    pub mcp: Option<&'a crate::ab_mcp::McpSetup>,
+    /// MCP 조건(b-mcp·b-mcp-k10)마다 하나씩 준비한 서버([`crate::ab_mcp::McpSetup::tools`] 로 고른다). 그 조건을
+    /// 돌리면 필요하다.
+    pub mcp: &'a [crate::ab_mcp::McpSetup],
     /// 자식에 넘길 부모 환경(보통 [`inherited_env_to_pass`]). 이 밖은 지운다.
     pub env_pass: &'a [(String, String)],
     /// 멈춤 신호를 받았는지(보통 [`STOP_SIGNAL`]). 서면 도는 실행을 그룹째 끝내고 새 실행·새 시도를 띄우지 않는다.
@@ -848,9 +916,14 @@ pub struct RunOptions<'a> {
     pub lock: Option<&'a OutLock>,
 }
 
-impl RunOptions<'_> {
+impl<'a> RunOptions<'a> {
     fn signalled(&self) -> bool {
         self.signal.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    /// 이 MCP 조건의 서버 준비.
+    fn mcp_for(&self, tools: Tools) -> Option<&'a crate::ab_mcp::McpSetup> {
+        self.mcp.iter().find(|setup| setup.tools == tools)
     }
 }
 
@@ -1423,7 +1496,7 @@ fn fail(
 /// - 오류 결과 줄(`is_error` 이거나 `api_error_status` 가 있다)은 응답 수·시간 초과보다 먼저 그 상태로 가른다. 서버 쪽
 ///   (5xx·529·상태 없음)이면 다시 돌고, 429·그 밖 4xx 는 기록하고 멈춘다([`FailureKind`]). 결과 줄이 없으면 다시 돈다.
 /// - init 줄 없이 (오류가 아닌) 결과 줄이 오거나 init 이 조건과 어긋나면 격리를 확인할 수 없으므로 멈춘다.
-/// - 조건 기록을 쓰기 전에 작업 폴더 지문(과 b-mcp 색인 파일)을 다시 잰다. 바뀌었으면 그 실행을 실패로 남기고 멈춘다
+/// - 조건 기록을 쓰기 전에 작업 폴더 지문(과 MCP 검색 색인 파일)을 다시 잰다. 바뀌었으면 그 실행을 실패로 남기고 멈춘다
 ///   (기록을 먼저 쓰면 바뀐 트리에서 돈 실행이 이어 갈 때 끝난 것으로 건너뛰어진다 — PR #5 리뷰 재현).
 /// - 시도 사이에 멈춤 신호가 서 있으면([`Stopped`]) 또는 다른 일꾼이 멈췄으면([`Halted`]) 새 시도를 띄우지 않는다.
 fn run_one(
@@ -1550,10 +1623,10 @@ fn run_one(
             fail(options, shared, &log, &problem, FailureKind::Changed)?;
         }
         if planned.tools.uses_mcp()
-            && let Some(mcp) = options.mcp
+            && let Some(mcp) = options.mcp_for(planned.tools)
             && let Some(changed) = mcp.changed_files()?
         {
-            let problem = format!("b-mcp 색인 파일이 바뀌었다: {changed}");
+            let problem = format!("{} 색인 파일이 바뀌었다: {changed}", planned.tools.name());
             fail(options, shared, &log, &problem, FailureKind::Changed)?;
         }
         write_json_atomic(&meta_path(options.out, &log.id), &log)?;
@@ -1587,9 +1660,9 @@ fn execute(
         .stdout(Stdio::from(fs::File::create(&stream_path)?))
         .stderr(Stdio::from(fs::File::create(&stderr_path)?));
     if planned.tools.uses_mcp() {
-        let mcp = options
-            .mcp
-            .context("b-mcp 조건에는 MCP 서버 준비가 필요하다")?;
+        let mcp = options.mcp_for(planned.tools).with_context(|| {
+            format!("{} 조건에는 MCP 서버 준비가 필요하다", planned.tools.name())
+        })?;
         command.arg("--mcp-config").arg(&mcp.config_file);
     }
     #[cfg(unix)]
@@ -1624,7 +1697,7 @@ fn execute(
                 .search
                 .context("b-bash 조건에는 검색 도구 준비가 필요하다")?,
         ),
-        Tools::A | Tools::BMcp => None,
+        Tools::A | Tools::BMcp | Tools::BMcpK10 => None,
     };
     set_agent_env(
         &mut command,
@@ -1698,10 +1771,13 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
         !options.arms.contains(&Tools::BBash) || options.search.is_some(),
         "b-bash 조건에는 검색 도구 준비가 필요하다"
     );
-    ensure!(
-        !options.arms.contains(&Tools::BMcp) || options.mcp.is_some(),
-        "b-mcp 조건에는 MCP 서버 준비가 필요하다"
-    );
+    for &tools in options.arms {
+        ensure!(
+            !tools.uses_mcp() || options.mcp_for(tools).is_some(),
+            "{} 조건에는 MCP 서버 준비가 필요하다",
+            tools.name()
+        );
+    }
     for (qid, need) in options.tasks {
         ensure!(
             !qid.is_empty()
@@ -1820,7 +1896,10 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
                     .search
                     .map(|s| s.condition.clone())
                     .unwrap_or_default(),
-                Tools::BMcp => options.mcp.map(|m| m.condition.clone()).unwrap_or_default(),
+                Tools::BMcp | Tools::BMcpK10 => options
+                    .mcp_for(item.tools)
+                    .map(|m| m.condition.clone())
+                    .unwrap_or_default(),
             },
             env_removed: Vec::new(),
             env_passed: env_passed.clone(),
@@ -1839,7 +1918,9 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
             plugins: Vec::new(),
             agents: Vec::new(),
             mcp: match item.tools {
-                Tools::BMcp => options.mcp.map(|m| m.record.clone()),
+                Tools::BMcp | Tools::BMcpK10 => {
+                    options.mcp_for(item.tools).map(|m| m.record.clone())
+                }
                 Tools::A | Tools::BBash => None,
             },
             timed_out: false,
@@ -2003,14 +2084,15 @@ pub fn run(options: &RunOptions<'_>) -> Result<RunSummary> {
             "실험 끝의 vault-search 확인이 실패했다 — 실험 중에 사본이나 색인이 바뀌었을 수 있다",
         )?;
     }
-    if options.arms.contains(&Tools::BMcp)
-        && let Some(mcp) = options.mcp
-    {
+    for &tools in options.arms.iter().filter(|tools| tools.uses_mcp()) {
+        let Some(mcp) = options.mcp_for(tools) else {
+            continue;
+        };
         if let Some(changed) = mcp.changed_files()? {
-            bail!("실험 중에 b-mcp 색인 파일이 바뀌었다: {changed}");
+            bail!("실험 중에 {} 색인 파일이 바뀌었다: {changed}", tools.name());
         }
         mcp.preflight(options.env_pass, "노트")
-            .context("실험 끝의 hapax mcp 확인이 실패했다")?;
+            .with_context(|| format!("실험 끝의 hapax mcp 확인({})이 실패했다", tools.name()))?;
     }
     Ok(RunSummary {
         planned: planned.len(),
@@ -2404,7 +2486,7 @@ fn is_search_segment(segment: &Segment) -> bool {
 pub struct SearchQuery {
     /// `query` 인자(문자열이 아니면 JSON 글).
     pub query: String,
-    /// `k` 인자(없으면 None — 서버 기본값 20).
+    /// `k` 인자(없으면 None — 서버 기본값 min(20, 상한): b-mcp 20, b-mcp-k10 10).
     pub k: Option<String>,
     /// 거절·오류 없이 결과를 받았나.
     pub ok: bool,
@@ -2891,11 +2973,46 @@ pub struct ScoreOptions<'a> {
     /// 계획한 과제 id 와 반복 수. 과제 × 반복 × 두 조건이 다 차야 지표 파일을 쓴다.
     pub tasks: &'a [String],
     pub reps: usize,
-    /// 견줄 두 조건: 첫째가 a, 둘째가 B(b-mcp 또는 b-bash).
+    /// 견줄 서로 다른 두 조건. 첫째가 기준이다(a 와 B, 또는 b-mcp 와 b-mcp-k10 처럼 두 B). [`score_pair`] 로 정한다.
     pub arms: [Tools; 2],
     /// 계획이 다 차지 않아도 지표 파일을 쓴다(중간 점검용).
     pub allow_partial: bool,
+    /// 폴더에 실행이 있어도 이 채점에서는 읽지 않는 조건(`--skip-arm`). 셋 이상 조건을 한 폴더에서 돌리고 쌍마다
+    /// 채점할 때 쓴다. 그 조건의 실행(실패 시도 포함)은 채점 전에 빼서 어느 출력·대조에도 들어가지 않고, 계획 밖
+    /// 조건으로 세지 않는다. 뺀 실행 수는 [`ScoreSummary::skipped_arm_runs`]. `arms` 와 겹치면 오류다.
+    pub skip_arms: &'a [Tools],
     pub out: &'a Path,
+}
+
+/// `ab-score` 의 `--arm`·`--skip-arm` 으로 견줄 두 조건을 정한다. `--arm` 을 안 주면 a·b-mcp 다. 준 조건은 이름
+/// ([`Tools::name`]) 글자순(a < b-bash < b-mcp < b-mcp-k10)으로 정렬해 중복을 없앤 뒤 정확히 둘이어야 하고 앞이
+/// 기준이다. enum 선언 순서가 아니라 이름으로 정렬하므로 조건을 더해도(예: b-mcp-k5 는 b-mcp-k10 뒤) 문서와 같다.
+/// `--skip-arm` 과 겹치면 오류다.
+pub fn score_pair(arms: &[Tools], skip_arms: &[Tools]) -> Result<[Tools; 2]> {
+    let defaulted = arms.is_empty();
+    let mut arms = if defaulted {
+        vec![Tools::A, Tools::BMcp]
+    } else {
+        arms.to_vec()
+    };
+    arms.sort_by_key(|tools| tools.name());
+    arms.dedup();
+    let pair = match arms[..] {
+        [first, second] => [first, second],
+        _ => bail!("--arm 은 서로 다른 조건 둘이다(예: a 와 b-mcp, b-mcp 와 b-mcp-k10): {arms:?}"),
+    };
+    if let Some(both) = pair.iter().find(|tools| skip_arms.contains(tools)) {
+        bail!(
+            "{} 를 --arm 과 --skip-arm 에 함께 줬다{} — 견줄 조건은 뺄 수 없다",
+            both.name(),
+            if defaulted {
+                "(--arm 생략 시 a·b-mcp)"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(pair)
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -2990,7 +3107,7 @@ pub struct QueryStats {
     /// `k` 를 준 호출 수.
     pub with_k: usize,
     /// 규칙 `f` 를 잰 분석기(이 채점기의 hapax-core)의 M·M-mixed 분석 fingerprint. 분석기가 바뀐 채점기로 다시 매기면
-    /// 여기서 보인다. b-mcp 서버 색인의 분석 fingerprint 는 M-mixed 값과 같아야 채점이 돈다([`score`]).
+    /// 여기서 보인다. MCP 검색 서버 색인의 분석 fingerprint 는 M-mixed 값과 같아야 채점이 돈다([`score`]).
     pub analysis_m: String,
     pub analysis_m_mixed: String,
 }
@@ -3076,7 +3193,7 @@ fn query_stats(
 
 #[derive(Debug, Serialize)]
 pub struct ScoreSummary {
-    /// 견준 두 조건(a, B).
+    /// 견준 두 조건(기준, 견줄 것 — 보통 a, B).
     pub conditions: [String; 2],
     /// 이 폴더 실행의 `--model` 값과 실제 모델 ID(init 줄), 결과 줄 `modelUsage` 에 나온 모델 ID.
     pub model: String,
@@ -3098,14 +3215,18 @@ pub struct ScoreSummary {
     /// 계획(과제 × 반복 × 두 조건)이 다 찼나. 어긋난 곳은 `incomplete`.
     pub complete: bool,
     pub incomplete: Vec<String>,
+    /// `--skip-arm` 으로 채점 전에 뺀 실행 수(조건별, 실패 시도는 세지 않는다). 뺀 것이 없으면 쓰지 않는다.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub skipped_arm_runs: BTreeMap<String, usize>,
     pub unjudged_pairs: usize,
     /// 지표 파일을 썼나(판정이 다 있고, 계획이 다 찼거나 `allow_partial`).
     pub metrics_written: bool,
-    /// 값이 없는 실행이 있어 두 조건 모두 쓰지 않은 지표와 사유. b-bash 와 견주면 [`B_MCP_ONLY`]
+    /// 값이 없는 실행이 있어 두 조건 모두 쓰지 않은 지표와 사유. 한쪽이 b-bash 면 [`B_MCP_ONLY`]
     /// (`search_result_bytes`·`search_hits`)도 뺀다.
     pub skipped_metrics: BTreeMap<String, String>,
-    /// B 가 API 응답마다 더 싣는 고정 맥락: 과제마다 첫 턴 맥락의 (B 평균 − A 평균), 그 중앙값.
-    /// `input_tokens_net.<B>.tsv`(B 처리 입력 − 이 값 × 턴 수)를 낸다. 사후 보조 분석용이다.
+    /// 둘째 조건(B)이 API 응답마다 더 싣는 고정 맥락: 과제마다 첫 턴 맥락의 (둘째 평균 − 첫째 평균), 그 중앙값.
+    /// `input_tokens_net.<둘째>.tsv`(둘째 처리 입력 − 이 값 × 턴 수)를 낸다. 사후 보조 분석용이다. 두 B 를 견주면
+    /// 도구 설명·안내 한 줄의 차이만큼이다.
     pub b_fixed_overhead: Option<f64>,
     pub arms: BTreeMap<String, ArmSummary>,
 }
@@ -3134,17 +3255,22 @@ const METRICS: [Metric; 13] = [
 /// 지표 파일은 쓰지 않고 요약의 조건별 평균(`means`)에만 내는 값.
 const MEAN_ONLY: [Metric; 1] = [("search_hits", |s| Some(s.search_hits as f64))];
 
-/// b-mcp 검색 결과에서만 재는 값. b-bash 의 검색(`vault-search`)은 Bash 결과라 검색 바이트·hit 로 가르지 못한다.
-/// b-bash 와 견주면 0 이 "검색 결과 0 B·hit 0"으로 읽히지 않게 지표 파일·평균을 내지 않고 `skipped_metrics` 에
-/// [`B_MCP_ONLY_REASON`] 으로 적는다.
+/// MCP 검색 결과(b-mcp·b-mcp-k10)에서만 재는 값. b-bash 의 검색(`vault-search`)은 Bash 결과라 검색 바이트·hit 로
+/// 가르지 못한다. 한쪽이 b-bash 면 0 이 "검색 결과 0 B·hit 0"으로 읽히지 않게 지표 파일·평균을 내지 않고
+/// `skipped_metrics` 에 [`B_MCP_ONLY_REASON`] 으로 적는다.
 const B_MCP_ONLY: [&str; 2] = ["search_result_bytes", "search_hits"];
 const B_MCP_ONLY_REASON: &str = "b-bash 의 검색 결과는 Bash 결과(other_result_bytes)에 든다";
 
 /// 지표 파일이 아닌 덧붙인 출력의 이름 머리(`<머리>.<조건>.tsv`). 지난 채점의 것을 지울 때 함께 지운다.
 const EXTRA_OUTPUTS: [&str; 2] = ["search_used", "input_tokens_net"];
+/// 모든 조건(enum 선언 순서). 새 조건도 여기 저절로 든다.
+fn all_tools() -> &'static [Tools] {
+    <Tools as clap::ValueEnum>::value_variants()
+}
+
 /// 조건 이름이 붙은 지난 채점 출력인가(모든 조건 이름을 본다 — 조건을 바꿔 다시 채점해도 옛 파일이 남지 않게).
 fn is_metric_output(name: &str) -> bool {
-    let all = [Tools::A, Tools::BBash, Tools::BMcp];
+    let all = all_tools();
     METRICS
         .iter()
         .map(|(metric, _)| *metric)
@@ -3241,9 +3367,17 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
     ensure!(options.reps >= 1, "--reps 는 1 이상이다");
     let [arm_a, arm_b] = options.arms;
     ensure!(
-        arm_a == Tools::A && arm_b != Tools::A,
-        "채점은 a 와 B 조건 하나(b-mcp·b-bash)를 견준다"
+        arm_a != arm_b,
+        "채점은 서로 다른 두 조건을 견준다(받은 것: {} 둘)",
+        arm_a.name()
     );
+    if let Some(both) = options
+        .arms
+        .iter()
+        .find(|tools| options.skip_arms.contains(tools))
+    {
+        bail!("{} 를 견줄 조건과 뺄 조건에 함께 줬다", both.name());
+    }
     let grades = merge_qrels(options.qrels)?;
     let (tree_now, _, _) = notes::tree_fingerprint(options.tree)?;
     ensure!(
@@ -3268,11 +3402,21 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
     names.sort();
     let mut logs = Vec::new();
     let mut failures: BTreeMap<Tools, Vec<RunLog>> = BTreeMap::new();
+    let mut skipped_arm_runs: BTreeMap<String, usize> = BTreeMap::new();
     for name in &names {
         if !name.ends_with(".meta.json") {
             continue;
         }
         let log = read_log(&options.runs.join(name))?;
+        // 뺄 조건의 실행은 어떤 대조·출력보다 먼저 뺀다(실패 시도는 세지 않고 뺀다).
+        if options.skip_arms.contains(&log.tools) {
+            if !name.contains(".failed-") {
+                *skipped_arm_runs
+                    .entry(log.tools.name().to_owned())
+                    .or_insert(0) += 1;
+            }
+            continue;
+        }
         if name.contains(".failed-") {
             failures.entry(log.tools).or_default().push(log);
             continue;
@@ -3544,7 +3688,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
     let mut skipped_metrics = BTreeMap::new();
     let mut b_fixed_overhead = None;
     if metrics_written {
-        if arm_b == Tools::BBash {
+        if options.arms.contains(&Tools::BBash) {
             for metric in B_MCP_ONLY {
                 skipped_metrics.insert(metric.to_owned(), B_MCP_ONLY_REASON.to_owned());
             }
@@ -3580,19 +3724,22 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
                 )?;
             }
         }
-        let mut text = String::new();
-        for qid in &paired {
-            let runs = &groups[&((*qid).to_owned(), arm_b)];
-            let used = runs.iter().filter(|s| s.search_calls > 0).count();
-            writeln!(text, "{qid}\t{}", used as f64 / runs.len() as f64)?;
+        // 검색 도구가 있는 조건마다(a 는 없다).
+        for tools in options.arms.into_iter().filter(|tools| *tools != Tools::A) {
+            let mut text = String::new();
+            for qid in &paired {
+                let runs = &groups[&((*qid).to_owned(), tools)];
+                let used = runs.iter().filter(|s| s.search_calls > 0).count();
+                writeln!(text, "{qid}\t{}", used as f64 / runs.len() as f64)?;
+            }
+            fs::write(
+                options
+                    .out
+                    .join(format!("search_used.{}.tsv", tools.name())),
+                text,
+            )?;
         }
-        fs::write(
-            options
-                .out
-                .join(format!("search_used.{}.tsv", arm_b.name())),
-            text,
-        )?;
-        // 사후 보조 분석: B 의 고정 맥락(도구 설명·안내 한 줄)을 응답마다 뺀 처리 입력.
+        // 사후 보조 분석: 둘째 조건의 고정 맥락(도구 설명·안내 한 줄)을 응답마다 뺀 처리 입력.
         let task_mean = |qid: &str, tools: Tools, f: fn(&RunScore) -> f64| {
             mean(
                 &groups[&(qid.to_owned(), tools)]
@@ -3629,7 +3776,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
     }
 
     let mut arms = BTreeMap::new();
-    for tools in [Tools::A, Tools::BBash, Tools::BMcp] {
+    for &tools in all_tools() {
         let runs: Vec<&RunScore> = scores.iter().filter(|s| s.tools == tools).collect();
         if runs.is_empty() {
             continue;
@@ -3743,6 +3890,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         reps_max: reps.iter().copied().max().unwrap_or(0),
         complete,
         incomplete,
+        skipped_arm_runs,
         unjudged_pairs: unjudged.len(),
         metrics_written,
         skipped_metrics,
@@ -3828,6 +3976,8 @@ mode=$(cat "$d/mode")
 if command -v vault-search >/dev/null 2>&1; then onpath=onpath; else onpath=offpath; fi
 if [ -d "${ZDOTDIR:-/nonexistent}" ]; then zdot=zdot; else zdot=nozdot; fi
 if [ -n "$mcp" ] && [ -f "$mcp" ]; then mcpcfg=mcp; else mcpcfg=nomcp; fi
+# 받은 --mcp-config 파일 이름과, 프롬프트 안내에 상한("최대 10")이 있었는지.
+[ -n "$mcp" ] && echo "$(basename "$mcp") $(printf '%s\n' "$input" | grep -c '최대 10')" >> "$d/mcp.log"
 echo "$tools ${HOME:-unset} ${HAPAX_VAULT_CORPUS:-unset} ${DISABLE_AUTOUPDATER:-unset} ${ENABLE_TOOL_SEARCH:-unset} ${CLAUDE_CODE_DISABLE_CLAUDE_MDS:-unset} $onpath $(printf '%s\n' "$input" | grep -c vault-search) $(printf '%s\n' "$input" | grep -c mcp__hapax__search) $zdot $mcpcfg $safe $settings" >> "$d/env.log"
 [ "$mode" = crash ] && exit 1
 [ "$mode" = hang ] && { sleep 5; exit 0; }
@@ -3877,7 +4027,8 @@ echo "$result"
         fingerprint: String,
         claude: String,
         search: SearchSetup,
-        mcp: crate::ab_mcp::McpSetup,
+        /// b-mcp·b-mcp-k10 의 가짜 서버(폴더 `mcp`·`mcp-k10`).
+        mcp: Vec<crate::ab_mcp::McpSetup>,
         tasks: Vec<(String, String)>,
         env_pass: Vec<(String, String)>,
     }
@@ -3904,7 +4055,10 @@ echo "$result"
             condition: "s1".into(),
             env: vec![("HAPAX_VAULT_CORPUS".into(), "/c.json".into())],
         };
-        let mcp = crate::ab_mcp::McpSetup::fake(&dir.join("mcp"));
+        let mcp = vec![
+            crate::ab_mcp::McpSetup::fake(&dir.join("mcp"), Tools::BMcp),
+            crate::ab_mcp::McpSetup::fake(&dir.join("mcp-k10"), Tools::BMcpK10),
+        ];
         Fixture {
             claude: script.to_string_lossy().into_owned(),
             dir,
@@ -3949,7 +4103,7 @@ echo "$result"
                 attempts: 2,
                 out,
                 search: Some(&self.search),
-                mcp: Some(&self.mcp),
+                mcp: &self.mcp,
                 env_pass: &self.env_pass,
                 signal: None,
                 lock: None,
@@ -3958,6 +4112,129 @@ echo "$result"
     }
 
     const ALL: [Tools; 3] = [Tools::A, Tools::BBash, Tools::BMcp];
+
+    /// a·b-mcp·b-mcp-k10 을 한 폴더에서 돌린다(결정 026 의 꼴). a 는 MCP 없이, 두 MCP 조건은 각자의
+    /// `--mcp-config`·안내 한 줄·서버 기록으로 돌고, 나머지 조건 칸은 같다. 상한 조건의 서버 준비가 없으면 띄우기 전에
+    /// 멈춘다.
+    #[cfg(unix)]
+    #[test]
+    fn run_keeps_each_mcp_condition_on_its_own_server() {
+        let fx = fixture("k10");
+        let out = fx.dir.join("out");
+        let arms = [Tools::A, Tools::BMcp, Tools::BMcpK10];
+        let first = run(&fx.options(&out, &arms)).unwrap();
+        assert_eq!((first.ran, first.skipped), (6, 0));
+        let mut ids: Vec<String> = fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| {
+                let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".meta.json").map(str::to_owned)
+            })
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [
+                "p1.r1.a",
+                "p1.r1.b-mcp",
+                "p1.r1.b-mcp-k10",
+                "p2.r1.a",
+                "p2.r1.b-mcp",
+                "p2.r1.b-mcp-k10"
+            ]
+        );
+        // a 는 MCP 설정·안내 없이, 두 MCP 조건은 둘 다 받는다(셸·vault-search 는 셋 다 없다).
+        let mut seen = fx.calls();
+        seen.sort();
+        let a_line = "Read,Grep,Glob unset unset 1 false 1 offpath 0 0 zdot nomcp ";
+        let mcp_line = "Read,Grep,Glob unset unset 1 false 1 offpath 0 1 zdot mcp ";
+        assert_eq!(seen.len(), 6, "{seen:?}");
+        assert_eq!(
+            seen.iter().filter(|l| l.starts_with(a_line)).count(),
+            2,
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.iter().filter(|l| l.starts_with(mcp_line)).count(),
+            4,
+            "{seen:?}"
+        );
+        // 실행마다 제 조건의 설정 파일과 안내를 받았다: b-mcp 는 mcp.json·상한 없음, k10 은 제 파일·"최대 10".
+        let mut configs: Vec<String> = fs::read_to_string(fx.dir.join("mcp.log"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        configs.sort();
+        assert_eq!(
+            configs,
+            [
+                "mcp.b-mcp-k10.json 1",
+                "mcp.b-mcp-k10.json 1",
+                "mcp.json 0",
+                "mcp.json 0"
+            ]
+        );
+        let b_mcp = read_log(&out.join("p1.r1.b-mcp.meta.json")).unwrap();
+        let k10 = read_log(&out.join("p1.r1.b-mcp-k10.meta.json")).unwrap();
+        assert_eq!(b_mcp.flags, flags_label(Tools::BMcp));
+        assert_eq!(k10.flags, flags_label(Tools::BMcpK10));
+        assert!(
+            k10.flags.ends_with("--mcp-config mcp.b-mcp-k10.json"),
+            "{}",
+            k10.flags
+        );
+        assert_eq!(
+            (b_mcp.prompt.as_str(), k10.prompt.as_str()),
+            (
+                short_sha(prompt(Tools::BMcp, "첫 질문").as_bytes()).as_str(),
+                short_sha(prompt(Tools::BMcpK10, "첫 질문").as_bytes()).as_str()
+            )
+        );
+        assert_eq!(
+            (b_mcp.search.as_str(), k10.search.as_str()),
+            (fx.mcp[0].condition.as_str(), fx.mcp[1].condition.as_str())
+        );
+        assert_eq!(b_mcp.mcp.as_ref(), Some(&fx.mcp[0].record));
+        assert_eq!(k10.mcp.as_ref(), Some(&fx.mcp[1].record));
+        assert_eq!(
+            (
+                b_mcp.mcp.as_ref().unwrap().max_k,
+                k10.mcp.as_ref().unwrap().max_k
+            ),
+            (None, Some(10))
+        );
+        // 조건 기록 파일: 상한 없는 b-mcp 에는 `max_k` 칸이 없다.
+        let raw = |id: &str| -> Value {
+            serde_json::from_slice(&fs::read(out.join(format!("{id}.meta.json"))).unwrap()).unwrap()
+        };
+        assert!(raw("p1.r1.b-mcp")["mcp"].get("max_k").is_none());
+        assert_eq!(raw("p1.r1.b-mcp-k10")["mcp"]["max_k"], 10);
+        // 조건 대조에서 두 조건은 플래그·프롬프트·검색 도구만 다르다.
+        assert_eq!(
+            k10.condition_differences(&b_mcp),
+            ["플래그", "프롬프트", "검색 도구"]
+        );
+        let a = read_log(&out.join("p1.r1.a.meta.json")).unwrap();
+        assert!(a.mcp.is_none() && a.search.is_empty());
+        assert!(!a.flags.contains("--mcp-config"), "{}", a.flags);
+        // 다시 돌리면 모두 건너뛴다.
+        let again = run(&fx.options(&out, &arms)).unwrap();
+        assert_eq!((again.ran, again.skipped), (0, 6));
+        // 상한 조건의 서버 준비가 없으면 claude 를 띄우기 전에 멈춘다.
+        let calls = fx.calls().len();
+        let error = run(&RunOptions {
+            mcp: &fx.mcp[..1],
+            ..fx.options(&fx.dir.join("no-k10"), &arms)
+        })
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("b-mcp-k10 조건에는 MCP 서버 준비가 필요하다"),
+            "{error:#}"
+        );
+        assert_eq!(fx.calls().len(), calls);
+        fs::remove_dir_all(&fx.dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -4010,8 +4287,8 @@ echo "$result"
         );
         assert!(log.mcp.is_none());
         let log = read_log(&out.join("p1.r1.b-mcp.meta.json")).unwrap();
-        assert_eq!(log.search, fx.mcp.condition);
-        assert_eq!(log.mcp.as_ref(), Some(&fx.mcp.record));
+        assert_eq!(log.search, fx.mcp[0].condition);
+        assert_eq!(log.mcp.as_ref(), Some(&fx.mcp[0].record));
         assert!(
             log.flags.ends_with("--mcp-config mcp.json"),
             "{}",
@@ -4407,7 +4684,7 @@ echo "$result"
             "{error:#}"
         );
 
-        // 실행이 b-mcp 색인을 바꾸면 조건 기록을 쓰지 않고 멈춘다.
+        // 실행이 MCP 검색 색인을 바꾸면 조건 기록을 쓰지 않고 멈춘다.
         fx.mode("touchindex");
         let error = run(&RunOptions {
             arms: &[Tools::BMcp],
@@ -4563,6 +4840,164 @@ echo "$result"
         );
     }
 
+    /// 세 조건의 계획은 과제 × 반복 × 셋을 한 번씩 담고, 조건끼리 묶이지 않게 섞인다(같은 시드면 같은 순서).
+    #[test]
+    fn three_condition_plans_cover_and_interleave() {
+        let qids: Vec<String> = (1..=4).map(|i| format!("p{i}")).collect();
+        let arms = [Tools::A, Tools::BMcp, Tools::BMcpK10];
+        let runs = plan(&qids, 3, &arms, 20_261_209);
+        assert_eq!(runs.len(), 4 * 3 * 3);
+        let ids: BTreeSet<String> = runs.iter().map(Planned::id).collect();
+        assert_eq!(ids.len(), runs.len());
+        for qid in &qids {
+            for rep in 1..=3 {
+                for tools in arms {
+                    assert!(ids.contains(&format!("{qid}.r{rep}.{}", tools.name())));
+                }
+            }
+        }
+        // 섞였다: 어느 조건도 한 덩어리로 몰려 있지 않고, 앞 1/3 에 세 조건이 다 있다.
+        for tools in arms {
+            let at: Vec<usize> = runs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.tools == tools)
+                .map(|(i, _)| i)
+                .collect();
+            assert!(
+                at.last().unwrap() - at.first().unwrap() >= at.len(),
+                "{tools:?} {at:?}"
+            );
+        }
+        let head: BTreeSet<Tools> = runs[..12].iter().map(|p| p.tools).collect();
+        assert_eq!(head.len(), 3);
+        assert_eq!(runs, plan(&qids, 3, &arms, 20_261_209));
+    }
+
+    /// 세 조건을 쌍마다 채점할 때 기준(이름순 앞)은 a·a·b-mcp 다. `--arm` 과 `--skip-arm` 이 겹치면 오류다.
+    #[test]
+    fn score_pairs_put_the_baseline_first() {
+        use Tools::{A, BMcp, BMcpK10};
+        for (arms, skip, pair) in [
+            (vec![A, BMcp], vec![BMcpK10], [A, BMcp]),
+            (vec![BMcpK10, A], vec![BMcp], [A, BMcpK10]),
+            (vec![BMcpK10, BMcp], vec![A], [BMcp, BMcpK10]),
+            (vec![], vec![], [A, BMcp]),
+            (vec![BMcp, A, BMcp], vec![], [A, BMcp]),
+        ] {
+            assert_eq!(score_pair(&arms, &skip).unwrap(), pair, "{arms:?}");
+        }
+        for (arms, skip) in [
+            (vec![BMcp], vec![]),
+            (vec![A, BMcp, BMcpK10], vec![]),
+            (vec![BMcp, BMcp], vec![]),
+        ] {
+            let error = score_pair(&arms, &skip).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("서로 다른 조건 둘"),
+                "{error:#}"
+            );
+        }
+        let error = score_pair(&[BMcp, BMcpK10], &[BMcp]).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "b-mcp 를 --arm 과 --skip-arm 에 함께 줬다 — 견줄 조건은 뺄 수 없다"
+        );
+        // --arm 을 생략하면 a·b-mcp 이므로 그 둘도 뺄 수 없다(글에 생략된 기본값을 적는다).
+        let error = score_pair(&[], &[A]).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "a 를 --arm 과 --skip-arm 에 함께 줬다(--arm 생략 시 a·b-mcp) — 견줄 조건은 뺄 수 없다"
+        );
+        // 기준은 enum 순서가 아니라 이름 글자순으로 정한다: 모든 쌍에서 결과 == 이름으로 정렬한 것.
+        let all = all_tools();
+        for &x in all {
+            for &y in all.iter().filter(|&&y| y != x) {
+                let mut by_name = [x, y];
+                by_name.sort_by_key(|tools| tools.name());
+                assert_eq!(score_pair(&[x, y], &[]).unwrap(), by_name, "{x:?} {y:?}");
+                assert!(by_name[0].name() < by_name[1].name());
+            }
+        }
+    }
+
+    /// 조건 이름은 실행 id·지표 파일·조건 기록(serde)·`--arm`(clap) 어디서나 같다.
+    #[test]
+    fn condition_names_are_the_same_everywhere() {
+        use clap::ValueEnum as _;
+        let names: Vec<&str> = all_tools().iter().map(|tools| tools.name()).collect();
+        assert_eq!(names, ["a", "b-bash", "b-mcp", "b-mcp-k10"]);
+        for &tools in all_tools() {
+            let name = tools.name();
+            assert_eq!(
+                serde_json::to_value(tools).unwrap(),
+                serde_json::json!(name)
+            );
+            assert_eq!(
+                serde_json::from_value::<Tools>(serde_json::json!(name)).unwrap(),
+                tools
+            );
+            assert_eq!(tools.to_possible_value().unwrap().get_name(), name);
+            assert_eq!(Tools::from_str(name, false), Ok(tools));
+        }
+        assert!(Tools::from_str("b-mcp-k20", false).is_err());
+        // MCP 조건과 그 서버 설정.
+        let mcp: Vec<(Tools, Option<String>, Option<usize>)> = all_tools()
+            .iter()
+            .filter(|tools| tools.uses_mcp())
+            .map(|&tools| (tools, tools.mcp_config_file(), tools.mcp_max_k()))
+            .collect();
+        assert_eq!(
+            mcp,
+            [
+                (Tools::BMcp, Some("mcp.json".to_owned()), None),
+                (
+                    Tools::BMcpK10,
+                    Some("mcp.b-mcp-k10.json".to_owned()),
+                    Some(10)
+                )
+            ]
+        );
+        for tools in [Tools::A, Tools::BBash] {
+            assert_eq!((tools.mcp_config_file(), tools.mcp_max_k()), (None, None));
+        }
+    }
+
+    /// b-mcp 의 프롬프트·플래그는 상한 조건이 생기기 전과 바이트까지 같다. b-mcp-k10 은 안내 한 줄과 `--mcp-config`
+    /// 파일 이름만 다르다.
+    #[test]
+    fn mcp_conditions_differ_only_in_the_note_and_the_config_file() {
+        let b_mcp_note = "이 폴더를 색인한 검색 도구가 있다. `mcp__hapax__search` 도구에 질의를 주면 상위 20개를 보여 준다(`k` 로 바꾼다).";
+        assert_eq!(MCP_SEARCH_NOTE, b_mcp_note);
+        assert_eq!(mcp_search_note(None), b_mcp_note);
+        assert_eq!(
+            prompt(Tools::BMcp, " 질문 "),
+            format!("{INSTRUCTION}\n{b_mcp_note}\n\n질문: 질문")
+        );
+        let k10_note = "이 폴더를 색인한 검색 도구가 있다. `mcp__hapax__search` 도구에 질의를 주면 상위 10개를 보여 준다(`k` 로 바꾼다, 최대 10).";
+        assert_eq!(mcp_search_note(Some(MCP_K10_MAX_K)), k10_note);
+        assert_eq!(mcp_search_note(Tools::BMcpK10.mcp_max_k()), k10_note);
+        assert_eq!(
+            prompt(Tools::BMcpK10, " 질문 "),
+            format!("{INSTRUCTION}\n{k10_note}\n\n질문: 질문")
+        );
+        // 상한이 기본 k 보다 크면 보이는 기본 개수는 기본 k 다(서버와 같은 min).
+        assert!(
+            mcp_search_note(Some(30)).contains("상위 20개를 보여 준다(`k` 로 바꾼다, 최대 30)")
+        );
+        let b_mcp_flags = "-p --restricted --settings '{\"autoMemoryEnabled\":false,\"enabledPlugins\":{\"cc-plugin-easel@builtin\":false}}' --setting-sources \"\" --effort high --strict-mcp-config --no-session-persistence --output-format stream-json --verbose --permission-mode dontAsk --tools Read,Grep,Glob --allowedTools mcp__hapax__search --mcp-config mcp.json";
+        assert_eq!(flags_label(Tools::BMcp), b_mcp_flags);
+        assert_eq!(
+            flags_label(Tools::BMcpK10),
+            b_mcp_flags.replace("--mcp-config mcp.json", "--mcp-config mcp.b-mcp-k10.json")
+        );
+        assert_eq!(Tools::BMcpK10.args(), Tools::BMcp.args());
+        assert_eq!(
+            Tools::BMcpK10.expected_tools(),
+            Tools::BMcp.expected_tools()
+        );
+    }
+
     fn write_run(dir: &Path, id: &str, tools: Tools, answer: &str, tree: &str) {
         write_run_with(dir, id, tools, answer, tree, &[]);
     }
@@ -4586,7 +5021,7 @@ echo "$result"
         .unwrap();
         let first = if tools == Tools::A { 500 } else { 700 };
         // init 은 조건마다 도구·MCP 서버만 다르다.
-        let servers = if tools == Tools::BMcp {
+        let servers = if tools.uses_mcp() {
             serde_json::json!([{"name": MCP_SERVER, "status": "connected"}])
         } else {
             serde_json::json!([])
@@ -4657,6 +5092,7 @@ echo "$result"
             reps: 1,
             arms: [Tools::A, b],
             allow_partial: false,
+            skip_arms: &[],
             out: &out,
         };
         let summary = score(&options).unwrap();
@@ -4876,6 +5312,8 @@ echo "$result"
                 index_sha256: "i".into(),
                 manifest_sha256: "m".into(),
                 config_sha256: "c".into(),
+                max_k: None,
+                cut_check: None,
             });
             fs::write(&meta, serde_json::to_string(&log).unwrap()).unwrap();
         };
@@ -4889,6 +5327,7 @@ echo "$result"
             reps: 1,
             arms: [Tools::A, Tools::BMcp],
             allow_partial: false,
+            skip_arms: &[],
             out: &out,
         };
         let mixed = hapax_core::analysis::hex(
@@ -4978,13 +5417,19 @@ echo "$result"
             )
             .is_empty()
         );
-        assert!(
-            check(
-                &init(&["Glob", "Read", MCP_TOOL, "Grep"], hapax.clone()),
-                Tools::BMcp
-            )
-            .is_empty()
-        );
+        for tools in [Tools::BMcp, Tools::BMcpK10] {
+            assert!(
+                check(
+                    &init(&["Glob", "Read", MCP_TOOL, "Grep"], hapax.clone()),
+                    tools
+                )
+                .is_empty()
+            );
+            // MCP 조건은 서버 없이 뜨면 안 된다.
+            let mut bare = init(&[], Value::Array(vec![]));
+            bare["tools"] = serde_json::to_value(tools.expected_tools()).unwrap();
+            assert_eq!(check(&bare, tools).len(), 1, "{tools:?}");
+        }
         for (init, tools) in [
             // 도구가 하나 모자라거나 더 있다.
             (init(&["Read", "Grep"], Value::Array(vec![])), Tools::A),
@@ -5957,6 +6402,7 @@ echo "$result"
             reps: 1,
             arms: [Tools::A, Tools::BMcp],
             allow_partial: false,
+            skip_arms: &[],
             out: &out,
         };
         let summary = score(&options).unwrap();
@@ -6069,6 +6515,268 @@ echo "$result"
         );
         assert_eq!(read_out(&out_bash, "result_bytes.a.tsv"), "p1\t2\n");
         assert!(summary.arms["b-bash"].means.contains_key("result_bytes"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 두 MCP 조건(b-mcp 와 b-mcp-k10)도 견준다. 둘 다 MCP 검색 칸(검색 호출·hit·순위·결과 바이트)을 재고, 첫 조건이
+    /// a 가 아니어도 지표 파일·검색 사용·고정 맥락이 조건 이름대로 나온다.
+    #[test]
+    fn score_compares_two_mcp_conditions() {
+        let dir = std::env::temp_dir().join(format!("hapax-ab-two-mcp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (tree, runs, out) = (dir.join("tree"), dir.join("runs"), dir.join("score"));
+        fs::create_dir_all(&tree).unwrap();
+        fs::create_dir_all(&runs).unwrap();
+        let names: Vec<String> = (0..20).map(|i| format!("n{i:02}.md")).collect();
+        for name in &names {
+            fs::write(tree.join(name), "x\n").unwrap();
+        }
+        let (fp, _, _) = notes::tree_fingerprint(&tree).unwrap();
+        let qrels = dir.join("all.qrels");
+        // 등급 2 노트가 12위(b-mcp 의 20 개 안, b-mcp-k10 의 10 개 밖)에 있다.
+        let mut judged = String::new();
+        for (i, name) in names.iter().enumerate() {
+            let grade = if i == 11 { 2 } else { 0 };
+            judged.push_str(&format!("p1 0 {} {grade}\n", notes::docid(name)));
+        }
+        fs::write(&qrels, judged).unwrap();
+        let root = tree.to_str().unwrap();
+        let paths: Vec<String> = names.iter().map(|name| format!("{root}/{name}")).collect();
+        let output = |k: usize| {
+            let hits: Vec<FakeHit<'_>> = paths[..k]
+                .iter()
+                .map(|path| (path.as_str(), Some([1, 1]), &[][..]))
+                .collect();
+            search_output(&hits, false)
+        };
+        let (twenty, ten) = (output(20), output(10));
+        let events = |text: &str, k: Option<u64>| {
+            let mut input = serde_json::json!({"query": "노트"});
+            if let Some(k) = k {
+                input["k"] = serde_json::json!(k);
+            }
+            [
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "s1", "name": MCP_TOOL, "input": input}]}}),
+                serde_json::json!({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "s1", "content": [{"type": "text", "text": text}]}]}}),
+            ]
+        };
+        write_run_with(
+            &runs,
+            "p1.r1.b-mcp",
+            Tools::BMcp,
+            "n11.md",
+            &fp,
+            &events(&twenty, None),
+        );
+        // 상한 조건의 에이전트는 k 20 을 주었고 서버가 10 으로 잘랐다.
+        write_run_with(
+            &runs,
+            "p1.r1.b-mcp-k10",
+            Tools::BMcpK10,
+            "n00.md",
+            &fp,
+            &events(&ten, Some(20)),
+        );
+        let tasks = vec!["p1".to_owned()];
+        let options = ScoreOptions {
+            runs: &runs,
+            qrels: std::slice::from_ref(&qrels),
+            tree: &tree,
+            tree_fingerprint: &fp,
+            tasks: &tasks,
+            reps: 1,
+            arms: [Tools::BMcp, Tools::BMcpK10],
+            allow_partial: false,
+            skip_arms: &[],
+            out: &out,
+        };
+        let summary = score(&options).unwrap();
+        assert!(
+            summary.metrics_written && summary.complete,
+            "{:?}",
+            summary.incomplete
+        );
+        assert_eq!(summary.conditions, ["b-mcp", "b-mcp-k10"]);
+        assert_eq!(summary.paired_tasks, 1);
+        assert!(
+            summary.skipped_metrics.is_empty(),
+            "{:?}",
+            summary.skipped_metrics
+        );
+        assert!(!summary.arms.contains_key("a"));
+        let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+        assert_eq!(read("reach.b-mcp.tsv"), "p1\t1\n");
+        assert_eq!(read("reach.b-mcp-k10.tsv"), "p1\t0\n");
+        assert_eq!(
+            read("search_result_bytes.b-mcp.tsv"),
+            format!("p1\t{}\n", twenty.len())
+        );
+        assert_eq!(
+            read("search_result_bytes.b-mcp-k10.tsv"),
+            format!("p1\t{}\n", ten.len())
+        );
+        // 검색 사용은 검색 도구가 있는 두 조건 모두에 낸다. 고정 맥락은 둘째 − 첫째(여기서는 같은 첫 맥락이라 0).
+        assert_eq!(read("search_used.b-mcp.tsv"), "p1\t1\n");
+        assert_eq!(read("search_used.b-mcp-k10.tsv"), "p1\t1\n");
+        assert_eq!(summary.b_fixed_overhead, Some(0.0));
+        assert!(out.join("input_tokens_net.b-mcp-k10.tsv").exists());
+        assert!(!out.join("input_tokens_net.b-mcp.tsv").exists());
+        let means = |arm: &str| &summary.arms[arm].means;
+        assert_eq!(
+            (
+                means("b-mcp")["search_hits"],
+                means("b-mcp-k10")["search_hits"]
+            ),
+            (20.0, 10.0)
+        );
+        // 실행 단위 순위: 등급 2 노트는 b-mcp 에서 12위, b-mcp-k10 에서는 잘려 없다.
+        let rows: Vec<Vec<String>> = read("runs.tsv")
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').map(str::to_owned).collect())
+            .collect();
+        let row = |id: &str| rows.iter().find(|row| row[0] == id).unwrap().clone();
+        assert_eq!(row("p1.r1.b-mcp")[24..25], ["1"]);
+        assert_eq!(
+            row("p1.r1.b-mcp")[39..45],
+            ["20", "0", "0", "12", "12", "12"]
+        );
+        assert_eq!(
+            row("p1.r1.b-mcp-k10")[39..45],
+            ["10", "0", "0", "-", "-", "-"]
+        );
+        // 질의 집계는 두 조건 모두에 있고, 준 k 는 원문대로 남는다.
+        let queries = read("queries.tsv");
+        assert!(
+            queries.contains("p1.r1.b-mcp\tp1\t1\t1\t-\ttrue\t"),
+            "{queries}"
+        );
+        assert!(
+            queries.contains("p1.r1.b-mcp-k10\tp1\t1\t1\t20\ttrue\t"),
+            "{queries}"
+        );
+        assert!(
+            queries
+                .lines()
+                .any(|l| l.starts_with("p1.r1.b-mcp-k10") && l.ends_with("\t10\t0\t-\t-"))
+        );
+        for arm in ["b-mcp", "b-mcp-k10"] {
+            let stats = summary.arms[arm].queries.as_ref().unwrap();
+            assert_eq!(stats.calls, 1, "{arm}");
+        }
+        assert_eq!(
+            summary.arms["b-mcp-k10"].queries.as_ref().unwrap().with_k,
+            1
+        );
+        // 뺀 것이 없으면 요약에 skipped_arm_runs 칸이 없다(기존 재채점 출력과 바이트 같다).
+        assert!(summary.skipped_arm_runs.is_empty());
+        assert!(!read("summary.json").contains("skipped_arm_runs"));
+        let alone: BTreeMap<String, Vec<u8>> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        // 세 조건 폴더: a 의 실행(성공 하나·실패 시도 하나)이 함께 있다. --skip-arm 없이는 계획 밖이다.
+        write_run(&runs, "p1.r1.a", Tools::A, "n00.md", &fp);
+        fs::copy(
+            runs.join("p1.r1.a.meta.json"),
+            runs.join("p1.r1.a.failed-1.meta.json"),
+        )
+        .unwrap();
+        let summary = score(&options).unwrap();
+        assert!(
+            summary
+                .incomplete
+                .contains(&"p1.r1.a: 계획 밖 조건 a".to_owned()),
+            "{:?}",
+            summary.incomplete
+        );
+        assert!(!summary.complete && !summary.metrics_written);
+        assert!(summary.skipped_arm_runs.is_empty());
+        // --skip-arm a: a 는 채점 전에 빠져 완결되고, 출력은 a 가 없던 폴더의 출력과 같다(요약의 뺀 수만 더).
+        let skipped_out = dir.join("score-skip");
+        let skip = ScoreOptions {
+            skip_arms: &[Tools::A],
+            out: &skipped_out,
+            ..options
+        };
+        let summary = score(&skip).unwrap();
+        assert!(
+            summary.complete && summary.metrics_written,
+            "{:?}",
+            summary.incomplete
+        );
+        assert_eq!(
+            summary.skipped_arm_runs,
+            BTreeMap::from([("a".to_owned(), 1)])
+        );
+        assert!(!summary.arms.contains_key("a"));
+        let with_skip: BTreeMap<String, Vec<u8>> = fs::read_dir(&skipped_out)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            with_skip.keys().collect::<Vec<_>>(),
+            alone.keys().collect::<Vec<_>>()
+        );
+        for (name, bytes) in &alone {
+            if name != "summary.json" {
+                assert_eq!(&with_skip[name], bytes, "{name}");
+            }
+        }
+        for name in ["runs.tsv", "queries.tsv"] {
+            let text = String::from_utf8_lossy(&with_skip[name]);
+            assert!(!text.lines().any(|l| l.starts_with("p1.r1.a\t")), "{name}");
+        }
+        let skipped_json: serde_json::Value =
+            serde_json::from_slice(&with_skip["summary.json"]).unwrap();
+        let mut alone_json: serde_json::Value =
+            serde_json::from_slice(&alone["summary.json"]).unwrap();
+        alone_json["skipped_arm_runs"] = serde_json::json!({"a": 1});
+        assert_eq!(skipped_json, alone_json);
+        // 뺀 조건은 조건·모델·트리 대조에도 들지 않는다: a 를 다른 모델·트리로 바꿔도 같다.
+        let a_meta = runs.join("p1.r1.a.meta.json");
+        let mut a_log: serde_json::Value =
+            serde_json::from_slice(&fs::read(&a_meta).unwrap()).unwrap();
+        a_log["model"] = serde_json::json!("other-model");
+        a_log["tree"] = serde_json::json!("other-tree");
+        fs::write(&a_meta, serde_json::to_vec_pretty(&a_log).unwrap()).unwrap();
+        assert_eq!(score(&skip).unwrap().skipped_arm_runs["a"], 1);
+        assert_eq!(
+            fs::read(skipped_out.join("runs.tsv")).unwrap(),
+            alone["runs.tsv"]
+        );
+        assert!(score(&options).is_err());
+        // 견줄 조건은 뺄 수 없다.
+        let error = score(&ScoreOptions {
+            skip_arms: &[Tools::BMcp],
+            ..options
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("b-mcp"), "{error:#}");
+        // 같은 조건 둘은 견주지 않는다.
+        let error = score(&ScoreOptions {
+            arms: [Tools::BMcp, Tools::BMcp],
+            ..options
+        })
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("서로 다른 두 조건"),
+            "{error:#}"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

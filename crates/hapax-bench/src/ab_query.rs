@@ -146,7 +146,7 @@ fn lowercase(text: &str) -> String {
     }
 }
 
-/// 규칙 `f` 를 잰 분석기의 fingerprint. M-mixed 값은 b-mcp 서버 색인 manifest 의 분석 fingerprint 와 같아야 한다
+/// 규칙 `f` 를 잰 분석기의 fingerprint. M-mixed 값은 MCP 검색 서버 색인 manifest 의 분석 fingerprint 와 같아야 한다
 /// (`ab-score` 가 대조한다).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct AnalysisFingerprints {
