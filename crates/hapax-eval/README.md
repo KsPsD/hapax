@@ -10,6 +10,7 @@ hapax-eval compare --qrels qrels.tsv --base a.run --run b.run [-m ndcg@10 -m rec
 hapax-eval agree   --qrels a.qrels --qrels b.qrels [--json]
 hapax-eval disagree --judged judgments/a --judged judgments/b --out split.tsv
 hapax-eval median  --judged judgments/a --judged judgments/b [--judged judgments/c] --out merged.qrels
+hapax-eval paired  --a a.tsv --b b.tsv [--value-error 0] [--drop-top 5] [--json]
 ```
 
 | 명령 | 내는 것 |
@@ -18,6 +19,7 @@ hapax-eval median  --judged judgments/a --judged judgments/b [--judged judgments
 | `compare` | 기준 run 대비 Δ, paired bootstrap 95% CI, randomization test p, Holm 보정 p, σ_d, MDE, 승격 판정. 기본 지표는 승격 규칙의 두 지표(nDCG@10, Recall@20)다 |
 | `agree` | 두 판정 집합(판정자 간 또는 같은 판정자의 재판정)의 일치도. 둘 다 판정한 (qid, docid) 쌍만 세고 일치율, Cohen κ(단순·선형 가중·이차 가중), 혼동표를 낸다 |
 | `disagree` | 두 판정에서 등급이 다른 쌍을 `qid<TAB>docid` 줄(qid·docid 순)로 쓰고, 표준 출력에 쌍 수·갈린 쌍 수·비율을 낸다. 이 파일은 `hapax-bench pool --depth 0 --extra` 로 셋째 판정 묶음을 만드는 입력이다. 한쪽에만 있는 쌍이 있거나 쌍이 하나도 없으면 오류다 |
+| `paired` | 단위(과제·질의)마다 값 하나씩인 두 표(`단위<탭>값`, 단위 집합이 같아야 한다)의 Δ(B − A), paired bootstrap 95% CI, sign-flip p, σ_d, MDE. qrels·run 에서 나오지 않는 지표(`hapax-bench ab-score` 의 `<지표>.<조건>.tsv`)에 쓴다. `--json` 에는 꼬리 민감도도 붙는다: 단위별 차이 d 의 중앙값(`median_diff`, 부호와 같은 폭으로 |중앙값| ≤ 2·`--value-error` 면 0), d < 0·> 0·동점(|d| ≤ 2·`--value-error`) 수(`negative`·`positive`·`zero`), |d| 상위 `--drop-top`(기본 5)개를 뺀 평균(`trimmed_mean`, 뺀 수 `dropped`·그 d 의 합 `dropped_sum`). 평균 Δ 가 몇 단위의 큰 차이로 움직였는지 본다. 사람이 읽는 한 줄은 그대로다 |
 | `median` | 두 판정 A·B 를 합친 qrels. A·B 가 같으면 그 등급, 다르면 셋째 판정 C 와 세 등급의 중앙값이다. A·B 의 쌍이 다르거나 하나도 없거나, 갈린 쌍이 C 에 없거나(C 를 주지 않은 경우 포함), C 에 A·B 에 없는 쌍이 있으면 오류다. C 에 A·B 가 같은 쌍이 있으면 쓰지 않고 그 수를 알린다. 합친 qrels 옆에 `<out>.meta.json`(입력 qrels 의 sha256, 판정 폴더의 조건·실제 모델, 같음·중앙값 쌍 수)을 쓴다 |
 
 지표는 `-m` 으로 고른다(`ndcg@10`, `recall@20`, `mrr@10`, `success@20`, `judged@10` …). run 이름은 파일 이름에서 확장자를 뗀 것이다.

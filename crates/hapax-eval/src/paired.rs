@@ -28,6 +28,61 @@ pub struct Paired {
     pub p: f64,
     pub sd_diff: f64,
     pub mde: f64,
+    /// 꼬리 민감도([`Tail`]). 평균 Δ 가 단위 몇 개에 끌리는지 본다.
+    #[serde(flatten)]
+    pub tail: Tail,
+}
+
+/// 단위별 차이 d = B − A 의 꼬리 민감도(평균 Δ 와 함께 적는 값).
+///
+/// - 부호: d 가 반올림 폭(2·`value_error`, 값 하나가 그만큼 틀리면 참값 0 인 차이가 이 안에 든다) 안이면 0, 아니면
+///   음·양. `value_error` 가 0 이면 정확히 0 인 차이만 0 이다.
+/// - |d| 가 큰 단위 `drop_top` 개를 뺀 평균. |d| 가 같으면 단위 이름 차례로 앞의 것을 뺀다. 단위가 그보다 적으면 다
+///   빼고 평균은 NaN(JSON 에서 null)이다.
+/// - 중앙값은 부호와 같은 폭으로 0 에 맞춘다: |중앙값| ≤ 2·`value_error` 면 0. 중앙값은 단위 하나(짝수면 가운데 둘의
+///   평균)라 평균처럼 반올림이 쌓이지 않으므로, "중앙값이 0"과 "가운데 단위가 동점"이 같은 판단이 되게 한다.
+/// - 뺀 평균은 [`snap_zero`] 로 반올림 잡음을 0 에 맞춘다(Δ 와 같다). 뺀 단위가 없으면 `dropped_sum` 은 0(−0 아님)이다.
+#[derive(Debug, Clone, Serialize)]
+pub struct Tail {
+    pub median_diff: f64,
+    pub negative: usize,
+    pub positive: usize,
+    pub zero: usize,
+    /// 빼라고 준 수(`--drop-top`), 실제로 뺀 단위 수, 뺀 단위의 d 합(부호 그대로).
+    pub drop_top: usize,
+    pub dropped: usize,
+    pub dropped_sum: f64,
+    /// 남은 단위의 d 평균.
+    pub trimmed_mean: f64,
+}
+
+/// 단위 차례의 차이 `diffs` 에서 꼬리 민감도를 낸다([`Tail`]).
+pub fn tail(diffs: &[f64], value_error: f64, drop_top: usize) -> Tail {
+    let tie = 2.0 * value_error;
+    let negative = diffs.iter().filter(|d| **d < -tie).count();
+    let positive = diffs.iter().filter(|d| **d > tie).count();
+    let mut sorted = diffs.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let median = stats::quantile_sorted(&sorted, 0.5);
+    // |d| 큰 차례(같으면 단위 차례 그대로 — 안정 정렬).
+    let mut order: Vec<usize> = (0..diffs.len()).collect();
+    order.sort_by(|&i, &j| diffs[j].abs().total_cmp(&diffs[i].abs()));
+    let dropped = drop_top.min(diffs.len());
+    // 빈 합이 −0.0 이 되지 않게 +0.0 에서 더한다(`Iterator::sum` 은 −0.0 에서 시작한다).
+    let dropped_sum = order[..dropped].iter().fold(0.0, |sum, &i| sum + diffs[i]);
+    let mut kept: Vec<usize> = order[dropped..].to_vec();
+    kept.sort_unstable();
+    let rest: Vec<f64> = kept.iter().map(|&i| diffs[i]).collect();
+    Tail {
+        median_diff: if median.abs() <= tie { 0.0 } else { median },
+        negative,
+        positive,
+        zero: diffs.len() - negative - positive,
+        drop_top,
+        dropped,
+        dropped_sum,
+        trimmed_mean: snap_zero(stats::mean(&rest), &rest, value_error),
+    }
 }
 
 /// `단위\t값` 줄을 읽는다. 빈 줄과 `#` 로 시작하는 줄은 건너뛴다. 같은 단위가 두 번 나오거나
@@ -85,11 +140,13 @@ pub fn snap_zero(x: f64, diffs: &[f64], value_error: f64) -> f64 {
 }
 
 /// 두 표를 단위로 짝지어 비교한다. 단위 집합이 다르면 오류다(조용히 버리지 않는다).
-/// `value_error` 는 값 하나의 반올림 오차 상한이다(부호 뒤집기의 동점 판정 폭).
+/// `value_error` 는 값 하나의 반올림 오차 상한이다(부호 뒤집기의 동점 판정 폭). `drop_top` 은 꼬리 민감도에서 뺄
+/// |d| 상위 단위 수다([`Tail`]).
 pub fn paired(
     a: &BTreeMap<String, f64>,
     b: &BTreeMap<String, f64>,
     value_error: f64,
+    drop_top: usize,
     config: &CompareConfig,
 ) -> Result<Paired> {
     config.validate()?;
@@ -131,6 +188,7 @@ pub fn paired(
         p,
         sd_diff,
         mde: stats::minimum_detectable_effect(sd_diff, diffs.len()),
+        tail: tail(&diffs, value_error, drop_top),
     })
 }
 
@@ -167,7 +225,7 @@ mod tests {
             a.insert(format!("p{i:02}"), x);
             b.insert(format!("p{i:02}"), y);
         }
-        let result = paired(&a, &b, 0.0, &CompareConfig::default()).unwrap();
+        let result = paired(&a, &b, 0.0, 5, &CompareConfig::default()).unwrap();
         assert!(
             result.ci_low == 0.0 || result.ci_low.abs() > 1e-6,
             "{}",
@@ -185,14 +243,14 @@ mod tests {
     fn compares_b_minus_a_by_unit() {
         let a = table(&[("q1", 0.0), ("q2", 1.0), ("q3", 0.0), ("q4", 1.0)]);
         let b = table(&[("q1", 1.0), ("q2", 1.0), ("q3", 1.0), ("q4", 1.0)]);
-        let result = paired(&a, &b, 0.0, &CompareConfig::default()).unwrap();
+        let result = paired(&a, &b, 0.0, 5, &CompareConfig::default()).unwrap();
         assert_eq!(result.n, 4);
         assert!((result.delta - 0.5).abs() < 1e-12);
         assert!((result.relative - 1.0).abs() < 1e-12);
         assert!(result.ci_low >= 0.0 && result.ci_high <= 1.0);
         // 차이 1,0,1,0: 부호 조합 16개 중 |합| ≥ 2 인 것은 두 1 의 부호가 같은 8개.
         assert!((result.p - 0.5).abs() < 1e-12);
-        let same = paired(&a, &a, 0.0, &CompareConfig::default()).unwrap();
+        let same = paired(&a, &a, 0.0, 5, &CompareConfig::default()).unwrap();
         assert_eq!((same.delta, same.ci_low, same.ci_high), (0.0, 0.0, 0.0));
         assert!(same.relative == 0.0);
     }
@@ -201,7 +259,98 @@ mod tests {
     fn refuses_different_units() {
         let a = table(&[("q1", 0.0), ("q2", 1.0)]);
         let b = table(&[("q1", 1.0), ("q3", 1.0)]);
-        let error = paired(&a, &b, 0.0, &CompareConfig::default()).unwrap_err();
+        let error = paired(&a, &b, 0.0, 5, &CompareConfig::default()).unwrap_err();
         assert!(error.to_string().contains("q2") && error.to_string().contains("q3"));
+    }
+
+    /// 꼬리 민감도: d = [−10, 3, 0, −1, 10, −2, −40](단위 q1…q7). 정렬 [−40, −10, −2, −1, 0, 3, 10] 의 중앙값 −1,
+    /// 음 4·양 2·0 하나. |d| 상위 2 개는 q7(40)과, |d| 10 이 같은 q1·q5 가운데 단위 차례로 앞인 q1 → 뺀 합 −50,
+    /// 남은 [3, 0, −1, 10, −2] 의 평균 2.
+    #[test]
+    fn tail_reports_median_signs_and_trimmed_mean() {
+        let d = [-10.0, 3.0, 0.0, -1.0, 10.0, -2.0, -40.0];
+        let a = table(&[
+            ("q1", 0.0),
+            ("q2", 0.0),
+            ("q3", 0.0),
+            ("q4", 0.0),
+            ("q5", 0.0),
+            ("q6", 0.0),
+            ("q7", 0.0),
+        ]);
+        let b: BTreeMap<String, f64> = a.keys().cloned().zip(d).collect();
+        let result = paired(&a, &b, 0.0, 2, &CompareConfig::default()).unwrap();
+        let t = &result.tail;
+        assert_eq!(t.median_diff, -1.0);
+        assert_eq!((t.negative, t.positive, t.zero), (4, 2, 1));
+        assert_eq!((t.drop_top, t.dropped, t.dropped_sum), (2, 2, -50.0));
+        assert_eq!(t.trimmed_mean, 2.0);
+        // 옛 값은 꼬리와 상관없다.
+        let five = paired(&a, &b, 0.0, 5, &CompareConfig::default()).unwrap();
+        assert_eq!(
+            (result.delta, result.ci_low, result.ci_high, result.p),
+            (five.delta, five.ci_low, five.ci_high, five.p)
+        );
+        // 0 개를 빼면 평균 그대로, 단위보다 많이 빼면 다 빼고 평균은 NaN.
+        let none = tail(&d, 0.0, 0);
+        assert_eq!((none.dropped, none.dropped_sum), (0, 0.0));
+        assert_eq!(none.trimmed_mean, -40.0 / 7.0);
+        // 빈 합은 +0.0 이다(−0.0 == 0.0 이라 비트와 JSON 글로 본다).
+        assert_eq!(none.dropped_sum.to_bits(), 0.0_f64.to_bits());
+        let json = serde_json::to_string(&none).unwrap();
+        assert!(json.contains("\"dropped_sum\":0.0,"), "{json}");
+        let all = tail(&d, 0.0, 9);
+        assert_eq!((all.drop_top, all.dropped, all.dropped_sum), (9, 7, -40.0));
+        assert!(all.trimmed_mean.is_nan());
+        // 짝수 개면 가운데 둘의 평균. 반올림 폭(2·value_error) 안의 차이는 0 으로 센다.
+        assert_eq!(tail(&[4.0, 1.0, 3.0, 2.0], 0.0, 0).median_diff, 2.5);
+        let near = tail(&[0.001, -0.003, 0.5], 0.001, 0);
+        assert_eq!((near.negative, near.positive, near.zero), (1, 1, 1));
+        // 중앙값의 0 폭은 부호 수와 같다(2·value_error): 모두 양이면 중앙값도 0 이 아니고, 모두 동점이면 0 이다.
+        let over = tail(&[1.5, 1.5, 1.5], 0.5, 0);
+        assert_eq!((over.negative, over.positive, over.zero), (0, 3, 0));
+        assert_eq!(over.median_diff, 1.5);
+        let within = tail(&[0.8, -0.9, 1.0], 0.5, 0);
+        assert_eq!((within.negative, within.positive, within.zero), (0, 0, 3));
+        assert_eq!(within.median_diff.to_bits(), 0.0_f64.to_bits());
+        // value_error 0: 정확히 0 인 중앙값만 0 이고(−0.0 도 +0.0 으로), 작아도 0 이 아니면 그대로다.
+        assert_eq!(
+            tail(&[-0.0, 1.0, -1.0], 0.0, 0).median_diff.to_bits(),
+            0.0_f64.to_bits()
+        );
+        assert_eq!(tail(&[1e-300, 1.0, -1.0], 0.0, 0).median_diff, 1e-300);
+        // JSON: 옛 키는 그 차례 그대로 앞에, 새 키는 뒤에. NaN 은 null.
+        let json =
+            serde_json::to_string(&paired(&a, &b, 0.0, 9, &CompareConfig::default()).unwrap())
+                .unwrap();
+        let keys: Vec<&str> = json
+            .trim_matches(|c| c == '{' || c == '}')
+            .split(',')
+            .map(|field| field.split(':').next().unwrap().trim_matches('"'))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "n",
+                "a_mean",
+                "b_mean",
+                "delta",
+                "relative",
+                "ci_low",
+                "ci_high",
+                "p",
+                "sd_diff",
+                "mde",
+                "median_diff",
+                "negative",
+                "positive",
+                "zero",
+                "drop_top",
+                "dropped",
+                "dropped_sum",
+                "trimmed_mean"
+            ]
+        );
+        assert!(json.ends_with("\"trimmed_mean\":null}"), "{json}");
     }
 }
