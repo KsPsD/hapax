@@ -61,7 +61,7 @@ impl Fixture {
         fs::write(path, text).unwrap();
     }
 
-    /// 기본 k(20)보다 많은 hit, 헤딩, 제어·서식 문자, 비밀 줄이 있는 말뭉치.
+    /// `search`·상한 없는 서버의 기본 k(20)보다 많은 hit, 헤딩, 제어·서식 문자, 비밀 줄이 있는 말뭉치.
     fn corpus(&self) {
         for i in 0..25 {
             self.write(

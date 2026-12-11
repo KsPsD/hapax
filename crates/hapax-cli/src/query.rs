@@ -15,7 +15,7 @@ use crate::secret;
 use crate::snippet::{self, Terms};
 use crate::timing::Timings;
 
-/// hit 수 기본값.
+/// `hapax search` 의 hit 수 기본값. MCP 도구의 기본은 min(이것, `--max-k`)이다(`crate::mcp`).
 pub const DEFAULT_K: usize = 20;
 /// hit 수 상한.
 pub const MAX_K: usize = 50;

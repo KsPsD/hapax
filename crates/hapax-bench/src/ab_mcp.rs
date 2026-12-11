@@ -389,8 +389,9 @@ impl McpSetup {
     /// 낸다. 실험 앞뒤로 부른다.
     ///
     /// 상한이 있으면 자르기도 본다. `k` 를 `MAX_K` 로 준 검색이 hit 를 1개 이상·상한 이하로 내야 한다. 같은 실행 파일·
-    /// 색인을 상한 없이(`--max-k 50`, b-mcp 와 같은 인자) 한 번 더 띄워 같은 검색의 hit 를 세고, 상한 서버의 hit 는
-    /// min(그 수, 상한)이어야 한다. 상한 없는
+    /// 색인을 상한 없이(`--max-k 50`, b-mcp 와 같은 인자) 한 번 더 띄워 그 서버의 `k` `maximum` 이 `MAX_K` 인지 보고
+    /// (아니면 멈춘다 — 인자가 빠지면 서버 기본 상한이 걸려 자르기를 시험하지 못한다), 같은 검색의 hit 를 센다. 상한
+    /// 서버의 hit 는 min(그 수, 상한)이어야 한다. 상한 없는
     /// hit 가 상한을 넘지 않으면 자르기는 시험되지 않으므로 stderr 에 "자르기를 시험하지 못했다"고 알린다(멈추지 않는다). 본 수는 [`CutCheck`] 로 돌려준다
     /// (상한 없는 조건은 None). 조건 기록 [`McpRecord::cut_check`] 에 넣는 것은 부르는 쪽이 한다.
     pub fn preflight(
@@ -410,10 +411,11 @@ impl McpSetup {
                 "arguments": {"query": query, "k": k},
             }})
         };
+        let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
         let mut requests = vec![
             initialize.clone(),
             initialized.clone(),
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            list.clone(),
             search_k(3, 3),
         ];
         if self.record.max_k.is_some() {
@@ -459,12 +461,22 @@ impl McpSetup {
             "{name} 의 hapax mcp 가 k {MAX_K} 에 hit {capped_hits} 개를 냈다(상한 {max_k})"
         );
         // 같은 실행 파일·색인을 상한 없이(`--max-k 50`) 띄워 같은 검색이 상한을 넘는지 본다(넘어야 자르기를 시험한
-        // 것이다). 인자 없이 띄우면 서버 기본 상한(10)이 걸려 k10 의 자르기를 시험하지 못한다.
+        // 것이다). 인자 없이 띄우면 서버 기본 상한(10)이 걸려 k10 의 자르기를 시험하지 못하므로, 그 서버가 낸 상한이
+        // `MAX_K` 인지부터 본다.
         let uncapped = self.ask(
             None,
             env_pass,
-            &[initialize, initialized, search_k(4, MAX_K)],
+            &[initialize, initialized, list, search_k(4, MAX_K)],
         )?;
+        let uncapped_maximum = &uncapped
+            .iter()
+            .find(|r| r["id"] == 2)
+            .context("상한 없는 서버의 tools/list 응답이 없다")?["result"]["tools"][0]["inputSchema"]
+            ["properties"]["k"]["maximum"];
+        ensure!(
+            uncapped_maximum.as_u64() == Some(MAX_K as u64),
+            "{name} 의 상한 없는(--max-k {MAX_K}) hapax mcp 가 낸 k 상한(maximum) {uncapped_maximum} 가 {MAX_K} 가 아니다"
+        );
         let uncapped_hits = full_search_hits(&uncapped, "상한 없는")?;
         // 상한 서버는 상한 없는 hit 를 상한까지 잘라야 한다(넘지 않으면 그대로). `tested` 는 기록·알림에만 쓴다.
         let expected = uncapped_hits.min(max_k);
@@ -832,7 +844,7 @@ mod tests {
         assert_eq!(k10.changed_files().unwrap(), None);
 
         // 서버 인자에서 `--max-k` 를 빠뜨리면 실제 서버는 기본 상한 10 을 낸다. 그러면 b-mcp 사전 확인이 멈추고,
-        // k10 은 "상한 없는" 서버도 10 개를 내서 자르기를 시험하지 못한다.
+        // k10 도 "상한 없는" 서버가 상한 10 을 내서 멈춘다(그대로 두면 10 개를 내서 자르기를 시험하지 못한다).
         #[cfg(unix)]
         {
             let dropping = dir.join("drop-max-k");
@@ -848,18 +860,17 @@ mod tests {
                     .contains("b-mcp 의 hapax mcp 가 낸 k 상한(maximum) 10 가 50 가 아니다"),
                 "{error:#}"
             );
-            let dropped = McpSetup {
+            let error = McpSetup {
                 binary: dropping,
                 ..k10.clone()
-            };
-            assert_eq!(
-                dropped.preflight(&env, "노트").unwrap(),
-                Some(CutCheck {
-                    query: "노트".to_owned(),
-                    uncapped_hits: 10,
-                    capped_hits: 10,
-                    tested: false
-                })
+            }
+            .preflight(&env, "노트")
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains(
+                    "b-mcp-k10 의 상한 없는(--max-k 50) hapax mcp 가 낸 k 상한(maximum) 10 가 50 가 아니다"
+                ),
+                "{error:#}"
             );
         }
 
@@ -879,9 +890,9 @@ mod tests {
     }
 
     /// 사전 확인은 서버가 낸 `k` 상한(`maximum`)을 조건의 상한과 대조한다. 상한을 모르는 서버(50)는 b-mcp-k10 에서,
-    /// `--max-k 50` 을 받지 못한 서버(기본 상한 10)는 b-mcp 에서 멈춘다. 상한 서버의 k 50 검색은 hit 가 1개 이상·상한
-    /// 이하여야 하고, 같은 서버를 상한 없이 띄운 hit 가 상한을 넘으면 정확히 상한이어야 한다. 넘지 않으면 멈추지 않고
-    /// 시험하지 못했다고 남긴다.
+    /// `--max-k 50` 을 받지 못한 서버(기본 상한 10)는 b-mcp 에서, 그리고 k10 의 "상한 없는" 서버로 쓰일 때 멈춘다.
+    /// 상한 서버의 k 50 검색은 hit 가 1개 이상·상한 이하여야 하고, 같은 서버를 상한 없이 띄운 hit 가 상한을 넘으면
+    /// 정확히 상한이어야 한다. 넘지 않으면 멈추지 않고 시험하지 못했다고 남긴다.
     #[cfg(unix)]
     #[test]
     fn preflight_checks_the_k_cap_the_server_lists() {
@@ -970,6 +981,23 @@ mod tests {
         assert!(
             format!("{error:#}")
                 .contains("b-mcp 의 hapax mcp 가 낸 k 상한(maximum) 10 가 50 가 아니다"),
+            "{error:#}"
+        );
+        // k10 은 상한 서버(기본 10)는 통과하지만, 자르기를 견줄 "상한 없는" 서버도 상한 10 을 내므로 멈춘다(넘기면
+        // 10 대 10 이라 자르기를 시험하지 못한 채 지나간다).
+        set_fake_hits(&k10_dir, 20, 10);
+        let dropping = dir.join("drop-max-k-k10");
+        write_max_k_dropping(&dropping, &k10.binary);
+        let error = McpSetup {
+            binary: dropping,
+            ..k10.clone()
+        }
+        .preflight(&env, "노트")
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(
+                "b-mcp-k10 의 상한 없는(--max-k 50) hapax mcp 가 낸 k 상한(maximum) 10 가 50 가 아니다"
+            ),
             "{error:#}"
         );
         fs::remove_dir_all(&dir).unwrap();

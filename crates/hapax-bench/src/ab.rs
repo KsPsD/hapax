@@ -230,8 +230,9 @@ pub fn agent_env_label() -> Vec<String> {
 pub const INSTRUCTION: &str = "이 폴더는 한 사람의 마크다운 노트다. 다음 질문에 답하는 노트를 찾아라. 가장 맞는 것부터 최대 3개를 골라, 마지막 줄에 `ANSWER: 경로 | 경로 | 경로` 로 적어라. 경로는 이 폴더 기준 상대 경로다.";
 /// b-bash 에만 붙는 한 줄(W2 파일럿 사전 등록 문구 그대로).
 pub const SEARCH_NOTE: &str = "이 폴더를 색인한 검색 도구가 있다. Bash 로 `vault-search <질의>` 를 치면 상위 10개를 보여 준다(`-k 20` 으로 늘린다). Bash 로는 이 명령만 쓸 수 있다.";
-/// b-mcp 에만 붙는 한 줄. 파일럿 B 의 안내와 같은 꼴로 도구가 있다는 것과 기본 개수만 알린다(개수는
-/// `hapax_cli::query::DEFAULT_K`, 시험이 대조한다). 도구 설명은 서버가 낸다(hapax-cli README).
+/// b-mcp 에만 붙는 한 줄. 파일럿 B 의 안내와 같은 꼴로 도구가 있다는 것과 기본 개수만 알린다(개수는 상한 없는
+/// `--max-k 50` 서버의 기본 k `hapax_cli::query::DEFAULT_K`, 시험이 대조한다. 인자 없이 띄운 `hapax mcp` 의 기본은
+/// `hapax_cli::mcp::DEFAULT_MAX_K`(10)다). 도구 설명은 서버가 낸다(hapax-cli README).
 pub const MCP_SEARCH_NOTE: &str = "이 폴더를 색인한 검색 도구가 있다. `mcp__hapax__search` 도구에 질의를 주면 상위 20개를 보여 준다(`k` 로 바꾼다).";
 
 /// MCP 조건의 검색 안내 한 줄. 상한이 없으면(b-mcp) [`MCP_SEARCH_NOTE`] 그대로다. 상한 N 이 있으면 같은 꼴에 보이는
@@ -5675,7 +5676,7 @@ echo "$result"
         assert!(!a.contains("vault-search") && !a.contains(MCP_TOOL));
         assert!(bash.contains(SEARCH_NOTE) && bash.ends_with("\n\n질문: 질문"));
         assert!(mcp.contains(MCP_SEARCH_NOTE) && !mcp.contains("vault-search"));
-        // 안내의 기본 개수는 서버의 기본 k 다.
+        // 안내의 기본 개수는 상한 없는(`--max-k 50`) b-mcp 서버의 기본 k 다(인자 없는 서버는 10).
         assert_eq!(hapax_cli::query::DEFAULT_K, 20);
         assert!(MCP_SEARCH_NOTE.contains("상위 20개"));
         assert_eq!(
