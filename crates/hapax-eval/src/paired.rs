@@ -39,7 +39,9 @@ pub struct Paired {
 ///   음·양. `value_error` 가 0 이면 정확히 0 인 차이만 0 이다.
 /// - |d| 가 큰 단위 `drop_top` 개를 뺀 평균. |d| 가 같으면 단위 이름 차례로 앞의 것을 뺀다. 단위가 그보다 적으면 다
 ///   빼고 평균은 NaN(JSON 에서 null)이다.
-/// - 중앙값과 뺀 평균은 [`snap_zero`] 로 반올림 잡음을 0 에 맞춘다(Δ 와 같다).
+/// - 중앙값은 부호와 같은 폭으로 0 에 맞춘다: |중앙값| ≤ 2·`value_error` 면 0. 중앙값은 단위 하나(짝수면 가운데 둘의
+///   평균)라 평균처럼 반올림이 쌓이지 않으므로, "중앙값이 0"과 "가운데 단위가 동점"이 같은 판단이 되게 한다.
+/// - 뺀 평균은 [`snap_zero`] 로 반올림 잡음을 0 에 맞춘다(Δ 와 같다). 뺀 단위가 없으면 `dropped_sum` 은 0(−0 아님)이다.
 #[derive(Debug, Clone, Serialize)]
 pub struct Tail {
     pub median_diff: f64,
@@ -66,12 +68,13 @@ pub fn tail(diffs: &[f64], value_error: f64, drop_top: usize) -> Tail {
     let mut order: Vec<usize> = (0..diffs.len()).collect();
     order.sort_by(|&i, &j| diffs[j].abs().total_cmp(&diffs[i].abs()));
     let dropped = drop_top.min(diffs.len());
-    let dropped_sum: f64 = order[..dropped].iter().map(|&i| diffs[i]).sum();
+    // 빈 합이 −0.0 이 되지 않게 +0.0 에서 더한다(`Iterator::sum` 은 −0.0 에서 시작한다).
+    let dropped_sum = order[..dropped].iter().fold(0.0, |sum, &i| sum + diffs[i]);
     let mut kept: Vec<usize> = order[dropped..].to_vec();
     kept.sort_unstable();
     let rest: Vec<f64> = kept.iter().map(|&i| diffs[i]).collect();
     Tail {
-        median_diff: snap_zero(median, diffs, value_error),
+        median_diff: if median.abs() <= tie { 0.0 } else { median },
         negative,
         positive,
         zero: diffs.len() - negative - positive,
@@ -292,6 +295,10 @@ mod tests {
         let none = tail(&d, 0.0, 0);
         assert_eq!((none.dropped, none.dropped_sum), (0, 0.0));
         assert_eq!(none.trimmed_mean, -40.0 / 7.0);
+        // 빈 합은 +0.0 이다(−0.0 == 0.0 이라 비트와 JSON 글로 본다).
+        assert_eq!(none.dropped_sum.to_bits(), 0.0_f64.to_bits());
+        let json = serde_json::to_string(&none).unwrap();
+        assert!(json.contains("\"dropped_sum\":0.0,"), "{json}");
         let all = tail(&d, 0.0, 9);
         assert_eq!((all.drop_top, all.dropped, all.dropped_sum), (9, 7, -40.0));
         assert!(all.trimmed_mean.is_nan());
@@ -299,6 +306,19 @@ mod tests {
         assert_eq!(tail(&[4.0, 1.0, 3.0, 2.0], 0.0, 0).median_diff, 2.5);
         let near = tail(&[0.001, -0.003, 0.5], 0.001, 0);
         assert_eq!((near.negative, near.positive, near.zero), (1, 1, 1));
+        // 중앙값의 0 폭은 부호 수와 같다(2·value_error): 모두 양이면 중앙값도 0 이 아니고, 모두 동점이면 0 이다.
+        let over = tail(&[1.5, 1.5, 1.5], 0.5, 0);
+        assert_eq!((over.negative, over.positive, over.zero), (0, 3, 0));
+        assert_eq!(over.median_diff, 1.5);
+        let within = tail(&[0.8, -0.9, 1.0], 0.5, 0);
+        assert_eq!((within.negative, within.positive, within.zero), (0, 0, 3));
+        assert_eq!(within.median_diff.to_bits(), 0.0_f64.to_bits());
+        // value_error 0: 정확히 0 인 중앙값만 0 이고(−0.0 도 +0.0 으로), 작아도 0 이 아니면 그대로다.
+        assert_eq!(
+            tail(&[-0.0, 1.0, -1.0], 0.0, 0).median_diff.to_bits(),
+            0.0_f64.to_bits()
+        );
+        assert_eq!(tail(&[1e-300, 1.0, -1.0], 0.0, 0).median_diff, 1e-300);
         // JSON: 옛 키는 그 차례 그대로 앞에, 새 키는 뒤에. NaN 은 null.
         let json =
             serde_json::to_string(&paired(&a, &b, 0.0, 9, &CompareConfig::default()).unwrap())

@@ -3145,6 +3145,10 @@ pub struct QueryStats {
     /// 에이전트가 준 `k`(`queries.tsv` 의 `k` 칸 글, 주지 않았으면 `-`) → 호출 수. 거절·오류 난 호출도 센다. 수
     /// 차례로 적는다([`KArg`]).
     pub k_values: BTreeMap<KArg, usize>,
+    /// `k_values` 가운데 거절·오류 난 호출(`ok` 거짓)만 센 것. 같은 열쇠·차례이고, 그런 호출이 없으면 쓰지 않는다.
+    /// "상한보다 크고 서버 최대(50) 이하인 `k` 의 실패" 같은 구간을 열쇠로 바로 더한다(결정 026 의 클라이언트 차단 확인).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub k_failed_values: BTreeMap<KArg, usize>,
     /// 그 실행의 서버 상한([`RunScore::search_max_k`])보다 큰 `k` 를 준 호출 수와, 그 가운데 거절·오류 난 호출 수(`ok`
     /// 거짓). `k` 를 주지 않은 호출과 수로 읽히지 않는 `k` 는 세지 않는다. 문자열 `"30"` 은 `queries.tsv` 처럼 30 으로
     /// 읽는다.
@@ -3303,6 +3307,7 @@ fn query_stats(
     let sentence_tasks = tasks.values().filter(|(_, any)| *any).count();
     // 준 `k`·상한 초과·hit 최댓값·관련 순위 구간(결정 026). 상한은 실행마다 조건 기록에서 온다.
     let mut k_values: BTreeMap<KArg, usize> = BTreeMap::new();
+    let mut k_failed_values: BTreeMap<KArg, usize> = BTreeMap::new();
     let (mut k_over_cap_calls, mut k_over_cap_failed) = (0, 0);
     let mut max_hits = None;
     let mut rel_ranks = SearchRanks::default();
@@ -3312,6 +3317,9 @@ fn query_stats(
             if q.k.is_some() && k.number().is_some_and(|k| k > run.search_max_k as f64) {
                 k_over_cap_calls += 1;
                 k_over_cap_failed += usize::from(!q.ok);
+            }
+            if !q.ok {
+                *k_failed_values.entry(k.clone()).or_insert(0) += 1;
             }
             *k_values.entry(k).or_insert(0) += 1;
             if let Some(h) = &q.hits {
@@ -3350,6 +3358,7 @@ fn query_stats(
         analysis_m: fingerprints.m.clone(),
         analysis_m_mixed: fingerprints.m_mixed.clone(),
         k_values,
+        k_failed_values,
         k_over_cap_calls,
         k_over_cap_failed,
         max_hits,
@@ -3386,7 +3395,7 @@ pub struct ScoreSummary {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub skipped_arm_runs: BTreeMap<String, usize>,
     pub unjudged_pairs: usize,
-    /// 지표 파일을 썼나(판정이 다 있고, 계획이 다 찼거나 `allow_partial`).
+    /// 지표 파일을 썼나(판정이 다 있고, 검색 hit 가 상한을 넘은 실행이 없고, 계획이 다 찼거나 `allow_partial`).
     pub metrics_written: bool,
     /// 값이 없는 실행이 있어 두 조건 모두 쓰지 않은 지표와 사유. 한쪽이 b-bash 면 [`B_MCP_ONLY`]
     /// (`search_result_bytes`·`search_hits`)도 뺀다.
@@ -3864,20 +3873,25 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         }
     }
     // 검색 hit 가 그 실행의 서버 상한을 넘는 호출이 있으면 상한 조건이 선 것이 아니다(결정 026). 실행마다 한 줄,
-    // N 은 그 실행 호출의 hit 최댓값이다.
-    for s in &scores {
-        let most = s
-            .queries
-            .iter()
-            .filter_map(|q| q.hits.map(|h| h.hits))
-            .max();
-        if let Some(most) = most.filter(|most| *most > s.search_max_k) {
-            incomplete.push(format!(
-                "{}: 검색 hit {most} 이 상한 {} 을 넘는다",
-                s.id, s.search_max_k
-            ));
-        }
-    }
+    // N 은 그 실행 호출의 hit 최댓값이다. `incomplete` 에도 적고, 판정 없는 경로처럼 `--allow-partial` 이어도 지표를
+    // 막는다(과제를 뺄 때 쓰는 `--allow-partial` 이 상한 확인까지 면제하지 않게).
+    let over_cap: Vec<String> = scores
+        .iter()
+        .filter_map(|s| {
+            let most = s
+                .queries
+                .iter()
+                .filter_map(|q| q.hits.map(|h| h.hits))
+                .max()?;
+            (most > s.search_max_k).then(|| {
+                format!(
+                    "{}: 검색 hit {most} 이 상한 {} 을 넘는다",
+                    s.id, s.search_max_k
+                )
+            })
+        })
+        .collect();
+    incomplete.extend(over_cap.iter().cloned());
     let complete = incomplete.is_empty();
     let tasks: BTreeSet<&str> = scores.iter().map(|s| s.qid.as_str()).collect();
     let paired: Vec<&str> = tasks
@@ -3896,7 +3910,8 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             fs::remove_file(options.out.join(&name))?;
         }
     }
-    let metrics_written = unjudged.is_empty() && (complete || options.allow_partial);
+    let metrics_written =
+        unjudged.is_empty() && over_cap.is_empty() && (complete || options.allow_partial);
     let mut skipped_metrics = BTreeMap::new();
     let mut b_fixed_overhead = None;
     if metrics_written {
@@ -7375,6 +7390,10 @@ echo "$result"
             (stats("b-mcp").max_hits, stats("b-mcp-k10").max_hits),
             (Some(25), Some(10))
         );
+        // 준 k 별 거절·오류 호출 수(k_values 와 같은 열쇠·차례).
+        let failed = |arm: &str| serde_json::to_string(&stats(arm).k_failed_values).unwrap();
+        assert_eq!(failed("b-mcp"), r#"{"30":1,"51":1}"#);
+        assert_eq!(failed("b-mcp-k10"), r#"{"15":1}"#);
         // 관련 순위 구간: 호출 단위는 성공한 호출, 실행 단위는 성공한 검색이 있는 실행이 분모다.
         let bands = |top5, top10, top20, beyond, none| RankBands {
             top5,
@@ -7423,6 +7442,7 @@ echo "$result"
             q["rel_ranks"]["call_rel2"],
             serde_json::json!({"1-5": 1, "6-10": 0, "11-20": 1, "21-": 0, "none": 1})
         );
+        assert_eq!(q["k_failed_values"], serde_json::json!({"30": 1, "51": 1}));
         // 글자 차례가 아니라 수 차례다(첫 `k_values` 는 b-mcp 의 것).
         let text = read("summary.json");
         let start = text.find("\"k_values\": {").unwrap();
@@ -7521,13 +7541,103 @@ echo "$result"
         assert!(!out.join("search_calls.b-mcp.tsv").exists());
         assert!(!out.join("reach.b-mcp.r1.tsv").exists());
         assert_eq!(stats_max_hits(&summary, "b-mcp-k10"), Some(12));
+        // `--allow-partial` 은 계획 미완만 면제한다. 상한 초과는 그래도 지표를 막는다.
+        let partial = score(&ScoreOptions {
+            allow_partial: true,
+            ..options
+        })
+        .unwrap();
+        assert_eq!(partial.incomplete, summary.incomplete);
+        assert!(!partial.complete && !partial.metrics_written);
+        assert!(!out.join("search_calls.b-mcp.tsv").exists());
         // 서버 기록이 없으면 상한은 50 이다(그래서 같은 hit 12 가 미완이 아니다).
         let meta = runs.join("p2.r2.b-mcp-k10.meta.json");
         let mut log: RunLog = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
         log.mcp.as_mut().unwrap().max_k = None;
         fs::write(&meta, serde_json::to_string(&log).unwrap()).unwrap();
         assert!(score(&options).unwrap().complete);
+        // 수가 아닌 `k`: 글("abc")·배열([5])은 그 글 그대로 셋째 갈래(글자 차례)로 세고, null 은 주지 않은 것(`-`)이다.
+        // 어느 것도 상한 초과로 세지 않는다(서버는 오류를 내지만 여기서는 성공·실패를 섞어 센다).
+        write(
+            "p2.r1.b-mcp",
+            "n07.md",
+            &[
+                (k(serde_json::json!("abc")), false, vec![]),
+                (k(serde_json::json!([5])), true, (0..5).collect()),
+                (k(Value::Null), true, (0..5).collect()),
+            ],
+            &[("Read", false)],
+            200,
+            300,
+        );
+        let summary = score(&options).unwrap();
+        assert!(
+            summary.complete && summary.metrics_written,
+            "{:?}",
+            summary.incomplete
+        );
+        let q = summary.arms["b-mcp"].queries.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_string(&q.k_values).unwrap(),
+            r#"{"-":2,"5":1,"20":1,"30":1,"51":1,"[5]":1,"abc":1}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&q.k_failed_values).unwrap(),
+            r#"{"30":1,"51":1,"abc":1}"#
+        );
+        assert_eq!((q.k_over_cap_calls, q.k_over_cap_failed), (1, 1));
+        let queries = read("queries.tsv");
+        let k_column: Vec<&str> = queries
+            .lines()
+            .filter(|l| l.starts_with("p2.r1.b-mcp\t"))
+            .map(|l| l.split('\t').nth(4).unwrap())
+            .collect();
+        assert_eq!(k_column, ["abc", "[5]", "-"]);
+        // 거절·오류 난 호출이 없는 조건은 `k_failed_values` 를 쓰지 않는다(k10 의 하나뿐인 실패를 성공으로 바꾼다).
+        write(
+            "p1.r2.b-mcp-k10",
+            "n00.md",
+            &[
+                (k(serde_json::json!(15)), true, (13..23).collect()),
+                (None, true, (13..23).collect()),
+            ],
+            &[],
+            350,
+            600,
+        );
+        let summary = score(&options).unwrap();
+        assert!(summary.complete, "{:?}", summary.incomplete);
+        let k10 = summary.arms["b-mcp-k10"].queries.as_ref().unwrap();
+        assert!(k10.k_failed_values.is_empty());
+        // 상한 초과는 20·15 둘이다("12" 의 실행은 위에서 서버 기록의 상한을 지워 50 이다).
+        assert_eq!((k10.k_over_cap_calls, k10.k_over_cap_failed), (2, 0));
+        let json: Value = serde_json::from_str(&read("summary.json")).unwrap();
+        let k10 = json["arms"]["b-mcp-k10"]["queries"].as_object().unwrap();
+        assert!(!k10.contains_key("k_failed_values") && k10.contains_key("k_values"));
+        assert!(json["arms"]["b-mcp"]["queries"]["k_failed_values"].is_object());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `KArg` 차례: 생략(`-`), 수로 읽히는 글(값 차례, 같은 값이면 글자 차례), 그 밖의 글(글자 차례). 무한·NaN 은 수가
+    /// 아니다.
+    #[test]
+    fn k_arg_orders_omitted_then_numbers_then_text() {
+        let mut keys: Vec<KArg> = ["abc", "20", "inf", "-", "[5]", "1e1", "5", "10", "NaN"]
+            .into_iter()
+            .map(|k| KArg(k.to_owned()))
+            .collect();
+        keys.sort();
+        let keys: Vec<&str> = keys.iter().map(|k| k.0.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["-", "5", "10", "1e1", "20", "NaN", "[5]", "abc", "inf"]
+        );
+        assert_eq!(
+            KArg("1e1".into()).cmp(&KArg("10".into())),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(KArg("abc".into()).number(), None);
+        assert_eq!(KArg("[5]".into()).number(), None);
     }
 
     fn stats_max_hits(summary: &ScoreSummary, arm: &str) -> Option<usize> {
