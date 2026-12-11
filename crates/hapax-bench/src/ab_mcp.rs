@@ -1,4 +1,7 @@
-//! b-mcp 조건(결정 021)의 검색 서버 준비: `hapax mcp` 를 실행 전용 설정·캐시로 띄우는 `--mcp-config` 를 만든다.
+//! MCP 조건(b-mcp, 결정 021. b-mcp-k10, 결정 025)의 검색 서버 준비: `hapax mcp` 를 실행 전용 설정·캐시로 띄우는
+//! `--mcp-config` 를 만든다. 조건마다 [`prepare`] 를 한 번씩 부른다. 서버 실행 파일·설정·캐시·색인은 출력 폴더 하나에서
+//! 함께 쓰고, `--mcp-config` 파일([`Tools::mcp_config_file`])과 서버 인자의 `--max-k`([`Tools::mcp_max_k`])만 조건마다
+//! 다르다.
 //!
 //! - 서버 실행 파일은 출력 폴더 `bin/hapax` 로 복사해 쓴다(실험 중에 원본을 다시 빌드해도 바뀌지 않게). 이미 있으면
 //!   원본과 같은 바이트여야 한다 — 다르면 이어 가지 않는다(`--hapax <출력 폴더>/bin/hapax` 로 같은 것을 준다).
@@ -10,6 +13,7 @@
 //!   끝에 다시 재어 대조한다([`McpSetup::changed_files`]).
 //! - 팔은 CLI 기본값(m-mixed)을 명시한다. 서버 환경은 `claude` 의 환경(허용 목록)에 위 두 변수를 더한 것이다.
 
+use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,10 +22,11 @@ use std::{fs, thread};
 
 use anyhow::{Context, Result, bail, ensure};
 use hapax_cli::arm::CliArm;
+use hapax_cli::query::MAX_K;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::ab::{MCP_CONFIG_FILE, MCP_SERVER, McpRecord, short_sha};
+use crate::ab::{MCP_SERVER, McpRecord, Tools, short_sha};
 
 /// 서버가 쓰는 말뭉치 이름(실행 전용 설정 폴더 안).
 pub const CORPUS: &str = "ab";
@@ -30,9 +35,11 @@ pub const REFRESH: &str = "never";
 /// 사전 확인 한 번의 제한 시간(분석기 사전 적재 포함).
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// 준비한 b-mcp 서버.
+/// 준비한 MCP 조건 서버.
 #[derive(Debug, Clone)]
 pub struct McpSetup {
+    /// 이 서버를 쓰는 조건(b-mcp·b-mcp-k10).
+    pub tools: Tools,
     /// `--mcp-config` 로 넘기는 파일(절대 경로).
     pub config_file: PathBuf,
     pub binary: PathBuf,
@@ -141,6 +148,26 @@ fn arm_status(setup: &Layout, env_pass: &[(String, String)]) -> Result<(bool, bo
     ))
 }
 
+/// `hapax` 의 `mcp` 하위 명령 인자. `--mcp-config` 와 사전 확인이 같은 것을 쓴다. 상한이 없으면(b-mcp) `--max-k` 를
+/// 넣지 않는다(상한 옵션이 생기기 전의 b-mcp 와 같은 인자).
+fn server_args(arm: CliArm, max_k: Option<usize>) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "mcp",
+        "--corpus",
+        CORPUS,
+        "--arm",
+        arm.name(),
+        "--refresh",
+        REFRESH,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if let Some(max_k) = max_k {
+        args.extend(["--max-k".to_owned(), max_k.to_string()]);
+    }
+    args
+}
+
 /// 실행 전용 폴더 배치.
 struct Layout {
     binary: PathBuf,
@@ -149,14 +176,20 @@ struct Layout {
     arm: CliArm,
 }
 
-/// b-mcp 서버를 준비한다. `out`·`tree` 는 있는 폴더, `source` 는 `hapax` 실행 파일이다.
+/// MCP 조건 `tools` 의 서버를 준비한다. `out`·`tree` 는 있는 폴더, `source` 는 `hapax` 실행 파일이다. 같은 출력
+/// 폴더에서 다른 MCP 조건으로 다시 부르면 실행 파일·색인은 그대로 쓰고 `--mcp-config` 만 그 조건 것을 더 쓴다.
 pub fn prepare(
     out: &Path,
     tree: &Path,
     source: &Path,
     arm: CliArm,
+    tools: Tools,
     env_pass: &[(String, String)],
 ) -> Result<McpSetup> {
+    let config_name = tools
+        .mcp_config_file()
+        .with_context(|| format!("{} 는 MCP 조건이 아니다", tools.name()))?;
+    let max_k = tools.mcp_max_k();
     let out = fs::canonicalize(out).with_context(|| format!("{} 가 없다", out.display()))?;
     let tree = fs::canonicalize(tree).with_context(|| format!("{} 가 없다", tree.display()))?;
     let source = fs::canonicalize(source).with_context(|| {
@@ -257,7 +290,7 @@ pub fn prepare(
         .to_owned();
     let docs = manifest_json["docs"].as_u64().unwrap_or(0);
 
-    let config_file = out.join(MCP_CONFIG_FILE);
+    let config_file = out.join(&config_name);
     let path_text = |path: &Path| -> Result<String> {
         Ok(path
             .to_str()
@@ -269,7 +302,7 @@ pub fn prepare(
             MCP_SERVER: {
                 "type": "stdio",
                 "command": path_text(&binary)?,
-                "args": ["mcp", "--corpus", CORPUS, "--arm", arm.name(), "--refresh", REFRESH],
+                "args": server_args(arm, max_k),
                 "env": {
                     "HAPAX_CONFIG_DIR": path_text(&config_dir)?,
                     "HAPAX_CACHE": path_text(&cache_dir)?,
@@ -296,9 +329,10 @@ pub fn prepare(
         index_sha256: sha256_file(&index)?,
         manifest_sha256: sha256_file(&manifest)?,
         config_sha256: sha256_file(&config_file)?,
+        max_k,
     };
     let head = |sha: &str| sha.get(..16).unwrap_or(sha).to_owned();
-    let condition = format!(
+    let mut condition = format!(
         "hapax:{} arm:{} analysis:{} refresh:{REFRESH} index:{} manifest:{} config:{} corpus:{}",
         head(&record.binary_sha256),
         record.arm,
@@ -308,7 +342,12 @@ pub fn prepare(
         head(&record.config_sha256),
         short_sha(config_text.as_bytes()),
     );
+    // 상한이 없는 b-mcp 의 조건 글은 상한 옵션이 생기기 전과 같다.
+    if let Some(max_k) = max_k {
+        let _ = write!(condition, " max-k:{max_k}");
+    }
     Ok(McpSetup {
+        tools,
         config_file,
         binary,
         config_dir,
@@ -342,20 +381,13 @@ impl McpSetup {
         Ok((!changed.is_empty()).then(|| changed.join(", ")))
     }
 
-    /// 서버를 `--mcp-config` 와 같은 명령·환경으로 한 번 띄워 MCP 로 묻는다: 도구 목록이 `search` 하나이고, `query` 로
-    /// 부른 검색이 오류 없이 hit 글을 낸다. 실험 앞뒤로 부른다.
+    /// 서버를 `--mcp-config` 와 같은 명령·환경으로 한 번 띄워 MCP 로 묻는다: 도구 목록이 `search` 하나이고, 그 `k`
+    /// 의 `maximum` 이 이 조건의 상한(없으면 `hapax_cli::query::MAX_K`)이며, `query` 로 부른 검색이 오류 없이 hit 글을
+    /// 낸다. 상한이 있으면 `k` 를 `MAX_K` 로 준 검색의 hit 가 상한 이하인지도 본다. 실험 앞뒤로 부른다.
     pub fn preflight(&self, env_pass: &[(String, String)], query: &str) -> Result<()> {
         let mut command = hapax_command(&self.binary, &self.config_dir, &self.cache_dir, env_pass);
         command
-            .args([
-                "mcp",
-                "--corpus",
-                CORPUS,
-                "--arm",
-                self.arm.name(),
-                "--refresh",
-                REFRESH,
-            ])
+            .args(server_args(self.arm, self.record.max_k))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -373,9 +405,15 @@ impl McpSetup {
                 "arguments": {"query": query, "k": 3},
             }}),
         ];
+        let capped = self.record.max_k.map(|_| {
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": hapax_cli::mcp::TOOL_NAME,
+                "arguments": {"query": query, "k": MAX_K},
+            }})
+        });
         {
             let mut stdin = child.stdin.take().context("stdin 이 없다")?;
-            for request in &requests {
+            for request in requests.iter().chain(&capped) {
                 writeln!(stdin, "{request}")?;
             }
             // 닫으면 서버가 남은 요청을 답하고 끝난다.
@@ -422,9 +460,10 @@ impl McpSetup {
             .collect::<Result<_, _>>()
             .context("hapax mcp 응답이 JSON 이 아니다")?;
         let by_id = |id: u64| responses.iter().find(|r| r["id"] == id);
-        let tools: Vec<&str> = by_id(2)
+        let listed = by_id(2)
             .and_then(|r| r["result"]["tools"].as_array())
-            .context("tools/list 응답이 없다")?
+            .context("tools/list 응답이 없다")?;
+        let tools: Vec<&str> = listed
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
@@ -432,32 +471,60 @@ impl McpSetup {
             tools == [hapax_cli::mcp::TOOL_NAME],
             "hapax mcp 도구 {tools:?} 가 search 하나가 아니다"
         );
+        let maximum = &listed[0]["inputSchema"]["properties"]["k"]["maximum"];
+        let expected = self.record.max_k.unwrap_or(MAX_K);
+        ensure!(
+            maximum.as_u64() == Some(expected as u64),
+            "{} 의 hapax mcp 가 낸 k 상한(maximum) {maximum} 가 {expected} 가 아니다",
+            self.tools.name()
+        );
         let call = &by_id(3).context("tools/call 응답이 없다")?["result"];
         let text = call["content"][0]["text"].as_str().unwrap_or("");
         ensure!(
             call["isError"] == false && !text.trim().is_empty(),
             "hapax mcp 검색이 실패했다: {text}"
         );
+        if let Some(max_k) = self.record.max_k {
+            let call = &by_id(4).context("상한 확인 tools/call 응답이 없다")?["result"];
+            let text = call["content"][0]["text"].as_str().unwrap_or("");
+            ensure!(
+                call["isError"] == false,
+                "hapax mcp 가 k {MAX_K} 검색을 거절했다(상한은 자르기만 해야 한다): {text}"
+            );
+            let hits = crate::ab::search_hit_paths(text).len();
+            ensure!(
+                hits <= max_k,
+                "{} 의 hapax mcp 가 k {MAX_K} 에 hit {hits} 개를 냈다(상한 {max_k})",
+                self.tools.name()
+            );
+        }
         Ok(())
     }
 }
 
-/// 시험용 가짜 서버: 요청을 읽지 않고 [`McpSetup::preflight`] 가 묻는 세 요청의 답을 고정으로 낸다.
+/// 시험용 가짜 서버: 요청을 읽지 않고 [`McpSetup::preflight`] 가 묻는 요청들의 답을 고정으로 낸다(`k` 상한은
+/// `@MAX@`). 상한 확인(id 4)의 답은 묻지 않아도 낸다 — 묻지 않은 id 의 답은 사전 확인이 보지 않는다.
 #[cfg(test)]
 const FAKE_SERVER: &str = r#"#!/bin/sh
 cat > /dev/null
 echo '{"jsonrpc":"2.0","id":1,"result":{}}'
-echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search"}]}}'
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search","inputSchema":{"properties":{"k":{"maximum":@MAX@}}}}]}}'
 echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"1. a.md"}],"isError":false}}'
+echo '{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"1. a.md"}],"isError":false}}'
 "#;
 
 #[cfg(test)]
 impl McpSetup {
-    /// 시험용: `dir` 에 가짜 서버와 색인·설정 파일(내용 없음)을 만든 준비물. 색인은 `dir/index.idx` 다.
-    pub(crate) fn fake(dir: &Path) -> Self {
+    /// 시험용: `dir` 에 MCP 조건 `tools` 의 가짜 서버와 색인·설정 파일(내용 없음)을 만든 준비물. 색인은
+    /// `dir/index.idx`, `--mcp-config` 는 `dir/<`[`Tools::mcp_config_file`]`>` 다.
+    pub(crate) fn fake(dir: &Path, tools: Tools) -> Self {
         fs::create_dir_all(dir).unwrap();
         let binary = dir.join("hapax");
-        crate::testutil::write_executable(&binary, FAKE_SERVER);
+        let max_k = tools.mcp_max_k();
+        crate::testutil::write_executable(
+            &binary,
+            &FAKE_SERVER.replace("@MAX@", &max_k.unwrap_or(MAX_K).to_string()),
+        );
         let file = |name: &str| {
             let path = dir.join(name);
             fs::write(&path, name).unwrap();
@@ -466,7 +533,7 @@ impl McpSetup {
         let index = file("index.idx");
         let manifest = file("manifest.json");
         let corpus_config = file("ab.json");
-        let config_file = file(MCP_CONFIG_FILE);
+        let config_file = file(&tools.mcp_config_file().expect("MCP 조건"));
         let sha = |path: &Path| sha256_file(path).unwrap();
         let record = McpRecord {
             binary: binary.to_string_lossy().into_owned(),
@@ -480,8 +547,10 @@ impl McpSetup {
             index_sha256: sha(&index),
             manifest_sha256: sha(&manifest),
             config_sha256: sha(&config_file),
+            max_k,
         };
         Self {
+            tools,
             config_file,
             corpus_config_sha256: sha(&corpus_config),
             corpus_config,
@@ -491,7 +560,7 @@ impl McpSetup {
             index,
             manifest,
             arm: CliArm::MMixed,
-            condition: "m1".into(),
+            condition: format!("m1 {}", tools.name()),
             record,
         }
     }
@@ -533,7 +602,20 @@ mod tests {
             .filter(|(name, _)| name == "PATH" || name == "HOME")
             .collect();
 
-        let setup = prepare(&out, &tree, &hapax, CliArm::MMixed, &env).unwrap();
+        let setup = prepare(&out, &tree, &hapax, CliArm::MMixed, Tools::BMcp, &env).unwrap();
+        assert_eq!(
+            setup.config_file,
+            fs::canonicalize(&out).unwrap().join("mcp.json")
+        );
+        assert_eq!(setup.record.max_k, None);
+        assert!(!setup.condition.contains("max-k"), "{}", setup.condition);
+        // 상한 없는 b-mcp 기록에는 `max_k` 칸이 없다(상한 옵션이 생기기 전의 기록과 같은 꼴).
+        assert!(
+            serde_json::to_value(&setup.record)
+                .unwrap()
+                .get("max_k")
+                .is_none()
+        );
         assert_eq!(setup.record.arm, "m-mixed");
         assert_eq!(setup.record.docs, 2);
         assert_eq!(setup.record.refresh, "never");
@@ -561,8 +643,41 @@ mod tests {
         assert_eq!(setup.changed_files().unwrap(), None);
 
         // 이어 가기: 같은 조건이 나오고 색인을 다시 만들지 않는다.
-        let again = prepare(&out, &tree, &hapax, CliArm::MMixed, &env).unwrap();
+        let again = prepare(&out, &tree, &hapax, CliArm::MMixed, Tools::BMcp, &env).unwrap();
         assert_eq!(again.condition, setup.condition);
+
+        // 같은 폴더의 b-mcp-k10: 실행 파일·색인은 같고 `--mcp-config` 파일과 `--max-k` 만 다르다.
+        let b_mcp_config = fs::read(&setup.config_file).unwrap();
+        let k10 = prepare(&out, &tree, &hapax, CliArm::MMixed, Tools::BMcpK10, &env).unwrap();
+        assert_eq!(
+            k10.config_file,
+            fs::canonicalize(&out).unwrap().join("mcp.b-mcp-k10.json")
+        );
+        assert_eq!(fs::read(&setup.config_file).unwrap(), b_mcp_config);
+        let k10_config: Value =
+            serde_json::from_slice(&fs::read(&k10.config_file).unwrap()).unwrap();
+        let mut expected = config.clone();
+        expected["mcpServers"][MCP_SERVER]["args"] = json!([
+            "mcp",
+            "--corpus",
+            CORPUS,
+            "--arm",
+            "m-mixed",
+            "--refresh",
+            "never",
+            "--max-k",
+            "10"
+        ]);
+        assert_eq!(k10_config, expected);
+        assert_eq!(k10.record.max_k, Some(10));
+        assert_eq!(
+            (k10.record.index_sha256.as_str(), k10.index.as_path()),
+            (setup.record.index_sha256.as_str(), setup.index.as_path())
+        );
+        assert_ne!(k10.record.config_sha256, setup.record.config_sha256);
+        assert!(k10.condition.ends_with(" max-k:10"), "{}", k10.condition);
+        k10.preflight(&env, "노트").unwrap();
+        assert_eq!(k10.changed_files().unwrap(), None);
 
         // 색인이 바뀌면 드러난다.
         let mut bytes = fs::read(&setup.manifest).unwrap();
@@ -576,6 +691,37 @@ mod tests {
                 .contains("manifest-m-mixed.json")
         );
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 사전 확인은 서버가 낸 `k` 상한(`maximum`)을 조건의 상한과 대조한다. 상한을 모르는 서버(50)는 b-mcp-k10 에서
+    /// 멈춘다.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_checks_the_k_cap_the_server_lists() {
+        let dir = std::env::temp_dir().join(format!("hapax-ab-mcp-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let env = vec![("PATH".to_owned(), std::env::var("PATH").unwrap())];
+        for tools in [Tools::BMcp, Tools::BMcpK10] {
+            McpSetup::fake(&dir.join(tools.name()), tools)
+                .preflight(&env, "노트")
+                .unwrap();
+        }
+        let uncapped = McpSetup::fake(&dir.join("uncapped"), Tools::BMcp);
+        let wrong = McpSetup {
+            tools: Tools::BMcpK10,
+            record: McpRecord {
+                max_k: Some(10),
+                ..uncapped.record.clone()
+            },
+            ..uncapped
+        };
+        let error = wrong.preflight(&env, "노트").unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("b-mcp-k10 의 hapax mcp 가 낸 k 상한(maximum) 50 가 10 가 아니다"),
+            "{error:#}"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -593,6 +739,7 @@ mod tests {
             &dir.join("tree"),
             &dir.join("new-hapax"),
             CliArm::MMixed,
+            Tools::BMcp,
             &[],
         )
         .unwrap_err();

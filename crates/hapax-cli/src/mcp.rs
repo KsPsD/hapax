@@ -58,6 +58,9 @@ pub struct Server {
     /// 서버를 `--arm` 없이 띄워 기본값을 쓴다(`never` 오류의 안내 문구).
     pub arm_defaulted: bool,
     pub threads: usize,
+    /// 도구가 내는 hit 수 상한(1 ≤ `max_k` ≤ [`MAX_K`], `--max-k`). [`MAX_K`] 면 상한이 없는 것과 같다
+    /// ([`tool`]·[`arguments`]).
+    pub max_k: usize,
 }
 
 type RpcError = (i64, String);
@@ -66,7 +69,14 @@ fn error(id: Value, (code, message): RpcError) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn tool() -> Value {
+/// `k` 를 주지 않았을 때의 hit 수: min([`DEFAULT_K`], `max_k`).
+fn default_k(max_k: usize) -> usize {
+    DEFAULT_K.min(max_k)
+}
+
+/// `tools/list` 의 도구 항목. `k` 의 범위·기본값·설명은 상한 `max_k` 에 맞춘다(`max_k` = [`MAX_K`] 면 상한 없는 꼴).
+fn tool(max_k: usize) -> Value {
+    let default = default_k(max_k);
     json!({
         "name": TOOL_NAME,
         "description": TOOL_DESCRIPTION,
@@ -76,10 +86,10 @@ fn tool() -> Value {
                 "query": {"type": "string", "description": QUERY_DESCRIPTION},
                 "k": {
                     "type": "integer",
-                    "description": format!("받을 hit 수(1–{MAX_K}, 기본 {DEFAULT_K})"),
+                    "description": format!("받을 hit 수(1–{max_k}, 기본 {default})"),
                     "minimum": 1,
-                    "maximum": MAX_K,
-                    "default": DEFAULT_K,
+                    "maximum": max_k,
+                    "default": default,
                 },
             },
             "required": ["query"],
@@ -92,8 +102,9 @@ fn tool() -> Value {
     })
 }
 
-/// 도구 인자에서 (질의, k).
-fn arguments(arguments: Option<&Value>) -> Result<(&str, usize)> {
+/// 도구 인자에서 (질의, k). `k` 를 주지 않으면 min([`DEFAULT_K`], `max_k`), `max_k` < k ≤ [`MAX_K`] 면 오류 없이
+/// `max_k` 로 자른다. 정수가 아니거나 1–[`MAX_K`] 밖이면 상한과 상관없이 오류다(상한이 없을 때와 같은 글).
+fn arguments(arguments: Option<&Value>, max_k: usize) -> Result<(&str, usize)> {
     let Some(arguments) = arguments else {
         bail!("query 가 필요하다");
     };
@@ -112,12 +123,13 @@ fn arguments(arguments: Option<&Value>) -> Result<(&str, usize)> {
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("query 는 문자열이어야 하고 빠질 수 없다"))?;
     let k = match arguments.get("k") {
-        None => DEFAULT_K,
+        None => default_k(max_k),
         Some(value) => value
             .as_u64()
             .and_then(|k| usize::try_from(k).ok())
             .filter(|k| (1..=MAX_K).contains(k))
-            .ok_or_else(|| anyhow!("k 는 1 이상 {MAX_K} 이하의 정수다(받은 값 {value})"))?,
+            .ok_or_else(|| anyhow!("k 는 1 이상 {MAX_K} 이하의 정수다(받은 값 {value})"))?
+            .min(max_k),
     };
     Ok((query, k))
 }
@@ -242,7 +254,7 @@ impl Server {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": [tool()]})),
+            "tools/list" => Ok(json!({"tools": [tool(self.max_k)]})),
             "tools/call" => {
                 let name = param("name").and_then(Value::as_str);
                 if name != Some(TOOL_NAME) {
@@ -271,7 +283,7 @@ impl Server {
     }
 
     fn search(&self, args: Option<&Value>) -> Result<String> {
-        let (query, k) = arguments(args)?;
+        let (query, k) = arguments(args, self.max_k)?;
         #[cfg(test)]
         assert!(query != PANIC_QUERY, "시험용 panic");
         let mut timings = Timings::new();
@@ -327,6 +339,58 @@ mod tests {
         }
     }
 
+    /// 상한이 없으면(`MAX_K`) `k` 항목은 상한 옵션이 생기기 전과 같다. 상한 10 이면 범위·기본값·설명이 10 이다.
+    #[test]
+    fn the_k_schema_follows_the_cap() {
+        let k = |max_k: usize| tool(max_k)["inputSchema"]["properties"]["k"].clone();
+        assert_eq!(
+            k(MAX_K),
+            json!({"type": "integer", "description": "받을 hit 수(1–50, 기본 20)",
+                   "minimum": 1, "maximum": 50, "default": 20})
+        );
+        assert_eq!(
+            k(10),
+            json!({"type": "integer", "description": "받을 hit 수(1–10, 기본 10)",
+                   "minimum": 1, "maximum": 10, "default": 10})
+        );
+        // 상한이 기본값보다 크면 기본값은 그대로다.
+        assert_eq!(k(30)["default"], 20);
+        assert_eq!(k(30)["description"], "받을 hit 수(1–30, 기본 20)");
+        // 도구의 다른 칸은 상한과 상관없다.
+        let mut capped = tool(10);
+        capped["inputSchema"]["properties"]["k"] = k(MAX_K);
+        assert_eq!(capped, tool(MAX_K));
+    }
+
+    /// 상한 안의 `k` 는 그대로, 상한 위(`MAX_K` 까지)는 상한으로 자르고, 범위 밖은 상한과 상관없이 같은 오류다.
+    #[test]
+    fn k_above_the_cap_is_cut_and_out_of_range_k_is_an_error() {
+        let k = |args: Value, max_k: usize| {
+            arguments(Some(&args), max_k)
+                .map(|(_, k)| k)
+                .map_err(|e| e.to_string())
+        };
+        let q = |k: Value| json!({"query": "말", "k": k});
+        for max_k in [10, MAX_K] {
+            assert_eq!(k(json!({"query": "말"}), max_k), Ok(DEFAULT_K.min(max_k)));
+            assert_eq!(k(q(json!(1)), max_k), Ok(1));
+            assert_eq!(k(q(json!(5)), max_k), Ok(5));
+            assert_eq!(k(q(json!(10)), max_k), Ok(10));
+            assert_eq!(k(q(json!(20)), max_k), Ok(20.min(max_k)));
+            assert_eq!(k(q(json!(MAX_K)), max_k), Ok(max_k));
+            for bad in [json!(0), json!(51), json!(-1), json!(2.5), json!("3")] {
+                assert_eq!(
+                    k(q(bad.clone()), max_k),
+                    Err(format!("k 는 1 이상 50 이하의 정수다(받은 값 {bad})")),
+                    "{max_k} {bad}"
+                );
+            }
+        }
+        assert_eq!(k(json!({"query": "말"}), 10), Ok(10));
+        assert_eq!(k(q(json!(20)), 10), Ok(10));
+        assert_eq!(k(q(json!(3)), 1), Ok(1));
+    }
+
     /// 검색이 panic 해도 도구 오류로 답하고 다음 요청을 받는다.
     #[test]
     fn a_panicking_search_is_a_tool_error_and_the_server_keeps_going() {
@@ -339,6 +403,7 @@ mod tests {
             refresh: Refresh::Auto,
             arm_defaulted: true,
             threads: 1,
+            max_k: MAX_K,
         };
         let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": TOOL_NAME, "arguments": {"query": PANIC_QUERY}}});

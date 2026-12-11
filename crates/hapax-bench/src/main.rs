@@ -387,7 +387,7 @@ enum Command {
         qids: Vec<String>,
         #[arg(long, default_value_t = 3)]
         reps: usize,
-        /// 돌릴 조건(여러 번, 생략하면 a·b-mcp)
+        /// 돌릴 조건(여러 번, 생략하면 a·b-mcp). b-mcp-k10 은 b-mcp 에 서버 hit 수 상한 10 을 건 것이다
         #[arg(long = "arm", value_enum)]
         arms: Vec<ab::Tools>,
         #[arg(long, default_value_t = 20_261_209)]
@@ -406,10 +406,10 @@ enum Command {
         attempts: usize,
         #[arg(long, default_value = "claude")]
         claude: String,
-        /// b-mcp 서버로 쓸 `hapax` 실행 파일(기본: 이 실행 파일과 같은 폴더의 `hapax`). 출력 폴더 bin/hapax 로 복사한다
+        /// MCP 조건 서버로 쓸 `hapax` 실행 파일(기본: 이 실행 파일과 같은 폴더의 `hapax`). 출력 폴더 bin/hapax 로 복사한다
         #[arg(long)]
         hapax: Option<PathBuf>,
-        /// b-mcp 서버의 팔(기본: CLI 기본값 m-mixed)
+        /// MCP 조건 서버의 팔(기본: CLI 기본값 m-mixed)
         #[arg(long, value_enum, default_value_t = CliArm::DEFAULT)]
         hapax_arm: CliArm,
         /// 출력 폴더(비공개)
@@ -441,7 +441,8 @@ enum Command {
         qids: Vec<String>,
         #[arg(long, default_value_t = 3)]
         reps: usize,
-        /// 견줄 조건: a 와 B 하나(생략하면 a·b-mcp. 파일럿을 다시 매기려면 --arm a --arm b-bash)
+        /// 견줄 조건 둘(생략하면 a·b-mcp. 이름순으로 앞이 기준이다. 파일럿을 다시 매기려면 --arm a --arm b-bash,
+        /// 결과 크기 팔은 --arm b-mcp --arm b-mcp-k10)
         #[arg(long = "arm", value_enum)]
         arms: Vec<ab::Tools>,
         /// 계획이 다 차지 않아도 지표 파일을 쓴다(중간 점검용)
@@ -1239,25 +1240,30 @@ fn main() -> Result<()> {
                 } else {
                     None
                 };
-                let mcp = if arms.contains(&ab::Tools::BMcp) {
-                    let source = match hapax {
-                        Some(path) => resolve_path(&path)?,
+                // MCP 조건(b-mcp·b-mcp-k10)마다 서버 하나. 실행 파일·색인은 출력 폴더 하나에서 함께 쓴다.
+                let mut mcp = Vec::new();
+                for &tools in arms.iter().filter(|tools| tools.uses_mcp()) {
+                    let source = match &hapax {
+                        Some(path) => resolve_path(path)?,
                         None => std::env::current_exe()
                             .context("지금 실행 파일을 찾지 못했다")?
                             .with_file_name("hapax"),
                     };
-                    let setup = ab_mcp::prepare(&out, &tree, &source, hapax_arm, &env_pass)?;
+                    let setup = ab_mcp::prepare(&out, &tree, &source, hapax_arm, tools, &env_pass)?;
                     setup.preflight(&env_pass, "노트")?;
                     eprintln!(
-                        "hapax mcp 시험 호출 통과(문서 {}, 팔 {}, 분석 {})",
+                        "hapax mcp 시험 호출 통과({}: 문서 {}, 팔 {}, 분석 {}{})",
+                        tools.name(),
                         setup.record.docs,
                         setup.record.arm,
-                        &setup.record.analysis[..16.min(setup.record.analysis.len())]
+                        &setup.record.analysis[..16.min(setup.record.analysis.len())],
+                        setup
+                            .record
+                            .max_k
+                            .map_or(String::new(), |max_k| format!(", k 상한 {max_k}"))
                     );
-                    Some(setup)
-                } else {
-                    None
-                };
+                    mcp.push(setup);
+                }
                 Ok((search, mcp))
             })();
             if let Some(signal) = ab::stop_signal() {
@@ -1283,7 +1289,7 @@ fn main() -> Result<()> {
                 attempts,
                 out: &out,
                 search: search.as_ref(),
-                mcp: mcp.as_ref(),
+                mcp: &mcp,
                 env_pass: &env_pass,
                 signal: Some(&ab::STOP_SIGNAL),
                 lock: Some(&lock),
@@ -1327,9 +1333,12 @@ fn main() -> Result<()> {
             };
             arms.sort();
             arms.dedup();
+            // 견줄 두 조건은 이름순(a < b-bash < b-mcp < b-mcp-k10)으로 앞이 기준이다.
             let arms: [ab::Tools; 2] = match arms[..] {
-                [ab::Tools::A, b] => [ab::Tools::A, b],
-                _ => bail!("--arm 은 a 와 B 조건 하나(b-mcp 또는 b-bash)다: {arms:?}"),
+                [first, second] => [first, second],
+                _ => bail!(
+                    "--arm 은 서로 다른 조건 둘이다(예: a 와 b-mcp, b-mcp 와 b-mcp-k10): {arms:?}"
+                ),
             };
             let summary = ab::score(&ab::ScoreOptions {
                 runs: &runs,
