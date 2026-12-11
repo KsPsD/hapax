@@ -102,7 +102,7 @@ hapax-bench ab-score --runs /path/to/ab/runs-haiku --export /path/to/ab/export \
                      --reps 3 --out /path/to/ab/score-haiku
 hapax-eval paired --a /path/to/ab/score-haiku/reach.a.tsv --b /path/to/ab/score-haiku/reach.b-mcp.tsv   # 과제 paired 비교
 # 파일럿(b-bash) 재현: ab-run 에 --corpus corpus.json --arm a --arm b-bash, 채점에 --arm a --arm b-bash
-# 결과 크기 팔(결정 025): ab-run 에 --arm a --arm b-mcp --arm b-mcp-k10, 채점은 두 조건씩(--arm b-mcp --arm b-mcp-k10 등)
+# 결과 크기 팔(결정 025): ab-run 에 --arm a --arm b-mcp --arm b-mcp-k10, 채점은 쌍마다 셋째를 빼고(--arm b-mcp --arm b-mcp-k10 --skip-arm a 등)
 ```
 
 - **말뭉치 설정**(JSON, 저장소 밖에 둔다): `{"name": "notes", "root": "/path/to/notes", "exclude_dirs": ["Archive/"], "exclude_if_contains": ["회사명"]}`. 무엇을 빼는지 자체가 사적 정보라서 설정 파일로 둔다. `exclude_dirs` 는 상대 경로의 문자열 접두라서 폴더는 끝에 `/` 를 붙인다. `exclude_if_contains` 는 파일 이름과 본문을 ASCII 대소문자 무시로 본다.
@@ -230,6 +230,7 @@ hapax-eval paired --a /path/to/ab/score-haiku/reach.a.tsv --b /path/to/ab/score-
     - 트리에 없는 경로는 0 이다. 답이 없거나(`none`), ANSWER 줄은 있는데 경로가 없거나(`empty`, `empty_answers`), 트리에 없는 경로는 원문을 `missing.tsv`(비공개)에 남긴다.
     - 판정(`--qrels`, 여러 개면 합친다)이 없는 경로는 `unjudged.tsv` 에 적고 지표 파일을 쓰지 않는다(`pool --depth 0 --extra unjudged.tsv` 로 따로 판정해 `--qrels` 로 더한다). 같은 (qid, 문서) 쌍이 두 판정 파일에 있으면 등급이 같아도 오류다. 판정 파일은 준 순서로 1부터 번호를 매기고(요약 `qrels`: 번호·경로·쌍 수), 조건마다 첫 경로 등급이 어느 파일에서 왔는지 센다(`first_grade_sources`: 번호·`missing` 트리에 없음·`unjudged`·`none` 답 없음, `runs.tsv` 의 `first_grade_source`). 판정 파일마다 판정자가 다르면 조건 사이 판정자 비대칭을 본다. 계획(과제 × `--reps` × 두 조건)이 다 차지 않았거나 계획 밖 조건·과제·반복이 있거나 조건이 섞인 폴더도 지표 파일을 쓰지 않는다(`--allow-partial` 은 중간 점검용).
     - 두 조건은 `--arm` 으로 고른다(기본 a·b-mcp. 파일럿을 다시 매기려면 `--arm a --arm b-bash`). 서로 다른 두 조건이면 되고, 이름순(a < b-bash < b-mcp < b-mcp-k10)으로 앞이 기준이다. 결과 크기 팔은 `--arm b-mcp --arm b-mcp-k10` 으로 두 MCP 조건을 바로 견준다(검색 칸은 두 조건 모두 잰다). 고정 맥락 `b_fixed_overhead`·`input_tokens_net.<조건>.tsv` 는 둘째 − 첫째다. `search_used.<조건>.tsv` 는 검색 도구가 있는 조건마다 쓴다(a 는 없다).
+    - 한 폴더에 조건이 셋 이상이면(예: `ab-run --arm a --arm b-mcp --arm b-mcp-k10`) 쌍마다 채점하고 나머지 조건을 `--skip-arm` 으로 준다(`--arm b-mcp --arm b-mcp-k10 --skip-arm a` 등). 뺀 조건의 실행(실패 시도 포함)은 채점 전에 빠져 `runs.tsv`·`queries.tsv`·평균·`unjudged.tsv`·`missing.tsv`·조건·모델 대조 어디에도 들어가지 않고, 계획 밖 조건으로 세지 않는다. 요약 `skipped_arm_runs` 에 조건별 뺀 실행 수를 적는다(뺀 것이 없으면 칸이 없다). `--arm` 에도 `--skip-arm` 에도 없는 조건의 실행은 그대로 계획 밖 조건이고, 같은 조건을 둘 다에 주면 인자 오류다. `--allow-partial` 과 달리 빠진 실행은 그대로 드러난다.
     - 지표: 도달률(첫 경로 ≥ 1), 하나라도 ≥ 1, 첫 경로 = 2, 처리 입력 토큰(입력 + 캐시 생성 + 캐시 읽기, 결과 줄 합계), 출력 토큰, 첫 턴·마지막 턴 context, 도구 호출, 턴(API 응답 수), 시간, 명목 비용, 도구 결과 바이트(모든 도구 `result_bytes`·검색 `search_result_bytes`, 아래). 과제별 반복 평균을 `<지표>.<조건>.tsv` 로 쓴다. 결과 줄이 없는 실행의 출력 토큰·비용은 모르는 값이라, 그런 실행이 있으면 그 지표는 두 조건 모두 쓰지 않고 `skipped_metrics` 에 적는다. 요약의 조건별 평균(`means`)도 지표 파일을 쓴 채점에서 쓴 지표만 낸다.
     - 검색 사용: 검색을 성공한 실행 비율(`search_used`)·시도한 비율, 실패한 검색 호출 수, 권한 거절 수. b-mcp 는 `mcp__hapax__search` 호출을, b-bash 는 `vault-search` 조각이 든 Bash 호출을 센다.
     - **도구 결과 크기와 검색 결과 안 관련 순위**(`runs.tsv` 끝 칸, 결정 025): 검색 도구가 읽기를 줄인 몫보다 결과를 더 싣는지, 관련 노트가 검색 결과 몇 위에 나오는지 본다.

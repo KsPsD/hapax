@@ -445,6 +445,10 @@ enum Command {
         /// 결과 크기 팔은 --arm b-mcp --arm b-mcp-k10)
         #[arg(long = "arm", value_enum)]
         arms: Vec<ab::Tools>,
+        /// 폴더에 실행이 있어도 이 채점에서는 읽지 않을 조건(여러 번). 세 조건을 한 폴더에서 돌리고 쌍마다 채점할
+        /// 때 셋째 조건을 준다. 계획 밖 조건으로 세지 않고 summary 의 skipped_arm_runs 에 수를 적는다
+        #[arg(long = "skip-arm", value_enum)]
+        skip_arms: Vec<ab::Tools>,
         /// 계획이 다 차지 않아도 지표 파일을 쓴다(중간 점검용)
         #[arg(long)]
         allow_partial: bool,
@@ -1315,6 +1319,7 @@ fn main() -> Result<()> {
             qids,
             reps,
             arms,
+            skip_arms,
             allow_partial,
             out,
         } => {
@@ -1326,20 +1331,8 @@ fn main() -> Result<()> {
                 .into_iter()
                 .map(|(qid, _)| qid)
                 .collect();
-            let mut arms = if arms.is_empty() {
-                vec![ab::Tools::A, ab::Tools::BMcp]
-            } else {
-                arms
-            };
-            arms.sort();
-            arms.dedup();
             // 견줄 두 조건은 이름순(a < b-bash < b-mcp < b-mcp-k10)으로 앞이 기준이다.
-            let arms: [ab::Tools; 2] = match arms[..] {
-                [first, second] => [first, second],
-                _ => bail!(
-                    "--arm 은 서로 다른 조건 둘이다(예: a 와 b-mcp, b-mcp 와 b-mcp-k10): {arms:?}"
-                ),
-            };
+            let arms = ab::score_pair(&arms, &skip_arms)?;
             let summary = ab::score(&ab::ScoreOptions {
                 runs: &runs,
                 qrels: &qrels,
@@ -1349,6 +1342,7 @@ fn main() -> Result<()> {
                 reps,
                 arms,
                 allow_partial,
+                skip_arms: &skip_arms,
                 out: &out,
             })?;
             println!("{}", serde_json::to_string(&summary)?);
