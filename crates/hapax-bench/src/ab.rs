@@ -806,7 +806,7 @@ fn is_executable(path: &Path) -> bool {
 /// 않는다(지우면 열어 둔 다른 프로세스가 지운 파일을 잠그는 경쟁이 생긴다). 둘이 같은 폴더에 돌면 서로의 도는
 /// 실행을 "끊긴 실행"으로 옮겨 기록이 엉킨다(리뷰 재현).
 pub struct OutLock {
-    _file: fs::File,
+    file: fs::File,
     out: PathBuf,
 }
 
@@ -838,9 +838,18 @@ impl OutLock {
         file.set_len(0)?;
         writeln!(file, "{}", std::process::id())?;
         Ok(Self {
-            _file: file,
+            file,
             out: fs::canonicalize(out)?,
         })
+    }
+}
+
+/// 놓을 때 잠금을 명시적으로 푼다. 닫기만 하면 다른 스레드가 fork 해 아직 exec 하지 않은 자식이 쥔 fd 사본 때문에
+/// 잠금이 잠깐 남아, 같은 프로세스가 곧바로 다시 잡지 못한다(병렬 시험에서 관측). `flock` 의 `LOCK_UN` 은 사본이 있어도
+/// 푼다. 실제 `ab-run` 은 잠금을 한 번 잡고 끝날 때 놓으므로 동작이 바뀌지 않는다.
+impl Drop for OutLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
