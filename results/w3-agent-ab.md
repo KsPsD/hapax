@@ -18,13 +18,14 @@
   - Sonnet 의 처리 입력 토큰 Δ 는 +9.1%(CI [−18%, +33%])다. 같은 40과제에서 Haiku 는 −24.8% 다.
   - Sonnet 도 도구 호출·턴·시간은 줄었다. 대신 B 의 마지막 턴 context 가 22% 컸다.
   - 그래서 결론은 "Haiku 에이전트 기준"이다. 이것은 등록한 한계 문구 그대로다.
+  - 후속(W4): 검색 결과를 10개로 묶자 Sonnet 에서도 처리 입력이 줄었다. 120과제 × 2회에서 상한 없는 도구보다 −20.5%, A 보다 −11.6%(경계선)다. [w4-k10-ab.md](w4-k10-ab.md) 에 있다.
 
 ## 설정
 
 | | 도구 |
 |---|---|
 | A | Read · Grep · Glob (Claude Code 내장. Grep 은 ripgrep). MCP 서버 없음 |
-| B (`b-mcp`) | A + MCP 도구 `mcp__hapax__search` 하나(`hapax mcp --arm m-mixed --refresh never`) |
+| B (`b-mcp`) | A + MCP 도구 `mcp__hapax__search` 하나(`hapax mcp --arm m-mixed --refresh never`. 그때 빌드는 상한이 없었다. W4 뒤 빌드에서 같은 서버는 `--max-k 50`) |
 
 - **격리**: 두 조건이 같은 플래그·자식 환경으로 뜬다(실행기 README 의 "공통 격리 플래그"). 조건마다 다른 것은 MCP 설정과 B 의 허용 규칙뿐이다.
   - 실행마다 init 줄로 도구 목록·MCP 서버·메모리 경로를 대조했다. 800회 모두 맞았다.
