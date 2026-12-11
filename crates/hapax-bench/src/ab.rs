@@ -2,7 +2,8 @@
 //! 도구 조건에 따른 차이를 잰다. 조건은 넷이다([`Tools`]).
 //! - `a`: Read·Grep·Glob.
 //! - `b-mcp`(본실험 B, 결정 021): A + `hapax mcp` 의 `search` 도구 하나(`mcp__hapax__search`). 서버는 출력 폴더에 복사한
-//!   `hapax` 바이너리가 실행 전용 설정·캐시 폴더로 내보낸 트리를 색인한 것을 쓴다([`crate::ab_mcp`]).
+//!   `hapax` 바이너리가 실행 전용 설정·캐시 폴더로 내보낸 트리를 색인한 것을 쓴다([`crate::ab_mcp`]). 상한 없이
+//!   `--max-k 50` 으로 띄운다(`hapax mcp` 의 기본 상한이 10 이 된 뒤에도 본실험 B 의 서버 그대로, 결정 027).
 //! - `b-mcp-k10`(W4 결과 크기 팔, 결정 025): b-mcp 와 같고 서버를 `--max-k 10` 으로 띄운다(검색 hit 수 상한 10).
 //!   `--mcp-config` 파일(`mcp.b-mcp-k10.json`)과 프롬프트의 검색 안내 한 줄([`mcp_search_note`])만 다르다.
 //! - `b-bash`(W2 파일럿 B): A + Bash 로 `vault-search` 하나. 파일럿을 다시 돌릴 수 있게 남겼다. 옛 기록의 `b` 가 이것이다.
@@ -128,7 +129,8 @@ impl Tools {
         }
     }
 
-    /// MCP 조건의 서버 hit 수 상한(`hapax mcp --max-k`). b-mcp 와 MCP 가 아닌 조건은 None(상한 없음).
+    /// MCP 조건의 서버 hit 수 상한(`hapax mcp --max-k`). b-mcp 와 MCP 가 아닌 조건은 None(상한 없음 — b-mcp 서버는
+    /// `--max-k 50` 으로 띄운다).
     pub fn mcp_max_k(self) -> Option<usize> {
         match self {
             Self::A | Self::BBash | Self::BMcp => None,
@@ -460,7 +462,8 @@ pub struct McpRecord {
     pub manifest_sha256: String,
     /// `--mcp-config` 파일의 sha256.
     pub config_sha256: String,
-    /// `hapax mcp --max-k` 값(서버의 hit 수 상한, [`Tools::mcp_max_k`]). 상한 없이 띄운 b-mcp 와 옛 기록에는 없다.
+    /// `hapax mcp --max-k` 값(서버의 hit 수 상한, [`Tools::mcp_max_k`]). 상한 없이(`--max-k 50`) 띄운 b-mcp 와 옛
+    /// 기록에는 없다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_k: Option<usize>,
     /// 실행 전 사전 확인에서 본 자르기([`CutCheck`]). 상한 없는 조건과 옛 기록에는 없다.
@@ -469,7 +472,7 @@ pub struct McpRecord {
 }
 
 /// 상한 조건의 사전 확인에서 본 자르기([`crate::ab_mcp::McpSetup::preflight`]): 같은 질의를 `k` =
-/// `hapax_cli::query::MAX_K` 로 상한 없이 띄운 서버와 상한 서버에 물은 hit 수.
+/// `hapax_cli::query::MAX_K` 로 상한 없이(`--max-k 50`) 띄운 서버와 상한 서버에 물은 hit 수.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CutCheck {
     pub query: String,

@@ -110,6 +110,8 @@ claude mcp add-json hapax '{"type":"stdio","command":"/path/to/hapax","args":["m
 
 서버 설정의 `"alwaysLoad": true` 는 Claude Code 가 시작할 때 이 서버의 연결을 기다리게 한다(5초 상한, Claude Code 문서 기준이고 직접 재지 않았다). `claude mcp add` 에는 이 선택지가 없다.
 
+도구는 hit 를 10개까지 낸다(`--max-k` 기본 10: `k` 기본 10·최대 10). 예전처럼 상한 없이(`k` 기본 20·최대 50) 쓰려면 `args` 에 `--max-k 50` 을 더한다.
+
 도구 설명 원문: "이 노트 폴더를 색인한 BM25 검색이다. 상위 k 개 hit 의 점수, 파일 경로, 줄 범위, 헤딩 경로, snippet 을 낸다."
 
 결과 글은 `hapax search` 의 사람용 출력 그대로다. 인자·`--mcp-config` 예·오류 처리는 [crates/hapax-cli/README.md](crates/hapax-cli/README.md#mcp-서버-hapax-mcp) 에 있다.

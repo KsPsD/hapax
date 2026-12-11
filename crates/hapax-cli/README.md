@@ -19,7 +19,7 @@
 hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
 hapax index  --corpus <이름> [--arm ws|m|m-mixed] [--threads N] [--full] [--json]   # 무조건 다시 색인: 모든 파일을 읽어 내용이 바뀐 문서만 분석(--full: 모두 분석)
 hapax status --corpus <이름> [--json]                              # arm 마다 색인 유무·문서 수·낡은 정도·색인 시각·쓸 수 없는 까닭
-hapax mcp    --corpus <이름> [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never] [--max-k 50]   # stdio MCP 서버
+hapax mcp    --corpus <이름> [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never] [--max-k 10]   # stdio MCP 서버
 ```
 
 | 인자 | 기본값 | 뜻 |
@@ -70,10 +70,11 @@ claude mcp add-json hapax '{"type":"stdio","command":"/path/to/hapax","args":["m
 - `env` 는 설정·캐시를 기본 위치에 두지 않을 때만 필요하다.
 
 - `--corpus`·`--arm`·`--k1`·`--b`·`--refresh` 는 `hapax search` 와 같은 뜻이고 서버를 띄울 때 정한다. 에이전트는 바꿀 수 없다. 재색인 분석 스레드 수는 `search` 의 기본값이다.
-- `--max-k <N>`(1–50, 기본 50): 도구가 내는 hit 수 상한. 에이전트가 고르는 `k` 를 서버 쪽에서 묶는다(검색 결과 크기를 조건으로 잴 때 쓴다 — 기본값만 낮추면 `k` 를 직접 주는 에이전트에게는 걸리지 않는다).
-  - 도구 `k` 의 `maximum` 은 N, `default` 는 min(20, N)이고 설명은 "받을 hit 수(1–N, 기본 min(20, N))"을 채운 글이다(N = 10 이면 "받을 hit 수(1–10, 기본 10)").
+- `--max-k <N>`(1–50, 기본 10): 도구가 내는 hit 수 상한. 에이전트가 고르는 `k` 를 서버 쪽에서 묶는다(기본값만 낮추면 `k` 를 직접 주는 에이전트에게는 걸리지 않는다).
+  - 기본 10 의 근거: 에이전트 A/B 에서 상한 10 이 Sonnet·Haiku 의 처리 입력 토큰을 줄이고 도달률은 그대로였다(결정 027, [results/w4-k10-ab.md](../../results/w4-k10-ab.md)).
+  - 도구 `k` 의 `maximum` 은 N, `default` 는 min(20, N)이고 설명은 "받을 hit 수(1–N, 기본 min(20, N))"을 채운 글이다(기본 N = 10 이면 "받을 hit 수(1–10, 기본 10)", N = 50 이면 "받을 hit 수(1–50, 기본 20)").
   - `k` 를 안 주면 min(20, N) 개, 1–N 이면 그대로, N < `k` ≤ 50 이면 오류 없이 N 개를 낸다(자른 것을 결과 글에 알리지 않는다). 정수가 아니거나 1–50 밖이면 N 과 상관없이 아래 도구 오류다. N < 50 이면 그 오류 글 끝에 자르는 범위를 적은 " — 이 서버는 k 가 (N+1)–50 이면 hit 를 N개로 자른다"가 붙는다(N = 10 이면 "k 가 11–50 이면 hit 를 10개로 자른다", 범위가 한 값인 N = 49 면 "k 가 50 이면 hit 를 49개로 자른다". schema 의 `maximum` 은 N 인데 글의 범위는 1–50 이라서).
-  - 주지 않거나 50 이면 상한이 없는 것과 같다: 모든 응답이 이 옵션이 생기기 전과 바이트까지 같다. 범위 밖 N 은 인자 오류(종료 2)다.
+  - `--max-k 50` 이면 상한이 없는 것과 같다: 모든 응답이 이 옵션이 생기기 전(그때는 상한이 없었다)과 바이트까지 같다. 예전 동작이 필요하면 이것을 준다. 범위 밖 N 은 인자 오류(종료 2)다.
 - 없는 말뭉치나 범위 밖 `--k1`·`--b` 는 띄울 때 오류로 끝난다(종료 1).
 
 도구 설명은 다음 글 그대로다.
@@ -82,11 +83,11 @@ claude mcp add-json hapax '{"type":"stdio","command":"/path/to/hapax","args":["m
 |---|---|
 | 도구 `search` | 이 노트 폴더를 색인한 BM25 검색이다. 상위 k 개 hit 의 점수, 파일 경로, 줄 범위, 헤딩 경로, snippet 을 낸다. |
 | 인자 `query` (문자열, 필수) | 검색할 말 |
-| 인자 `k` (정수, 선택) | 받을 hit 수(1–50, 기본 20) — `--max-k N` 이면 1–N, 기본 min(20, N) |
+| 인자 `k` (정수, 선택) | 받을 hit 수(1–10, 기본 10) — `--max-k N` 이면 1–N, 기본 min(20, N) |
 
 도구 항목의 `_meta` 에는 Claude Code 가 읽는 값 둘을 넣는다.
 
-- `anthropic/maxResultSizeChars`: `200000` — 선언이 없으면 50,000자를 넘는 결과를 본문 대신 파일로 돌린다. `k` 가 크면 넘을 수 있다.
+- `anthropic/maxResultSizeChars`: `200000` — 선언이 없으면 50,000자를 넘는 결과를 본문 대신 파일로 돌린다. `--max-k` 를 크게 주고 `k` 도 크면 넘을 수 있다.
 - `anthropic/alwaysLoad`: `true` — 선언이 없으면 도구가 tool search 뒤로 미뤄져, 첫 호출 전에 `ToolSearch` 한 턴이 든다.
 
 - 결과 글은 같은 선택지의 `hapax search` 사람용 출력과 바이트까지 같다(제어·서식 문자 가리기, 비밀 줄, `--refresh never` 의 경고 줄 포함). `--json`·`--explain` 꼴은 없다.

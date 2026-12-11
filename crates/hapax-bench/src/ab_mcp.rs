@@ -1,7 +1,7 @@
 //! MCP 조건(b-mcp, 결정 021. b-mcp-k10, 결정 025)의 검색 서버 준비: `hapax mcp` 를 실행 전용 설정·캐시로 띄우는
 //! `--mcp-config` 를 만든다. 조건마다 [`prepare`] 를 한 번씩 부른다. 서버 실행 파일·설정·캐시·색인은 출력 폴더 하나에서
 //! 함께 쓰고, `--mcp-config` 파일([`Tools::mcp_config_file`])과 서버 인자의 `--max-k`([`Tools::mcp_max_k`])만 조건마다
-//! 다르다.
+//! 다르다. 상한 없는 b-mcp 도 `--max-k 50` 을 명시한다(`hapax mcp` 의 기본 상한이 10 이라서, 결정 027).
 //!
 //! - 서버 실행 파일은 출력 폴더 `bin/hapax` 로 복사해 쓴다(실험 중에 원본을 다시 빌드해도 바뀌지 않게). 이미 있으면
 //!   원본과 같은 바이트여야 한다 — 다르면 이어 가지 않는다(`--hapax <출력 폴더>/bin/hapax` 로 같은 것을 준다).
@@ -148,8 +148,9 @@ fn arm_status(setup: &Layout, env_pass: &[(String, String)]) -> Result<(bool, bo
     ))
 }
 
-/// `hapax` 의 `mcp` 하위 명령 인자. `--mcp-config` 와 사전 확인이 같은 것을 쓴다. 상한이 없으면(b-mcp) `--max-k` 를
-/// 넣지 않는다(상한 옵션이 생기기 전의 b-mcp 와 같은 인자).
+/// `hapax` 의 `mcp` 하위 명령 인자. `--mcp-config` 와 사전 확인이 같은 것을 쓴다. `--max-k` 는 늘 명시한다: 상한이
+/// 없으면(b-mcp, None) `MAX_K`(50)라 상한 옵션이 생기기 전의 서버와 같은 응답이다. 빼면 `hapax mcp` 의 기본 상한
+/// (`hapax_cli::mcp::DEFAULT_MAX_K`, 10)이 걸린다.
 fn server_args(arm: CliArm, max_k: Option<usize>) -> Vec<String> {
     let mut args: Vec<String> = [
         "mcp",
@@ -162,9 +163,7 @@ fn server_args(arm: CliArm, max_k: Option<usize>) -> Vec<String> {
     ]
     .map(str::to_owned)
     .to_vec();
-    if let Some(max_k) = max_k {
-        args.extend(["--max-k".to_owned(), max_k.to_string()]);
-    }
+    args.extend(["--max-k".to_owned(), max_k.unwrap_or(MAX_K).to_string()]);
     args
 }
 
@@ -390,7 +389,8 @@ impl McpSetup {
     /// 낸다. 실험 앞뒤로 부른다.
     ///
     /// 상한이 있으면 자르기도 본다. `k` 를 `MAX_K` 로 준 검색이 hit 를 1개 이상·상한 이하로 내야 한다. 같은 실행 파일·
-    /// 색인을 상한 없이 한 번 더 띄워 같은 검색의 hit 를 세고, 상한 서버의 hit 는 min(그 수, 상한)이어야 한다. 상한 없는
+    /// 색인을 상한 없이(`--max-k 50`, b-mcp 와 같은 인자) 한 번 더 띄워 같은 검색의 hit 를 세고, 상한 서버의 hit 는
+    /// min(그 수, 상한)이어야 한다. 상한 없는
     /// hit 가 상한을 넘지 않으면 자르기는 시험되지 않으므로 stderr 에 "자르기를 시험하지 못했다"고 알린다(멈추지 않는다). 본 수는 [`CutCheck`] 로 돌려준다
     /// (상한 없는 조건은 None). 조건 기록 [`McpRecord::cut_check`] 에 넣는 것은 부르는 쪽이 한다.
     pub fn preflight(
@@ -458,7 +458,8 @@ impl McpSetup {
             capped_hits <= max_k,
             "{name} 의 hapax mcp 가 k {MAX_K} 에 hit {capped_hits} 개를 냈다(상한 {max_k})"
         );
-        // 같은 실행 파일·색인을 상한 없이 띄워 같은 검색이 상한을 넘는지 본다(넘어야 자르기를 시험한 것이다).
+        // 같은 실행 파일·색인을 상한 없이(`--max-k 50`) 띄워 같은 검색이 상한을 넘는지 본다(넘어야 자르기를 시험한
+        // 것이다). 인자 없이 띄우면 서버 기본 상한(10)이 걸려 k10 의 자르기를 시험하지 못한다.
         let uncapped = self.ask(
             None,
             env_pass,
@@ -565,23 +566,32 @@ fn full_search_hits(responses: &[Value], which: &str) -> Result<usize> {
     Ok(crate::ab::search_hit_paths(text).len())
 }
 
-/// 시험용 가짜 서버: 요청을 읽지 않고 [`McpSetup::preflight`] 가 묻는 요청들의 답을 고정으로 낸다(`k` 상한은
-/// `@MAX@`). `k` = `MAX_K` 검색(id 4)의 답은 hit 머리 줄 n 개이고, n 은 실행 파일 옆 `hits`(상한 없이 띄울 때)·
-/// `hits-capped`(`--max-k` 로 띄울 때) 파일에서 읽는다. 묻지 않은 id 의 답은 사전 확인이 보지 않는다.
+/// 시험용 가짜 서버: 요청을 읽지 않고 [`McpSetup::preflight`] 가 묻는 요청들의 답을 고정으로 낸다. `k` 상한
+/// (`maximum`)은 실제 `hapax mcp` 처럼 `--max-k` 값이고, 없으면 기본 상한(`hapax_cli::mcp::DEFAULT_MAX_K`)이다. 실행 파일 옆에
+/// `fixed-max-k` 가 있으면 `--max-k` 와 상관없이 그 값이다(옵션을 따르지 않는 서버 흉내). `k` = `MAX_K` 검색(id 4)의
+/// 답은 hit 머리 줄 n 개이고, n 은 실행 파일 옆 `hits`(상한 `MAX_K` 일 때)·`hits-capped`(그보다 작을 때) 파일에서
+/// 읽는다. 묻지 않은 id 의 답은 사전 확인이 보지 않는다.
 #[cfg(test)]
 const FAKE_SERVER: &str = r#"#!/bin/sh
 cat > /dev/null
 d=$(dirname "$0")
-case " $* " in *" --max-k "*) n=$(cat "$d/hits-capped") ;; *) n=$(cat "$d/hits") ;; esac
+m=@DEFAULT@
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --max-k ]; then m=$2; fi
+  shift
+done
+if [ -f "$d/fixed-max-k" ]; then m=$(cat "$d/fixed-max-k"); fi
+if [ "$m" -lt @MAX@ ]; then n=$(cat "$d/hits-capped"); else n=$(cat "$d/hits"); fi
 text=""; i=0
 while [ "$i" -lt "$n" ]; do text="${text}0.90  /t/n$i.md:1-2\\n"; i=$((i + 1)); done
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search","inputSchema":{"properties":{"k":{"maximum":@MAX@}}}}]}}'
+printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search","inputSchema":{"properties":{"k":{"maximum":%s}}}}]}}\n' "$m"
 printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"1. a.md"}],"isError":false}}'
 printf '{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "$text"
 "#;
 
-/// 시험용: 가짜 서버가 `k` = `MAX_K` 검색에 낼 hit 수(상한 없이 띄울 때 `uncapped`, `--max-k` 로 띄울 때 `capped`).
+/// 시험용: 가짜 서버가 `k` = `MAX_K` 검색에 낼 hit 수(상한 `MAX_K` 로 띄울 때 `uncapped`, 그보다 작은 상한일 때
+/// `capped`).
 #[cfg(test)]
 pub(crate) fn set_fake_hits(dir: &Path, uncapped: usize, capped: usize) {
     fs::write(dir.join("hits"), uncapped.to_string()).unwrap();
@@ -598,7 +608,9 @@ impl McpSetup {
         let max_k = tools.mcp_max_k();
         crate::testutil::write_executable(
             &binary,
-            &FAKE_SERVER.replace("@MAX@", &max_k.unwrap_or(MAX_K).to_string()),
+            &FAKE_SERVER
+                .replace("@DEFAULT@", &hapax_cli::mcp::DEFAULT_MAX_K.to_string())
+                .replace("@MAX@", &MAX_K.to_string()),
         );
         let file = |name: &str| {
             let path = dir.join(name);
@@ -654,6 +666,41 @@ impl McpSetup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 시험용: `--max-k` 와 그 값을 빼고 `real` 을 부르는 실행 파일(서버 인자에서 `--max-k` 를 빠뜨린 실행기 흉내).
+    #[cfg(unix)]
+    fn write_max_k_dropping(path: &Path, real: &Path) {
+        crate::testutil::write_executable(
+            path,
+            &format!(
+                "#!/bin/sh\nskip=\nfor a do\n  shift\n  if [ -n \"$skip\" ]; then skip=; continue; fi\n  if [ \"$a\" = --max-k ]; then skip=1; continue; fi\n  set -- \"$@\" \"$a\"\ndone\nexec '{}' \"$@\"\n",
+                real.display()
+            ),
+        );
+    }
+
+    /// 서버 인자는 `--max-k` 를 늘 적는다: 상한 없는 b-mcp 는 50(상한 옵션이 생기기 전의 서버), 상한 조건은 그 값.
+    /// 앞 일곱은 두 조건이 같다.
+    #[test]
+    fn server_args_always_name_the_cap() {
+        let head = [
+            "mcp",
+            "--corpus",
+            CORPUS,
+            "--arm",
+            "m-mixed",
+            "--refresh",
+            "never",
+        ];
+        assert_eq!(
+            server_args(CliArm::MMixed, Tools::BMcp.mcp_max_k()),
+            [&head[..], &["--max-k", "50"][..]].concat()
+        );
+        assert_eq!(
+            server_args(CliArm::MMixed, Tools::BMcpK10.mcp_max_k()),
+            [&head[..], &["--max-k", "10"][..]].concat()
+        );
+    }
 
     /// 시험이 쓸 `hapax` 실행 파일: 이 시험 실행 파일 위 폴더들 가운데 가까운 것의 `hapax`(작업 공간 시험이 hapax-cli 를
     /// 빌드한다). 시험 실행 파일은 `target/<profile>/deps/` 나 `target/<profile>/build/<패키지>/<해시>/out/` 에 있다.
@@ -716,6 +763,7 @@ mod tests {
         let config: Value = serde_json::from_slice(&fs::read(&setup.config_file).unwrap()).unwrap();
         let server = &config["mcpServers"][MCP_SERVER];
         assert_eq!(server["alwaysLoad"], true);
+        // 상한 옵션이 생기기 전의 b-mcp 인자에 `--max-k 50` 만 더했다(서버 기본 상한이 10 이라서).
         assert_eq!(
             server["args"],
             json!([
@@ -725,7 +773,9 @@ mod tests {
                 "--arm",
                 "m-mixed",
                 "--refresh",
-                "never"
+                "never",
+                "--max-k",
+                "50"
             ])
         );
         assert_eq!(
@@ -739,7 +789,7 @@ mod tests {
         let again = prepare(&out, &tree, &hapax, CliArm::MMixed, Tools::BMcp, &env).unwrap();
         assert_eq!(again.condition, setup.condition);
 
-        // 같은 폴더의 b-mcp-k10: 실행 파일·색인은 같고 `--mcp-config` 파일과 `--max-k` 만 다르다.
+        // 같은 폴더의 b-mcp-k10: 실행 파일·색인은 같고 `--mcp-config` 파일과 `--max-k` 값만 다르다.
         let b_mcp_config = fs::read(&setup.config_file).unwrap();
         let k10 = prepare(&out, &tree, &hapax, CliArm::MMixed, Tools::BMcpK10, &env).unwrap();
         assert_eq!(
@@ -781,6 +831,38 @@ mod tests {
         );
         assert_eq!(k10.changed_files().unwrap(), None);
 
+        // 서버 인자에서 `--max-k` 를 빠뜨리면 실제 서버는 기본 상한 10 을 낸다. 그러면 b-mcp 사전 확인이 멈추고,
+        // k10 은 "상한 없는" 서버도 10 개를 내서 자르기를 시험하지 못한다.
+        #[cfg(unix)]
+        {
+            let dropping = dir.join("drop-max-k");
+            write_max_k_dropping(&dropping, &setup.binary);
+            let error = McpSetup {
+                binary: dropping.clone(),
+                ..setup.clone()
+            }
+            .preflight(&env, "노트")
+            .unwrap_err();
+            assert!(
+                format!("{error:#}")
+                    .contains("b-mcp 의 hapax mcp 가 낸 k 상한(maximum) 10 가 50 가 아니다"),
+                "{error:#}"
+            );
+            let dropped = McpSetup {
+                binary: dropping,
+                ..k10.clone()
+            };
+            assert_eq!(
+                dropped.preflight(&env, "노트").unwrap(),
+                Some(CutCheck {
+                    query: "노트".to_owned(),
+                    uncapped_hits: 10,
+                    capped_hits: 10,
+                    tested: false
+                })
+            );
+        }
+
         // 색인이 바뀌면 드러난다.
         let mut bytes = fs::read(&setup.manifest).unwrap();
         bytes.push(b'\n');
@@ -796,9 +878,10 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 사전 확인은 서버가 낸 `k` 상한(`maximum`)을 조건의 상한과 대조한다. 상한을 모르는 서버(50)는 b-mcp-k10 에서
-    /// 멈춘다. 상한 서버의 k 50 검색은 hit 가 1개 이상·상한 이하여야 하고, 같은 서버를 상한 없이 띄운 hit 가 상한을
-    /// 넘으면 정확히 상한이어야 한다. 넘지 않으면 멈추지 않고 시험하지 못했다고 남긴다.
+    /// 사전 확인은 서버가 낸 `k` 상한(`maximum`)을 조건의 상한과 대조한다. 상한을 모르는 서버(50)는 b-mcp-k10 에서,
+    /// `--max-k 50` 을 받지 못한 서버(기본 상한 10)는 b-mcp 에서 멈춘다. 상한 서버의 k 50 검색은 hit 가 1개 이상·상한
+    /// 이하여야 하고, 같은 서버를 상한 없이 띄운 hit 가 상한을 넘으면 정확히 상한이어야 한다. 넘지 않으면 멈추지 않고
+    /// 시험하지 못했다고 남긴다.
     #[cfg(unix)]
     #[test]
     fn preflight_checks_the_k_cap_the_server_lists() {
@@ -864,19 +947,29 @@ mod tests {
         );
         let back: McpRecord = serde_json::from_value(value).unwrap();
         assert_eq!(back, record);
-        let uncapped = McpSetup::fake(&dir.join("uncapped"), Tools::BMcp);
-        let wrong = McpSetup {
-            tools: Tools::BMcpK10,
-            record: McpRecord {
-                max_k: Some(10),
-                ..uncapped.record.clone()
-            },
-            ..uncapped
-        };
-        let error = wrong.preflight(&env, "노트").unwrap_err();
+        // `--max-k` 를 따르지 않고 늘 50 을 내는 서버(상한 옵션 전의 서버 흉내)는 b-mcp-k10 에서 멈춘다.
+        let old_dir = dir.join("old");
+        let old = McpSetup::fake(&old_dir, Tools::BMcpK10);
+        fs::write(old_dir.join("fixed-max-k"), "50").unwrap();
+        let error = old.preflight(&env, "노트").unwrap_err();
         assert!(
             format!("{error:#}")
                 .contains("b-mcp-k10 의 hapax mcp 가 낸 k 상한(maximum) 50 가 10 가 아니다"),
+            "{error:#}"
+        );
+        // 가짜 서버도 실제 서버처럼 `--max-k` 가 없으면 기본 상한 10 이다. 실행기가 b-mcp 의 `--max-k 50` 을
+        // 빠뜨리면 b-mcp 사전 확인이 멈춘다.
+        let dropping = dir.join("drop-max-k");
+        write_max_k_dropping(&dropping, &b_mcp.binary);
+        let error = McpSetup {
+            binary: dropping,
+            ..b_mcp.clone()
+        }
+        .preflight(&env, "노트")
+        .unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("b-mcp 의 hapax mcp 가 낸 k 상한(maximum) 10 가 50 가 아니다"),
             "{error:#}"
         );
         fs::remove_dir_all(&dir).unwrap();

@@ -15,7 +15,12 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// 도구 설명 원문. 본실험 사전 등록이 인용하므로 시험에 글자 그대로 박아 둔다.
 const TOOL_DESCRIPTION: &str = "이 노트 폴더를 색인한 BM25 검색이다. 상위 k 개 hit 의 점수, 파일 경로, 줄 범위, 헤딩 경로, snippet 을 낸다.";
 const QUERY_DESCRIPTION: &str = "검색할 말";
-const K_DESCRIPTION: &str = "받을 hit 수(1–50, 기본 20)";
+/// `--max-k` 없이 띄운 서버(기본 상한 10, 결정 027)의 `k` 설명.
+const K_DESCRIPTION: &str = "받을 hit 수(1–10, 기본 10)";
+/// `--max-k 50`(상한 없음)의 `k` 설명. 상한 옵션이 생기기 전의 서버와 같은 글이다.
+const UNCAPPED_K_DESCRIPTION: &str = "받을 hit 수(1–50, 기본 20)";
+/// 상한 없는 서버를 띄우는 선택지(상한 옵션이 생기기 전의 서버와 같은 응답).
+const UNCAPPED: [&str; 2] = ["--max-k", "50"];
 
 struct Fixture {
     dir: PathBuf,
@@ -239,10 +244,11 @@ impl Drop for Server {
     }
 }
 
+/// `--max-k 50` 의 도구 목록은 상한 옵션이 생기기 전과 같다(새 기본 상한은 `a_server_without_max_k_caps_k_at_10`).
 #[test]
 fn handshake_lists_exactly_one_search_tool_and_ends_on_eof() {
     let f = Fixture::new();
-    let mut server = f.server(&[]);
+    let mut server = f.server(&UNCAPPED);
     let init = server.initialize();
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(init["result"]["capabilities"], json!({"tools": {}}));
@@ -259,7 +265,7 @@ fn handshake_lists_exactly_one_search_tool_and_ends_on_eof() {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": QUERY_DESCRIPTION},
-                    "k": {"type": "integer", "description": K_DESCRIPTION,
+                    "k": {"type": "integer", "description": UNCAPPED_K_DESCRIPTION,
                           "minimum": 1, "maximum": 50, "default": 20},
                 },
                 "required": ["query"],
@@ -271,14 +277,18 @@ fn handshake_lists_exactly_one_search_tool_and_ends_on_eof() {
     assert!(server.close().success());
 }
 
-/// `--max-k 10`: `k` 항목의 범위·기본값·설명이 10 이고 도구의 다른 칸은 그대로다.
+/// `--max-k 10`: `k` 항목의 범위·기본값·설명이 10 이고 도구의 다른 칸은 상한 없는 서버(`--max-k 50`)와 같다.
 #[test]
 fn a_capped_server_lists_the_cap_in_the_k_schema() {
     let f = Fixture::new();
-    let mut plain = f.server(&[]);
+    let mut plain = f.server(&UNCAPPED);
     plain.initialize();
     let mut expected = plain.request("tools/list", json!({}))["result"].clone();
     assert!(plain.close().success());
+    assert_eq!(
+        expected["tools"][0]["inputSchema"]["properties"]["k"]["description"],
+        UNCAPPED_K_DESCRIPTION
+    );
     expected["tools"][0]["inputSchema"]["properties"]["k"] = json!({
         "type": "integer", "description": "받을 hit 수(1–10, 기본 10)",
         "minimum": 1, "maximum": 10, "default": 10,
@@ -287,15 +297,70 @@ fn a_capped_server_lists_the_cap_in_the_k_schema() {
     server.initialize();
     assert_eq!(server.request("tools/list", json!({}))["result"], expected);
     assert!(server.close().success());
-    // 상한을 50 으로 주면 주지 않은 것과 같다.
-    let mut server = f.server(&["--max-k", "50"]);
+}
+
+/// `--max-k` 없이 띄운 서버의 상한은 10 이다(결정 027): 도구 목록·응답이 `--max-k 10` 과 같다. `k` 를 안 주면
+/// 10개, 11–50 은 오류 없이 10개로 자르고, 범위 밖은 자르는 규칙을 덧붙인 오류다.
+#[test]
+fn a_server_without_max_k_caps_k_at_10() {
+    let f = Fixture::new();
+    f.corpus();
+    let mut server = f.server(&[]);
     server.initialize();
-    let list = server.request("tools/list", json!({}));
+    let list = server.request("tools/list", json!({}))["result"].clone();
     assert_eq!(
-        list["result"]["tools"][0]["inputSchema"]["properties"]["k"]["description"],
-        K_DESCRIPTION
+        list,
+        json!({"tools": [{
+            "name": "search",
+            "description": TOOL_DESCRIPTION,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": QUERY_DESCRIPTION},
+                    "k": {"type": "integer", "description": K_DESCRIPTION,
+                          "minimum": 1, "maximum": 10, "default": 10},
+                },
+                "required": ["query"],
+                "additionalProperties": false,
+            },
+            "_meta": {"anthropic/maxResultSizeChars": 200000, "anthropic/alwaysLoad": true},
+        }]})
     );
+    let mut capped = f.server(&["--max-k", "10"]);
+    capped.initialize();
+    assert_eq!(capped.request("tools/list", json!({}))["result"], list);
+
+    let hits = |text: &str| text.lines().filter(|l| !l.starts_with("    ")).count();
+    let ten = f.search("공통낱말", &["-k", "10"]);
+    assert_eq!(hits(&ten), 10);
+    for arguments in [
+        json!({"query": "공통낱말"}),
+        json!({"query": "공통낱말", "k": 10}),
+        json!({"query": "공통낱말", "k": 30}),
+        json!({"query": "공통낱말", "k": 50}),
+    ] {
+        let text = server.ok(arguments.clone());
+        assert_eq!(text, ten, "{arguments}");
+        assert_eq!(text, capped.ok(arguments.clone()), "{arguments}");
+    }
+    assert_eq!(
+        server.ok(json!({"query": "공통낱말", "k": 3})),
+        f.search("공통낱말", &["-k", "3"])
+    );
+    for k in [json!(51), json!(0), json!("abc"), json!(1.5)] {
+        let arguments = json!({"query": "공통낱말", "k": k});
+        let (text, is_error) = server.call(arguments.clone());
+        assert!(is_error, "{k}: {text}");
+        assert!(
+            text.ends_with(&format!(
+                "k 는 1 이상 50 이하의 정수다(받은 값 {k}) — 이 서버는 k 가 11–50 이면 hit 를 10개로 자른다"
+            )),
+            "{k}: {text}"
+        );
+        assert_eq!(capped.call(arguments), (text, true), "{k}");
+    }
     assert!(server.close().success());
+    assert!(capped.close().success());
 }
 
 /// `--max-k 10`: `k` 를 안 주면 10, 10 이하는 그대로, 10 위(50 까지)는 10 으로 자른다. 범위 밖은 상한이 없을 때와
@@ -351,7 +416,8 @@ fn protocol_version_is_echoed_when_known_and_latest_otherwise() {
 fn tool_text_is_the_search_stdout_byte_for_byte() {
     let f = Fixture::new();
     f.corpus();
-    let mut server = f.server(&[]);
+    // 상한 없는 서버의 기본 k 는 `hapax search` 와 같은 20 이다.
+    let mut server = f.server(&UNCAPPED);
     server.initialize();
     for query in ["공통낱말 검색", "서식시험", "비밀시험", "없는낱말"] {
         assert_eq!(
@@ -360,7 +426,7 @@ fn tool_text_is_the_search_stdout_byte_for_byte() {
             "{query}"
         );
     }
-    // 기본 k 는 20 이고, 고르면 그 수다.
+    // 기본 k 는 20 이고, 고르면 그 수다(50 까지).
     let hits = |text: &str| text.lines().filter(|l| !l.starts_with("    ")).count();
     assert_eq!(hits(&server.ok(json!({"query": "공통낱말"}))), 20);
     for k in [1, 3, 50] {
@@ -384,7 +450,8 @@ fn launch_options_mean_what_they_mean_for_search() {
         ["--arm", "m", "--k1", "1.2", "--b", "0.75"],
         ["--arm", "m-mixed", "--k1", "1.2", "--b", "0.75"],
     ] {
-        let mut server = f.server(&options);
+        // 기본 k 를 `search` 와 맞추려고 상한 없이 띄운다.
+        let mut server = f.server(&[&options[..], &UNCAPPED[..]].concat());
         server.initialize();
         let text = server.ok(json!({"query": "공통낱말 검색"}));
         assert_eq!(text, f.search("공통낱말 검색", &options), "{options:?}");
@@ -401,6 +468,7 @@ fn launch_options_mean_what_they_mean_for_search() {
 }
 
 /// 선택지 없이 띄운 서버는 기본 arm(m-mixed)으로 찾는다: `--arm m-mixed` 의 `search` 와 같은 글이고 m-mixed 색인을 쓴다.
+/// hit 수는 서버의 기본 상한 10 이다.
 #[test]
 fn default_server_uses_the_default_arm() {
     let f = Fixture::new();
@@ -412,7 +480,10 @@ fn default_server_uses_the_default_arm() {
     let cache = f.dir.join("cache/hapax/corpora/t");
     assert!(cache.join("index-m-mixed.idx").exists());
     assert!(!cache.join("index-ws.idx").exists());
-    assert_eq!(text, f.search("공통낱말 검색", &["--arm", "m-mixed"]));
+    assert_eq!(
+        text,
+        f.search("공통낱말 검색", &["--arm", "m-mixed", "-k", "10"])
+    );
 }
 
 /// never 서버는 기본값 색인이 없으면 도구 오류로 알린다. 도구에는 arm 인자가 없으니 다른 arm 색인은 서버를 그 arm 으로
@@ -668,6 +739,7 @@ fn the_readmes_quote_the_tool_description() {
     }
     let readme = include_str!("../README.md");
     assert!(readme.contains(QUERY_DESCRIPTION) && readme.contains(K_DESCRIPTION));
+    assert!(readme.contains(UNCAPPED_K_DESCRIPTION) && readme.contains("`--max-k 50`"));
     assert!(readme.contains("`anthropic/maxResultSizeChars`: `200000`"));
     assert!(readme.contains("`anthropic/alwaysLoad`: `true`"));
     assert!(

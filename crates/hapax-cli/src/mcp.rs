@@ -27,8 +27,11 @@ pub const TOOL_NAME: &str = "search";
 /// 도구 설명. 본실험 사전 등록이 인용하는 글이라 README 에 그대로 싣고 시험이 대조한다.
 pub const TOOL_DESCRIPTION: &str = "이 노트 폴더를 색인한 BM25 검색이다. 상위 k 개 hit 의 점수, 파일 경로, 줄 범위, 헤딩 경로, snippet 을 낸다.";
 const QUERY_DESCRIPTION: &str = "검색할 말";
+/// `--max-k` 를 주지 않았을 때의 hit 수 상한(결정 027). 에이전트 A/B 에서 상한 10 이 처리 입력 토큰을 줄이고 도달률은
+/// 그대로였다. [`MAX_K`] 를 주면 상한이 없는 것과 같다(상한 옵션이 생기기 전의 서버).
+pub const DEFAULT_MAX_K: usize = 10;
 /// 도구 항목의 `_meta` `anthropic/maxResultSizeChars`. Claude Code 는 선언이 없으면 50,000자를 넘는 결과를 본문 대신
-/// 파일로 돌린다. `k` 가 크면 넘을 수 있다.
+/// 파일로 돌린다. `--max-k` 를 크게 주고 `k` 도 크면 넘을 수 있다.
 const MAX_RESULT_SIZE_CHARS: usize = 200_000;
 /// 도구 항목의 `_meta` `anthropic/alwaysLoad`. 선언이 없으면 Claude Code 는 도구를 tool search 뒤로 미뤄, 첫 호출 전에
 /// `ToolSearch` 한 턴이 든다.
@@ -58,8 +61,8 @@ pub struct Server {
     /// 서버를 `--arm` 없이 띄워 기본값을 쓴다(`never` 오류의 안내 문구).
     pub arm_defaulted: bool,
     pub threads: usize,
-    /// 도구가 내는 hit 수 상한(1 ≤ `max_k` ≤ [`MAX_K`], `--max-k`). [`MAX_K`] 면 상한이 없는 것과 같다
-    /// ([`tool`]·[`arguments`]).
+    /// 도구가 내는 hit 수 상한(1 ≤ `max_k` ≤ [`MAX_K`], `--max-k`, 기본 [`DEFAULT_MAX_K`]). [`MAX_K`] 면 상한이 없는
+    /// 것과 같다([`tool`]·[`arguments`]).
     pub max_k: usize,
 }
 
@@ -367,6 +370,9 @@ mod tests {
             json!({"type": "integer", "description": "받을 hit 수(1–10, 기본 10)",
                    "minimum": 1, "maximum": 10, "default": 10})
         );
+        // `--max-k` 를 주지 않은 서버의 상한은 10 이다(결정 027).
+        assert_eq!(DEFAULT_MAX_K, 10);
+        assert_eq!(k(DEFAULT_MAX_K), k(10));
         // 상한이 기본값보다 크면 기본값은 그대로다.
         assert_eq!(k(30)["default"], 20);
         assert_eq!(k(30)["description"], "받을 hit 수(1–30, 기본 20)");

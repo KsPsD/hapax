@@ -4,7 +4,7 @@
 //! hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
 //! hapax index  --corpus <이름> [--arm ws|m|m-mixed] [--full] [--json]
 //! hapax status --corpus <이름> [--json]
-//! hapax mcp    --corpus <이름> [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never] [--max-k 50]
+//! hapax mcp    --corpus <이름> [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never] [--max-k 10]
 //! ```
 //!
 //! `--arm` 기본값은 m-mixed 다([`CliArm::DEFAULT`]).
@@ -112,8 +112,8 @@ enum Command {
         #[command(flatten)]
         retrieval: Retrieval,
         /// 도구가 내는 hit 수 상한(1–50). 도구 `k` 의 범위·기본값을 이것에 맞추고, 이보다 큰 `k`(50 까지)는 오류 없이
-        /// 이것으로 자른다. 주지 않으면 50 이라 상한이 없는 것과 같다
-        #[arg(long, default_value_t = MAX_K as u32,
+        /// 이것으로 자른다. 50 이면 상한이 없는 것과 같다(상한 옵션이 생기기 전의 서버)
+        #[arg(long, default_value_t = mcp::DEFAULT_MAX_K as u32,
               value_parser = clap::value_parser!(u32).range(1..=MAX_K as i64))]
         max_k: u32,
     },
