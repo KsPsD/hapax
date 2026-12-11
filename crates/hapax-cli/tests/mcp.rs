@@ -323,7 +323,7 @@ fn a_capped_server_cuts_k_to_the_cap() {
         assert!(is_error, "{k}: {text}");
         assert!(
             text.ends_with(&format!(
-                "k 는 1 이상 50 이하의 정수다(받은 값 {k}) — 이 서버는 k 가 10 보다 크면 hit 를 10개로 자른다"
+                "k 는 1 이상 50 이하의 정수다(받은 값 {k}) — 이 서버는 k 가 11–50 이면 hit 를 10개로 자른다"
             )),
             "{k}: {text}"
         );

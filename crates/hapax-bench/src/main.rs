@@ -1223,7 +1223,7 @@ fn main() -> Result<()> {
             for signal in ab::install_stop_signals()? {
                 eprintln!("참고: 신호 {signal} 는 물려받은 무시(SIG_IGN)를 그대로 둔다");
             }
-            // 준비(검색 도구·b-mcp 색인) 중의 Ctrl-C 는 같은 프로세스 그룹의 자식(`hapax index` 등)도 받아 그 자식이
+            // 준비(검색 도구·MCP 검색 색인) 중의 Ctrl-C 는 같은 프로세스 그룹의 자식(`hapax index` 등)도 받아 그 자식이
             // 신호로 끝나고 준비가 실패한다. 그 실패는 오류(1)가 아니라 멈춤(128 + 신호)이다(PR #16 리뷰). 준비가
             // 끝난 뒤에 신호가 섰어도 실행으로 넘어가지 않는다.
             let prepared = (|| -> Result<_> {

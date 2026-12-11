@@ -130,8 +130,14 @@ fn arguments(arguments: Option<&Value>, max_k: usize) -> Result<(&str, usize)> {
             .and_then(|k| usize::try_from(k).ok())
             .filter(|k| (1..=MAX_K).contains(k))
             .ok_or_else(|| {
-                let cut = if max_k < MAX_K {
-                    format!(" — 이 서버는 k 가 {max_k} 보다 크면 hit 를 {max_k}개로 자른다")
+                // 자르는 범위(상한 + 1 부터 MAX_K 까지)를 그대로 적는다. 한 값이면 그 값만.
+                let cut = if max_k + 1 == MAX_K {
+                    format!(" — 이 서버는 k 가 {MAX_K} 이면 hit 를 {max_k}개로 자른다")
+                } else if max_k < MAX_K {
+                    format!(
+                        " — 이 서버는 k 가 {}–{MAX_K} 이면 hit 를 {max_k}개로 자른다",
+                        max_k + 1
+                    )
                 } else {
                     String::new()
                 };
@@ -388,7 +394,7 @@ mod tests {
             assert_eq!(k(q(json!(20)), max_k), Ok(20.min(max_k)));
             assert_eq!(k(q(json!(MAX_K)), max_k), Ok(max_k));
             let cut = if max_k == 10 {
-                " — 이 서버는 k 가 10 보다 크면 hit 를 10개로 자른다"
+                " — 이 서버는 k 가 11–50 이면 hit 를 10개로 자른다"
             } else {
                 ""
             };
@@ -403,6 +409,15 @@ mod tests {
         assert_eq!(k(json!({"query": "말"}), 10), Ok(10));
         assert_eq!(k(q(json!(20)), 10), Ok(10));
         assert_eq!(k(q(json!(3)), 1), Ok(1));
+        // 자르는 범위가 한 값(49 → 50 만)이면 그 값만, 상한 1 이면 2–50 이다.
+        assert_eq!(
+            k(q(json!(51)), 49),
+            Err("k 는 1 이상 50 이하의 정수다(받은 값 51) — 이 서버는 k 가 50 이면 hit 를 49개로 자른다".to_owned())
+        );
+        assert_eq!(
+            k(q(json!(0)), 1),
+            Err("k 는 1 이상 50 이하의 정수다(받은 값 0) — 이 서버는 k 가 2–50 이면 hit 를 1개로 자른다".to_owned())
+        );
     }
 
     /// 검색이 panic 해도 도구 오류로 답하고 다음 요청을 받는다.

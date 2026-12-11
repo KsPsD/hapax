@@ -26,7 +26,7 @@
 //!     명령에 다시 들어온다(W2 파일럿 뒤 진짜 `claude` 로 잼: 비밀 꼴 이름 11개). 그래서 `ZDOTDIR` 을 출력 폴더의
 //!     빈 폴더([`EMPTY_ZDOTDIR`])로 준다(같은 측정에서 0개). b-mcp 에는 셸이 없지만 조건을 맞추려고 같이 준다.
 //!   - 실행마다 init 줄로 도구(정확히)·MCP 서버·`memory_paths`·권한 모드·작업 폴더·CLI 판·플러그인을 확인하고,
-//!     어긋나면 그 시도를 실패로 기록하고 멈춘다. 조건 기록을 쓰기 전에 작업 폴더 지문(과 b-mcp 의 색인 파일)을 다시 잰다.
+//!     어긋나면 그 시도를 실패로 기록하고 멈춘다. 조건 기록을 쓰기 전에 작업 폴더 지문(과 MCP 검색 색인 파일)을 다시 잰다.
 //!   - 멈춤 신호(SIGINT·SIGTERM·SIGHUP, [`install_stop_signals`])를 받으면 도는 실행을 프로세스 그룹째 끝내고
 //!     (SIGTERM → [`STOP_GRACE`] → SIGKILL) 멈춘다. 물려받은 무시(`nohup` 의 SIGHUP)는 그대로 둔다. Linux 에서는
 //!     `ab-run` 이 어떻게 끝나든(`kill -9` 포함) 자식 `claude` 도 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`).
@@ -498,7 +498,7 @@ pub enum FailureKind {
     Isolation,
     /// 실제 모델이 이 폴더의 실행과 다르다.
     ModelMismatch,
-    /// 실행 뒤 작업 폴더나 b-mcp 색인이 바뀌었다.
+    /// 실행 뒤 작업 폴더나 MCP 검색 색인이 바뀌었다.
     Changed,
 }
 
@@ -1496,7 +1496,7 @@ fn fail(
 /// - 오류 결과 줄(`is_error` 이거나 `api_error_status` 가 있다)은 응답 수·시간 초과보다 먼저 그 상태로 가른다. 서버 쪽
 ///   (5xx·529·상태 없음)이면 다시 돌고, 429·그 밖 4xx 는 기록하고 멈춘다([`FailureKind`]). 결과 줄이 없으면 다시 돈다.
 /// - init 줄 없이 (오류가 아닌) 결과 줄이 오거나 init 이 조건과 어긋나면 격리를 확인할 수 없으므로 멈춘다.
-/// - 조건 기록을 쓰기 전에 작업 폴더 지문(과 b-mcp 색인 파일)을 다시 잰다. 바뀌었으면 그 실행을 실패로 남기고 멈춘다
+/// - 조건 기록을 쓰기 전에 작업 폴더 지문(과 MCP 검색 색인 파일)을 다시 잰다. 바뀌었으면 그 실행을 실패로 남기고 멈춘다
 ///   (기록을 먼저 쓰면 바뀐 트리에서 돈 실행이 이어 갈 때 끝난 것으로 건너뛰어진다 — PR #5 리뷰 재현).
 /// - 시도 사이에 멈춤 신호가 서 있으면([`Stopped`]) 또는 다른 일꾼이 멈췄으면([`Halted`]) 새 시도를 띄우지 않는다.
 fn run_one(
@@ -3107,7 +3107,7 @@ pub struct QueryStats {
     /// `k` 를 준 호출 수.
     pub with_k: usize,
     /// 규칙 `f` 를 잰 분석기(이 채점기의 hapax-core)의 M·M-mixed 분석 fingerprint. 분석기가 바뀐 채점기로 다시 매기면
-    /// 여기서 보인다. b-mcp 서버 색인의 분석 fingerprint 는 M-mixed 값과 같아야 채점이 돈다([`score`]).
+    /// 여기서 보인다. MCP 검색 서버 색인의 분석 fingerprint 는 M-mixed 값과 같아야 채점이 돈다([`score`]).
     pub analysis_m: String,
     pub analysis_m_mixed: String,
 }
@@ -4684,7 +4684,7 @@ echo "$result"
             "{error:#}"
         );
 
-        // 실행이 b-mcp 색인을 바꾸면 조건 기록을 쓰지 않고 멈춘다.
+        // 실행이 MCP 검색 색인을 바꾸면 조건 기록을 쓰지 않고 멈춘다.
         fx.mode("touchindex");
         let error = run(&RunOptions {
             arms: &[Tools::BMcp],

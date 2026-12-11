@@ -390,8 +390,8 @@ impl McpSetup {
     /// 낸다. 실험 앞뒤로 부른다.
     ///
     /// 상한이 있으면 자르기도 본다. `k` 를 `MAX_K` 로 준 검색이 hit 를 1개 이상·상한 이하로 내야 한다. 같은 실행 파일·
-    /// 색인을 상한 없이 한 번 더 띄워 같은 검색의 hit 를 세고, 그것이 상한을 넘으면 상한 서버의 hit 는 정확히 상한이어야
-    /// 한다. 넘지 않으면 멈추지 않고 "자르기를 시험하지 못했다"고 stderr 에 알린다. 본 수는 [`CutCheck`] 로 돌려준다
+    /// 색인을 상한 없이 한 번 더 띄워 같은 검색의 hit 를 세고, 상한 서버의 hit 는 min(그 수, 상한)이어야 한다. 상한 없는
+    /// hit 가 상한을 넘지 않으면 자르기는 시험되지 않으므로 stderr 에 "자르기를 시험하지 못했다"고 알린다(멈추지 않는다). 본 수는 [`CutCheck`] 로 돌려준다
     /// (상한 없는 조건은 None). 조건 기록 [`McpRecord::cut_check`] 에 넣는 것은 부르는 쪽이 한다.
     pub fn preflight(
         &self,
@@ -465,13 +465,14 @@ impl McpSetup {
             &[initialize, initialized, search_k(4, MAX_K)],
         )?;
         let uncapped_hits = full_search_hits(&uncapped, "상한 없는")?;
+        // 상한 서버는 상한 없는 hit 를 상한까지 잘라야 한다(넘지 않으면 그대로). `tested` 는 기록·알림에만 쓴다.
+        let expected = uncapped_hits.min(max_k);
+        ensure!(
+            capped_hits == expected,
+            "{name} 의 hapax mcp 가 k {MAX_K} 에 hit {capped_hits} 개를 냈다 — 상한 없이는 {uncapped_hits} 개라 {expected} 개여야 한다(상한 {max_k})"
+        );
         let tested = uncapped_hits > max_k;
-        if tested {
-            ensure!(
-                capped_hits == max_k,
-                "{name} 의 hapax mcp 가 k {MAX_K} 에 hit {capped_hits} 개를 냈다 — 상한 없이는 {uncapped_hits} 개라 상한 {max_k} 개로 잘라야 한다"
-            );
-        } else {
+        if !tested {
             eprintln!(
                 "참고: {name} 의 자르기를 시험하지 못했다 — 상한 없는 서버도 질의 {query:?} k {MAX_K} 에 hit {uncapped_hits} 개(상한 {max_k} 이하)를 낸다(상한 서버 {capped_hits} 개)"
             );
@@ -827,7 +828,13 @@ mod tests {
         );
         let error = check(20, 9, "노트").unwrap_err();
         assert!(
-            error.contains("hit 9 개를 냈다 — 상한 없이는 20 개라 상한 10 개로 잘라야 한다"),
+            error.contains("hit 9 개를 냈다 — 상한 없이는 20 개라 10 개여야 한다(상한 10)"),
+            "{error}"
+        );
+        // 상한 아래에서도 상한 서버는 상한 없는 서버와 같은 수를 내야 한다.
+        let error = check(8, 3, "노트").unwrap_err();
+        assert!(
+            error.contains("hit 3 개를 냈다 — 상한 없이는 8 개라 8 개여야 한다(상한 10)"),
             "{error}"
         );
         let error = check(0, 0, "노트").unwrap_err();

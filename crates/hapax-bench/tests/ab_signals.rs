@@ -273,7 +273,7 @@ fn sigkill_of_ab_run_takes_the_child_claude_down() {
     assert_eq!(log["failure_kind"], "interrupted");
 }
 
-/// b-mcp 색인을 만드는 동안 터미널 Ctrl-C(그룹 전체에 SIGINT)를 받으면 자식 `hapax index` 도 끝나고, ab-run 은
+/// MCP 검색 색인(b-mcp 준비)을 만드는 동안 터미널 Ctrl-C(그룹 전체에 SIGINT)를 받으면 자식 `hapax index` 도 끝나고, ab-run 은
 /// 준비 실패(1)가 아니라 멈춤(130)으로 끝난다.
 #[test]
 fn ctrl_c_during_index_preparation_exits_130() {

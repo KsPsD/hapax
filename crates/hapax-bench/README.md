@@ -186,7 +186,7 @@ hapax-eval paired --a /path/to/ab/score-haiku/reach.a.tsv --b /path/to/ab/score-
   - 내장 플러그인 목록은 실행마다 갈릴 수 있다. 2.1.341 Haiku 스모크 4회 중 2회에만 `cc-plugin-easel` 이 켜졌고 그 실행의 첫 맥락이 40 토큰 컸다(도구 목록은 같았다). 그래서 `--settings` 의 `enabledPlugins` 로 끈다. 2.1.340 에서 이 칸을 `true` 로 주면 init 플러그인에 나왔고(1/1) `false` 로 주면 안 나왔다(2/2, 주지 않은 1회도 없었다). 도구·스킬 수·에이전트 목록은 넷 다 같았다. 그 밖의 내장 플러그인(`cc-plugin-agents-md`·`-telemetry`·`-privacy`·`-plugin-authoring`·`-verbs`)은 두 조건에 같이 켜진다. 남은 차이는 `init_profile`·`init_core` 로 센다(`ab-score` 요약의 `init_profiles`·`init_core_profiles`).
 - **b-mcp 서버.** `ab-run` 이 `hapax` 실행 파일(`--hapax`, 기본은 이 실행 파일 옆의 `hapax`)을 출력 폴더 `bin/hapax` 로 복사하고, 실행 전용 설정·캐시(`<out>/hapax/config`·`<out>/hapax/cache`, `HAPAX_CONFIG_DIR`·`HAPAX_CACHE`)에 말뭉치 `ab`(root = 내보낸 트리)를 둔다. 사용자 설정·캐시는 읽지도 쓰지도 않는다.
   - 색인은 실행 전에 한 번 만든다(`hapax index --arm <팔>`, 이미 최신이면 그대로). 서버는 `--refresh never` 로 띄워 실험 중에 색인을 고치지 않는다. 팔은 CLI 기본값 m-mixed 를 명시한다(`--hapax-arm`).
-  - 실행 전과 끝에 서버를 같은 명령으로 띄워 MCP 로 `tools/list`(도구가 `search` 하나이고 `k` 의 `maximum` 이 조건의 상한 — b-mcp 50, b-mcp-k10 10)와 검색 한 번을 해 본다. 상한이 있으면 자르기도 본다: `k` 50 검색의 hit 가 1개 이상·상한 이하여야 하고, 같은 실행 파일·색인을 상한 없이 한 번 더 띄운 같은 검색의 hit 가 상한을 넘으면 상한 서버의 hit 는 정확히 상한이어야 한다. 넘지 않으면(작은 트리) 멈추지 않고 "자르기를 시험하지 못했다"고 알린다. 실행 전 확인의 수는 조건 기록 `mcp.cut_check`(`query`·`uncapped_hits`·`capped_hits`·`tested`)에 남는다(상한 없는 b-mcp 기록에는 없다). MCP 조건마다 따로 한다.
+  - 실행 전과 끝에 서버를 같은 명령으로 띄워 MCP 로 `tools/list`(도구가 `search` 하나이고 `k` 의 `maximum` 이 조건의 상한 — b-mcp 50, b-mcp-k10 10)와 검색 한 번을 해 본다. 상한이 있으면 자르기도 본다: `k` 50 검색의 hit 가 1개 이상·상한 이하여야 하고, 같은 실행 파일·색인을 상한 없이 한 번 더 띄운 같은 검색의 hit 를 세어, 상한 서버의 hit 는 min(그 수, 상한)이어야 한다. 상한 없는 hit 가 상한을 넘지 않으면(작은 트리) 자르기는 시험되지 않으므로 "자르기를 시험하지 못했다"고 알린다(멈추지 않는다). 실행 전 확인의 수는 조건 기록 `mcp.cut_check`(`query`·`uncapped_hits`·`capped_hits`·`tested`)에 남는다(상한 없는 b-mcp 기록에는 없다). MCP 조건마다 따로 한다.
   - 조건 기록의 `mcp` 칸에 서버 경로·sha256·원본 경로·팔·분석 fingerprint·문서 수·색인·manifest·`mcp.json` 의 sha256 을 남긴다. 실행마다 조건 기록을 쓰기 전에 이 파일들(과 말뭉치 설정)을 다시 재어 바뀌었으면 멈춘다. 다시 빌드한 `hapax` 로는 그 폴더를 이어 가지 않는다(`--hapax <out>/bin/hapax` 로 준다).
   - 프롬프트에 붙는 한 줄: "이 폴더를 색인한 검색 도구가 있다. `mcp__hapax__search` 도구에 질의를 주면 상위 20개를 보여 준다(`k` 로 바꾼다)." 20 은 서버의 기본 `k` 다(시험이 대조한다).
   - b-mcp-k10 의 한 줄은 같은 꼴에 상한을 더한다: "이 폴더를 색인한 검색 도구가 있다. `mcp__hapax__search` 도구에 질의를 주면 상위 10개를 보여 준다(`k` 로 바꾼다, 최대 10)." 두 수는 상수(상한 10, 기본 개수는 서버와 같은 min(20, 상한))에서 오고 시험이 이 글과 대조한다.
@@ -198,7 +198,7 @@ hapax-eval paired --a /path/to/ab/score-haiku/reach.a.tsv --b /path/to/ab/score-
   - 인증은 `HOME` 아래 구독 로그인을 쓴다. `ANTHROPIC_API_KEY`·`CLAUDE_CONFIG_DIR`·프록시·사설 인증서 변수는 넘기지 않는다. 그런 변수에 기대는 환경에서는 모든 실행이 "응답 없음"으로 멈춘다(조용히 틀리지는 않는다).
   - `claude` 는 시작할 때 판 파일 경로로 풀고(다른 세션의 자동 업데이트가 링크를 바꿔도 같은 판), 그 파일을 출력 폴더 `bin/claude` 로 복사해 띄운다(판 폴더는 최근 몇 판만 남아, 며칠 걸리는 실험 중에 옛 판이 지워질 수 있다). sha256 을 조건 기록(`claude_sha256`)과 요약에 남긴다. 이미 있는 복사본과 `--claude` 의 바이트가 다르면 멈추고 `--claude <out>/bin/claude` 를 권한다. 트리가 git 작업 트리 안이면 거부한다(Claude Code 가 저장소 상태를 context 에 넣는다).
 - **실행 기록과 이어 가기.** 실행마다 `<id>.stream.jsonl`·`<id>.stderr.txt`·`<id>.meta.json`(조건·실제 모델·init 구성 fingerprint·시간·`--jobs`·`--seed`)을 남긴다. 조건 기록이 있는 실행은 건너뛰어 이어 가고, 조건(모델·플래그·프롬프트·CLI 판·claude 실행 파일 sha256·트리·검색 도구·넘긴 환경 이름·고정 환경·셸 시작 파일·제한 시간)이 다르면 어느 칸이 다른지 알리고 멈춘다. CLI 판이나 실행 파일이 다르면 그 폴더가 쓴 파일을 알려 준다(`--claude` 로 주면 이어 간다. 경로·sha256 이 없는 옛 기록이면 그렇다고 알린다). 넘긴 환경이 다르면 이번에만 있는 이름과 폴더 기록에만 있는 이름을 적는다(값은 적지 않는다).
-  - 조건 기록은 마지막에 쓴다. 쓰기 전에 트리 fingerprint(와 b-mcp 색인 파일)를 다시 재어, 바뀌었으면 그 실행을 실패(`changed`)로 남기고 멈춘다.
+  - 조건 기록은 마지막에 쓴다. 쓰기 전에 트리 fingerprint(와 MCP 검색 색인 파일)를 다시 재어, 바뀌었으면 그 실행을 실패(`changed`)로 남기고 멈춘다.
   - `--out` 은 상대 경로로 줘도 된다(만든 뒤 절대 경로로 풀어 쓴다. 풀지 않으면 zsh 가 `ZDOTDIR` 을 내보낸 트리 기준으로 푼다).
   - 한 출력 폴더에는 `ab-run` 하나만 돈다(`ab-run.lock` 에 `flock`. 프로세스가 어떻게 끝나든 커널이 풀므로 남은 잠금을 치울 일이 없다). 검색 도구 준비(복사·색인)도 잠금 아래에서 한다.
   - 응답(합성 메시지가 아닌 assistant 턴)을 한 번 이상 받은 뒤 시간 제한을 넘긴 실행은 끝난 것(실패)으로 친다. Claude Code 가 API 응답 없이 만드는 합성 메시지(`model: "<synthetic>"`, 한도·API 오류 안내)는 턴으로 세지 않는다.
@@ -215,14 +215,14 @@ hapax-eval paired --a /path/to/ab/score-haiku/reach.a.tsv --b /path/to/ab/score-
     | `client_error` | 오류 결과, 그 밖 4xx | 바로 멈춘다 |
     | `isolation` | init 이 조건과 다르거나, (오류가 아닌) 결과 줄에 init 이 없다 | 바로 멈춘다 |
     | `model_mismatch` | 실제 모델이 폴더의 다른 실행과 다르다 | 바로 멈춘다 |
-    | `changed` | 실행 뒤 트리나 b-mcp 색인 파일이 바뀌었다 | 바로 멈춘다 |
+    | `changed` | 실행 뒤 트리나 MCP 검색 색인 파일이 바뀌었다 | 바로 멈춘다 |
     | `interrupted` | 멈춤 신호로 끊었거나, 조건 기록 없이 출력만 남았다(`kill -9` 등) | 이어 갈 때 다시 돈다. 실패 시도로 세지 않는다 |
 
     갈래 칸이 없는 옛 실패 기록은 `problem` 문구의 머리로 가른다. 요약의 `failed_attempts` 는 끊긴 시도를 빼고 세고, 끊긴 시도는 `interrupted`(채점 요약은 `interrupted_attempts`), 갈래별 수는 `failed_by_kind` 다.
 - **신호.** 자식은 시간 초과 때 그룹째 끝내려고 따로 프로세스 그룹에 띄운다. 그래서 터미널 신호가 자식에 직접 가지 않는다. 대신 `ab-run` 이 SIGINT·SIGTERM·SIGHUP 을 받으면 도는 실행을 그룹째 끝내고, 새 실행·새 시도를 띄우지 않고 멈춘다.
   - 그룹째 끝내기(멈춤 신호·시간 초과 모두): SIGTERM → 1.5초 기다림 → 남은 것에 SIGKILL. `claude` 가 제 자식을 정리할 틈을 주려는 것이다.
   - 끊긴 시도는 바로 실패 기록(`interrupted`)으로 옮긴다. 종료 코드는 128 + 신호 번호다(SIGINT 130·SIGTERM 143·SIGHUP 129). 다른 일꾼이 그 전에 진짜 오류로 멈췄으면 그 오류도 함께 알린다. 일꾼의 오류는 다른 일꾼을 기다리지 않고 바로 한 줄로 찍는다.
-  - 준비(검색 도구 복사·b-mcp 색인) 중에 받은 신호도 멈춤이다. 터미널 Ctrl-C 는 같은 그룹의 자식(`hapax index`)도 끝내 준비가 실패하는데, 그때도 종료 코드는 128 + 신호 번호다. 준비가 끝난 뒤 신호가 서 있었으면 실행으로 넘어가지 않는다.
+  - 준비(검색 도구 복사·MCP 검색 색인) 중에 받은 신호도 멈춤이다. 터미널 Ctrl-C 는 같은 그룹의 자식(`hapax index`)도 끝내 준비가 실패하는데, 그때도 종료 코드는 128 + 신호 번호다. 준비가 끝난 뒤 신호가 서 있었으면 실행으로 넘어가지 않는다.
   - 물려받은 무시(`nohup` 의 SIGHUP 등)는 덮지 않는다(무시한 채로 둔다고 stderr 에 알린다). 그래서 `nohup` 으로 띄우면 창을 닫아도 계속 돈다.
   - 같은 신호를 한 번 더 받으면 바로 끝난다. Linux 에서는 `ab-run` 이 이렇게 또는 `kill -9` 로 죽어도 자식 `claude` 가 SIGKILL 을 받는다(`PR_SET_PDEATHSIG`). 그 아래 프로세스는 남을 수 있다. Claude Code 는 Bash 명령을 따로 세션에 띄우므로(2.1.340, 2026-12-09 리뷰에서 관측), b-bash 에서 그때 돌던 셸 명령은 스스로 끝날 때까지 남는다(읽기 전용이고 짧다).
 - **과제 고르기.** `--tasks` 는 qid 탭 정보 요구(평가셋의 `needs.tsv`)다. 프롬프트에는 정보 요구가 들어간다(질의 글이 아니다). `--topics topics.tsv` 를 주면 과제 id 가 같고 정보 요구가 질의 글과 다른지 본다. `--split split.tsv --part dev` 로 나눔을(둘째 칸), `--qid` 로 과제를 고른다. `ab-score` 에도 같은 `--split`·`--part`·`--qid` 를 준다.
