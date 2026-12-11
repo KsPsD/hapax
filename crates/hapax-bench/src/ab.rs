@@ -33,7 +33,8 @@
 //! - [`score`]: 실행 기록에서 실행별 지표(`runs.tsv`)와 과제별 반복 평균(`<지표>.<조건>.tsv`, `hapax-eval paired`
 //!   입력)을 낸다. ANSWER 경로가 판정 풀 밖이면 `unjudged.tsv`(`pool --extra` 입력)에 적고 그 지표는 쓰지 않는다.
 //!   계획(과제 × 반복 × 두 조건)이 다 차지 않았거나 조건이 섞였어도 지표 파일을 쓰지 않는다. b-mcp 의 검색 질의는
-//!   `queries.tsv` 와 집계(호출 수·낱말 수·문장형 비율, [`sentence_form`])로 낸다.
+//!   `queries.tsv` 와 집계(호출 수·낱말 수·문장형 비율, [`sentence_form`])로 낸다. 도구 결과 글의 크기(도구별
+//!   바이트)와 b-mcp 검색 결과 안에서 관련 노트가 나온 순위([`search_hit_paths`])도 실행마다 잰다.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -993,6 +994,78 @@ pub struct Transcript {
     pub tool_uses: Vec<(String, String, Value)>,
     /// tool_result 의 tool_use_id → 오류 여부.
     pub tool_results: HashMap<String, bool>,
+    /// tool_result 의 tool_use_id → 도구 이름·결과 글 크기·검색 hit([`ToolOutput`]).
+    pub tool_outputs: HashMap<String, ToolOutput>,
+}
+
+/// 도구 결과 하나.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ToolOutput {
+    /// 결과를 낳은 tool_use 의 도구 이름(그보다 앞서 본 tool_use 가 없으면 빈 글).
+    pub name: String,
+    /// 결과 글(`content`)의 UTF-8 바이트 수([`content_bytes`]). 오류 결과도 센다.
+    pub bytes: usize,
+    /// 검색 도구([`MCP_TOOL`]) 결과의 hit 경로(나온 순서, [`search_hit_paths`]). 검색이 아니거나 오류 결과면 비어 있다.
+    pub hits: Vec<String>,
+}
+
+/// tool_result `content` 의 text 블록 글. 문자열이면 그 글 하나, 블록 목록이면 `{"type":"text"}` 블록마다 하나다
+/// (이미지 등 다른 블록은 넣지 않는다).
+fn content_texts(content: &Value) -> Vec<&str> {
+    match content {
+        Value::String(text) => vec![text.as_str()],
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// tool_result `content` 의 UTF-8 바이트 수: text 블록 글의 합. text 가 아닌 블록은 0 이다.
+pub fn content_bytes(content: &Value) -> usize {
+    content_texts(content).iter().map(|text| text.len()).sum()
+}
+
+/// 검색 결과 글(hapax-cli `Response::to_human`)에서 hit 머리 줄의 경로를 나온 순서대로 뽑는다. 머리 줄은 들여 쓰지
+/// 않은 `{점수:.2}  {경로}[:{시작}-{끝}][  [{헤딩 경로}]][  ⚠ …]` 다. 줄 범위·헤딩·경고를 뗀 경로를 낸다.
+/// 들여 쓴 snippet·explain 줄, 낡은 색인 경고 줄(`⚠ …`), `결과 없음` 은 머리 줄이 아니다.
+pub fn search_hit_paths(text: &str) -> Vec<String> {
+    text.lines().filter_map(hit_header_path).collect()
+}
+
+/// [`search_hit_paths`] 의 한 줄. 머리 줄이 아니면 None.
+fn hit_header_path(line: &str) -> Option<String> {
+    let (score, rest) = line.split_once("  ")?;
+    let numeric = !score.is_empty()
+        && score.contains('.')
+        && score
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-');
+    if !numeric || score.parse::<f64>().is_err() {
+        return None;
+    }
+    // 줄 범위 `:<시작>-<끝>` 뒤는 줄 끝이거나 두 칸 띄운 헤딩·경고다. 그런 첫 자리에서 경로가 끝난다.
+    let digits = |text: &str| -> usize { text.bytes().take_while(u8::is_ascii_digit).count() };
+    let ranged = rest.match_indices(':').find_map(|(at, _)| {
+        let tail = &rest[at + 1..];
+        let start = digits(tail);
+        let tail = tail[start..].strip_prefix('-')?;
+        let end = digits(tail);
+        let after = &tail[end..];
+        (start > 0 && end > 0 && (after.is_empty() || after.starts_with("  "))).then_some(at)
+    });
+    // snippet 이 빈 hit 는 줄 범위가 없다. 그때는 헤딩(`  [`)·경고(`  ⚠`) 앞에서 끝난다.
+    let end = ranged.unwrap_or_else(|| {
+        ["  [", "  ⚠"]
+            .iter()
+            .filter_map(|mark| rest.find(mark))
+            .min()
+            .unwrap_or(rest.len())
+    });
+    let path = &rest[..end];
+    (!path.is_empty()).then(|| path.to_owned())
 }
 
 /// 합성 assistant 메시지의 모델 이름.
@@ -1003,6 +1076,7 @@ pub fn parse_stream(text: &str) -> Transcript {
     let mut transcript = Transcript::default();
     let mut turn_index: HashMap<String, usize> = HashMap::new();
     let mut seen_tools = HashSet::new();
+    let mut tool_names: HashMap<String, String> = HashMap::new();
     for line in text.lines() {
         let Ok(event) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -1033,11 +1107,11 @@ pub fn parse_stream(text: &str) -> Transcript {
                     if block["type"] == "tool_use" {
                         let tool_id = block["id"].as_str().unwrap_or("").to_owned();
                         if seen_tools.insert(tool_id.clone()) {
-                            transcript.tool_uses.push((
-                                tool_id,
-                                block["name"].as_str().unwrap_or("").to_owned(),
-                                block["input"].clone(),
-                            ));
+                            let name = block["name"].as_str().unwrap_or("").to_owned();
+                            tool_names.insert(tool_id.clone(), name.clone());
+                            transcript
+                                .tool_uses
+                                .push((tool_id, name, block["input"].clone()));
                         }
                     }
                 }
@@ -1045,10 +1119,27 @@ pub fn parse_stream(text: &str) -> Transcript {
             Some("user") => {
                 for block in event["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "tool_result" {
-                        transcript.tool_results.insert(
-                            block["tool_use_id"].as_str().unwrap_or("").to_owned(),
-                            block["is_error"].as_bool().unwrap_or(false),
+                        let tool_id = block["tool_use_id"].as_str().unwrap_or("").to_owned();
+                        let is_error = block["is_error"].as_bool().unwrap_or(false);
+                        let name = tool_names.get(&tool_id).cloned().unwrap_or_default();
+                        let content = &block["content"];
+                        let hits = if name == MCP_TOOL && !is_error {
+                            content_texts(content)
+                                .into_iter()
+                                .flat_map(search_hit_paths)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        transcript.tool_outputs.insert(
+                            tool_id.clone(),
+                            ToolOutput {
+                                name,
+                                bytes: content_bytes(content),
+                                hits,
+                            },
                         );
+                        transcript.tool_results.insert(tool_id, is_error);
                     }
                 }
             }
@@ -2450,6 +2541,23 @@ pub struct RunScore {
     pub other_bash: usize,
     /// b-mcp 검색 호출의 입력(나온 순서).
     pub queries: Vec<SearchQuery>,
+    /// 모든 도구 결과 글의 UTF-8 바이트 합([`ToolOutput::bytes`], 오류 결과 포함)과 도구별 몫. 검색은 [`MCP_TOOL`],
+    /// 그 밖(`other`)은 Bash(b-bash 의 `vault-search` 결과도 여기다)·이름 모를 결과 등이다.
+    pub result_bytes: u64,
+    pub search_result_bytes: u64,
+    pub read_result_bytes: u64,
+    pub grep_result_bytes: u64,
+    pub glob_result_bytes: u64,
+    pub other_result_bytes: u64,
+    /// 성공한 b-mcp 검색 결과의 hit 수 합과, 그 가운데 판정이 없는 hit 수(트리 밖 경로 포함).
+    pub search_hits: usize,
+    pub search_unjudged_hits: usize,
+    /// 성공한 b-mcp 검색 결과 모두에서 등급 ≥ 1 노트가 나온 가장 높은(작은) 순위(1부터). 검색이 없거나 관련 hit 가
+    /// 없으면 None. 판정 없는 hit 는 관련 아님으로 센다 — 실제로는 관련일 수 있으니 참값은 이 순위와 같거나 더
+    /// 위(작은 수)다.
+    pub search_rel_rank: Option<usize>,
+    /// 첫 성공한 b-mcp 검색 결과만 본 같은 값.
+    pub first_search_rel_rank: Option<usize>,
     pub wall_secs: f64,
     /// 명목 비용(결과 줄이 없으면 None).
     pub cost_usd: Option<f64>,
@@ -2568,6 +2676,16 @@ pub fn score_run(
     let mut tools_used = BTreeMap::new();
     let (mut search_calls, mut search_failures, mut other_bash) = (0, 0, 0);
     let mut queries = Vec::new();
+    // b-mcp hit: 트리 절대 경로를 떼어 상대 경로로 판정을 찾는다. 트리 밖 경로는 판정 없음이다.
+    let tree_root = tree.trim_end_matches('/');
+    let hit_grade = |hit: &str| {
+        hit.strip_prefix(tree_root)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|relative| grade(&log.qid, relative))
+    };
+    let (mut search_hits, mut search_unjudged_hits) = (0, 0);
+    let mut search_rel_rank: Option<usize> = None;
+    let mut first_search_rel_rank: Option<Option<usize>> = None;
     for (tool_id, name, input) in &transcript.tool_uses {
         *tools_used.entry(name.clone()).or_insert(0) += 1;
         let errored = transcript
@@ -2585,6 +2703,24 @@ pub fn score_run(
             let ok = ran && !errored;
             if ok {
                 search_calls += 1;
+                let hits = transcript
+                    .tool_outputs
+                    .get(tool_id)
+                    .map_or(&[][..], |output| output.hits.as_slice());
+                let mut call_rank = None;
+                for (index, hit) in hits.iter().enumerate() {
+                    match hit_grade(hit) {
+                        None => search_unjudged_hits += 1,
+                        Some(g) if g >= 1 && call_rank.is_none() => call_rank = Some(index + 1),
+                        Some(_) => {}
+                    }
+                }
+                search_hits += hits.len();
+                first_search_rel_rank.get_or_insert(call_rank);
+                search_rel_rank = match (search_rel_rank, call_rank) {
+                    (Some(best), Some(rank)) => Some(best.min(rank)),
+                    (best, rank) => best.or(rank),
+                };
             } else {
                 search_failures += 1;
             }
@@ -2614,6 +2750,18 @@ pub fn score_run(
         if ran {
             other_bash += segments.len() - searches;
         }
+    }
+    // 도구별 결과 바이트: 검색·Read·Grep·Glob·그 밖.
+    let mut bytes = [0u64; 5];
+    for output in transcript.tool_outputs.values() {
+        let slot = match output.name.as_str() {
+            MCP_TOOL => 0,
+            "Read" => 1,
+            "Grep" => 2,
+            "Glob" => 3,
+            _ => 4,
+        };
+        bytes[slot] += output.bytes as u64;
     }
     RunScore {
         id: log.id.clone(),
@@ -2653,6 +2801,16 @@ pub fn score_run(
         search_failures,
         other_bash,
         queries,
+        result_bytes: bytes.iter().sum(),
+        search_result_bytes: bytes[0],
+        read_result_bytes: bytes[1],
+        grep_result_bytes: bytes[2],
+        glob_result_bytes: bytes[3],
+        other_result_bytes: bytes[4],
+        search_hits,
+        search_unjudged_hits,
+        search_rel_rank,
+        first_search_rel_rank: first_search_rel_rank.flatten(),
         wall_secs: log.wall_secs,
         cost_usd,
         init_profile: transcript
@@ -2711,7 +2869,7 @@ pub struct ArmSummary {
     /// 실패 시도의 원인 갈래별 수([`failure_kind`], 끊긴 시도 포함).
     pub failed_by_kind: BTreeMap<String, usize>,
     /// 지표별 실행 평균(값이 없는 실행 제외). 지표 파일을 쓴 채점에서, 쓴 지표만 낸다 — 판정이 덜 됐거나 계획이 덜 찬
-    /// 채점의 평균이 결과처럼 읽히지 않게.
+    /// 채점의 평균이 결과처럼 읽히지 않게. 지표 파일이 없는 [`MEAN_ONLY`](`search_hits`)도 같은 때에 낸다.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub means: BTreeMap<String, f64>,
     /// 검색 도구를 한 번이라도 성공한 실행 비율.
@@ -2902,7 +3060,7 @@ pub struct ScoreSummary {
 /// 지표 이름과 실행에서 값을 꺼내는 법(None = 아직 모름).
 type Metric = (&'static str, fn(&RunScore) -> Option<f64>);
 
-const METRICS: [Metric; 11] = [
+const METRICS: [Metric; 13] = [
     ("reach", |s| s.reach),
     ("any", |s| s.any),
     ("top2", |s| s.top2),
@@ -2914,7 +3072,14 @@ const METRICS: [Metric; 11] = [
     ("turns", |s| Some(s.turns as f64)),
     ("wall_secs", |s| Some(s.wall_secs)),
     ("cost_usd", |s| s.cost_usd),
+    ("result_bytes", |s| Some(s.result_bytes as f64)),
+    ("search_result_bytes", |s| {
+        Some(s.search_result_bytes as f64)
+    }),
 ];
+
+/// 지표 파일은 쓰지 않고 요약의 조건별 평균(`means`)에만 내는 값.
+const MEAN_ONLY: [Metric; 1] = [("search_hits", |s| Some(s.search_hits as f64))];
 
 /// 지표 파일이 아닌 덧붙인 출력의 이름 머리(`<머리>.<조건>.tsv`). 지난 채점의 것을 지울 때 함께 지운다.
 const EXTRA_OUTPUTS: [&str; 2] = ["search_used", "input_tokens_net"];
@@ -3118,17 +3283,19 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
         }
     }
 
-    // 새 칸(`line_suffix`·`first_grade_source`·`init_core`)은 끝에 붙인다(앞 칸의 자리는 그대로).
+    // 새 칸(`line_suffix`·`first_grade_source`·`init_core`, 도구 결과 크기·검색 hit 칸)은 끝에 붙인다(앞 칸의
+    // 자리는 그대로).
     let mut table = String::from(
-        "id\tqid\trep\ttools\ttimed_out\tresult_before_timeout\tanswered\tanswer_format\tgrades\tmissing\treach\tany\ttop2\tinput_tokens\toutput_tokens\tthinking_tokens\tfirst_context\tlast_context\tturn_input_tokens\tturns\ttool_calls\ttools_used\ttool_errors\tpermission_denials\tsearch_calls\tsearch_failures\tother_bash\twall_secs\tcost_usd\tinit_profile\tline_suffix\tfirst_grade_source\tinit_core\n",
+        "id\tqid\trep\ttools\ttimed_out\tresult_before_timeout\tanswered\tanswer_format\tgrades\tmissing\treach\tany\ttop2\tinput_tokens\toutput_tokens\tthinking_tokens\tfirst_context\tlast_context\tturn_input_tokens\tturns\ttool_calls\ttools_used\ttool_errors\tpermission_denials\tsearch_calls\tsearch_failures\tother_bash\twall_secs\tcost_usd\tinit_profile\tline_suffix\tfirst_grade_source\tinit_core\tresult_bytes\tsearch_result_bytes\tread_result_bytes\tgrep_result_bytes\tglob_result_bytes\tother_result_bytes\tsearch_hits\tsearch_unjudged_hits\tsearch_rel_rank\tfirst_search_rel_rank\n",
     );
+    let rank = |r: Option<usize>| r.map_or(String::new(), |r| r.to_string());
     let opt = |v: Option<f64>| v.map_or("?".to_owned(), |v| v.to_string());
     let opt_u = |v: Option<u64>| v.map_or("?".to_owned(), |v| v.to_string());
     let mut missing_text = String::new();
     let mut queries_text = String::new();
     let flat = |text: &str| text.replace(['\t', '\n', '\r'], " ");
     for (s, transcript) in &scores {
-        writeln!(
+        write!(
             table,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             s.id,
@@ -3172,6 +3339,20 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             s.line_suffix,
             s.first_grade_source,
             s.init_core
+        )?;
+        writeln!(
+            table,
+            "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            s.result_bytes,
+            s.search_result_bytes,
+            s.read_result_bytes,
+            s.grep_result_bytes,
+            s.glob_result_bytes,
+            s.other_result_bytes,
+            s.search_hits,
+            s.search_unjudged_hits,
+            rank(s.search_rel_rank),
+            rank(s.first_search_rel_rank)
         )?;
         // 답이 없거나 트리에 없는 경로는 원문을 남겨 형식 탓인지 눈으로 볼 수 있게 한다(비공개 출력).
         if !s.answered {
@@ -3414,7 +3595,7 @@ pub fn score(options: &ScoreOptions<'_>) -> Result<ScoreSummary> {
             plugin_sets: BTreeMap::new(),
         };
         if metrics_written {
-            for (metric, value) in METRICS {
+            for (metric, value) in METRICS.into_iter().chain(MEAN_ONLY) {
                 if skipped_metrics.contains_key(metric) {
                     continue;
                 }
@@ -4301,6 +4482,18 @@ echo "$result"
     }
 
     fn write_run(dir: &Path, id: &str, tools: Tools, answer: &str, tree: &str) {
+        write_run_with(dir, id, tools, answer, tree, &[]);
+    }
+
+    /// [`write_run`] 에 도구 호출·결과 줄(`events`)을 첫 턴과 결과 줄 사이에 넣는다.
+    fn write_run_with(
+        dir: &Path,
+        id: &str,
+        tools: Tools,
+        answer: &str,
+        tree: &str,
+        events: &[serde_json::Value],
+    ) {
         let mut log = log(id, tools);
         log.rep = id.split(".r").nth(1).unwrap()[..1].parse().unwrap();
         log.tree = tree.to_owned();
@@ -4337,7 +4530,10 @@ echo "$result"
         };
         fs::write(
             dir.join(format!("{id}.stream.jsonl")),
-            format!("{init}\n{turn}\n{result}"),
+            format!(
+                "{init}\n{turn}\n{}{result}",
+                events.iter().map(|e| format!("{e}\n")).collect::<String>()
+            ),
         )
         .unwrap();
     }
@@ -4427,7 +4623,7 @@ echo "$result"
                 .lines()
                 .next()
                 .unwrap()
-                .ends_with("\tline_suffix\tfirst_grade_source\tinit_core")
+                .contains("\tline_suffix\tfirst_grade_source\tinit_core\tresult_bytes\t")
         );
         // 도구·MCP 서버 칸 말고는 같은 init 이다(구성 지문은 조건마다 다르고, 그 두 칸을 뺀 지문은 같다).
         assert!(summary.init_core_shared);
@@ -5256,5 +5452,384 @@ echo "$result"
             r#"{"type":"assistant","message":{"id":"s1","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"API Error"}]}}"#
         ));
         assert_eq!((synthetic.turns.len(), synthetic.synthetic), (3, 1));
+    }
+
+    /// 시험용 hit: (절대 경로, 줄 범위, 헤딩 경로).
+    type FakeHit<'a> = (&'a str, Option<[usize; 2]>, &'a [&'a str]);
+
+    /// b-mcp 검색 결과 글: hapax-cli 의 사람용 출력(`Response::to_human`, MCP 서버가 내는 글)을 그대로 만든다.
+    /// 줄 범위가 없으면 snippet 이 빈 hit 다. 둘째 hit 는 낡은 파일 표시가 붙고, hit 마다 explain 줄이 있다.
+    /// `stale_index` 면 맨 위에 낡은 색인 경고 줄이 붙는다.
+    fn search_output(hits: &[FakeHit<'_>], stale_index: bool) -> String {
+        use hapax_cli::output::Response;
+        use hapax_cli::query::{ExplainTerm, HitOut};
+        let hits = hits
+            .iter()
+            .enumerate()
+            .map(|(i, (path, lines, heading))| HitOut {
+                id: format!("n{i:016x}"),
+                path: (*path).to_owned(),
+                heading_path: heading.iter().map(|h| (*h).to_owned()).collect(),
+                byte_range: lines.map(|_| [0, 1]),
+                line_range: *lines,
+                score: 10.0 / (i + 1) as f64,
+                snippet: if lines.is_some() {
+                    "첫 줄\n  둘째 줄 12.00  /가짜/머리.md:1-2".into()
+                } else {
+                    String::new()
+                },
+                stale: i == 1,
+                explain: Some(vec![ExplainTerm {
+                    term: "w".into(),
+                    count: 1,
+                    df: 1,
+                    idf: 1.0,
+                    tf: 1,
+                    contribution: 1.0,
+                }]),
+            })
+            .collect();
+        Response {
+            corpus: "ab".into(),
+            snapshot: "0123456789abcdef".into(),
+            arm: "m-mixed",
+            k1: 0.9,
+            b: 0.4,
+            query: "q".into(),
+            refreshed: false,
+            refresh_kind: None,
+            index_stale: stale_index.then_some(hapax_cli::store::StaleReport {
+                added: 1,
+                changed: 0,
+                removed: 0,
+                skipped: false,
+            }),
+            took_ms: 1.0,
+            truncated: false,
+            explain_dropped: false,
+            filtered: 0,
+            hits,
+        }
+        .to_human()
+    }
+
+    #[test]
+    fn search_hit_headers_give_paths_in_order() {
+        let text = search_output(
+            &[
+                // 헤딩 있음, 헤딩 안에 줄 범위 꼴.
+                ("/t/tree/a.md", Some([3, 9]), &["H1", "절 1:2-3"]),
+                // 헤딩 없음, 경로에 `: ` 와 공백, 낡은 파일 표시.
+                ("/t/tree/회의 노트: 2026.md", Some([1, 2]), &[]),
+                // snippet 이 빈 hit(줄 범위 없음) + 헤딩.
+                ("/t/tree/빈 snippet.md", None, &["머리 1:2-3"]),
+                // 줄 범위 없이 `:숫자` 로 끝나는 경로.
+                ("/t/tree/d/b.md:12", None, &[]),
+            ],
+            true,
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with('⚠'), "{text}");
+        assert_eq!(lines[1], "10.00  /t/tree/a.md:3-9  [H1 › 절 1:2-3]");
+        assert!(
+            lines.contains(&"5.00  /t/tree/회의 노트: 2026.md:1-2  ⚠ 색인 뒤 바뀌었거나 없는 파일"),
+            "{text}"
+        );
+        assert_eq!(
+            search_hit_paths(&text),
+            [
+                "/t/tree/a.md",
+                "/t/tree/회의 노트: 2026.md",
+                "/t/tree/빈 snippet.md",
+                "/t/tree/d/b.md:12"
+            ]
+        );
+        assert!(search_hit_paths(&search_output(&[], false)).is_empty());
+        assert!(search_hit_paths("결과 없음\n").is_empty());
+        assert!(search_hit_paths("검색 실패: 빈 질의다").is_empty());
+        assert!(search_hit_paths("x.5  /a.md:1-2\n12  /a.md:1-2\n").is_empty());
+    }
+
+    #[test]
+    fn tool_result_content_bytes() {
+        assert_eq!(content_bytes(&serde_json::json!("가나다")), 9);
+        assert_eq!(
+            content_bytes(&serde_json::json!([
+                {"type": "text", "text": "ab"},
+                {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+                {"type": "text", "text": "c"},
+            ])),
+            3
+        );
+        assert_eq!(content_bytes(&Value::Null), 0);
+        assert_eq!(content_bytes(&serde_json::json!([])), 0);
+    }
+
+    /// 도구 호출(`calls`: id·이름·입력)과 결과(`results`: id·오류·content)를 담은 stream.
+    fn tool_stream(calls: &[(&str, &str, Value)], results: &[(&str, bool, Value)]) -> String {
+        let uses: Vec<Value> = calls
+            .iter()
+            .map(|(id, name, input)| {
+                serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": input})
+            })
+            .collect();
+        let tool_results: Vec<Value> = results
+            .iter()
+            .map(|(id, error, content)| {
+                serde_json::json!({"type": "tool_result", "tool_use_id": id, "is_error": error, "content": content})
+            })
+            .collect();
+        [
+            serde_json::json!({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 1}, "content": uses}}),
+            serde_json::json!({"type": "user", "message": {"content": tool_results}}),
+            serde_json::json!({"type": "result", "is_error": false, "result": "ANSWER: a.md", "permission_denials": [], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+
+    #[test]
+    fn result_bytes_and_search_hit_ranks() {
+        let first = search_output(
+            &[
+                ("/t/tree/u.md", Some([1, 1]), &[]),    // 판정 없음
+                ("/t/tree/z.md", Some([1, 1]), &["H"]), // 0
+                ("/t/tree/r.md", Some([2, 4]), &[]),    // 1 → 이 검색의 관련 순위 3
+                ("/t/tree2/r.md", Some([1, 1]), &[]), // 트리 밖(판정 있는 상대 경로라도) → 판정 없음
+                ("/t/tree/r2.md", None, &[]),         // 2
+            ],
+            false,
+        );
+        let second = search_output(&[("/t/tree/r2.md", Some([5, 6]), &["H"])], false);
+        let failed = "검색 실패: 빈 질의다";
+        let search = |q: &str| serde_json::json!({"query": q});
+        let text = tool_stream(
+            &[
+                ("t0", MCP_TOOL, search("")),
+                (
+                    "t1",
+                    "Read",
+                    serde_json::json!({"file_path": "/t/tree/r.md"}),
+                ),
+                ("t2", "Grep", serde_json::json!({"pattern": "x"})),
+                ("t3", "Glob", serde_json::json!({"pattern": "*.md"})),
+                ("t4", MCP_TOOL, search("첫")),
+                ("t5", "Bash", serde_json::json!({"command": "ls"})),
+                ("t6", MCP_TOOL, search("둘째")),
+            ],
+            &[
+                (
+                    "t0",
+                    true,
+                    serde_json::json!([{"type": "text", "text": failed}]),
+                ),
+                ("t1", false, serde_json::json!("가나다")),
+                (
+                    "t2",
+                    false,
+                    serde_json::json!([{"type": "text", "text": "ab"}, {"type": "image", "source": {}}]),
+                ),
+                ("t3", true, serde_json::json!("없다")),
+                (
+                    "t4",
+                    false,
+                    serde_json::json!([{"type": "text", "text": first}]),
+                ),
+                ("t5", false, serde_json::json!("x")),
+                (
+                    "t6",
+                    false,
+                    serde_json::json!([{"type": "text", "text": second}]),
+                ),
+                // tool_use 가 없는 결과: 이름을 모르므로 그 밖으로 센다.
+                ("t9", false, serde_json::json!("yz")),
+            ],
+        );
+        let transcript = parse_stream(&text);
+        assert_eq!(transcript.tool_outputs["t1"].name, "Read");
+        assert_eq!(transcript.tool_outputs["t9"].name, "");
+        // 오류 결과는 바이트에 넣고 hit 는 뽑지 않는다.
+        assert_eq!(transcript.tool_outputs["t0"].bytes, failed.len());
+        assert!(transcript.tool_outputs["t0"].hits.is_empty());
+        assert_eq!(transcript.tool_outputs["t4"].hits.len(), 5);
+        let grades = BTreeMap::from([
+            ("u.md", None),
+            ("z.md", Some(0)),
+            ("r.md", Some(1)),
+            ("r2.md", Some(2)),
+        ]);
+        let grade = |qid: &str, path: &str| {
+            assert_eq!(qid, "p1");
+            grades.get(path).copied().flatten()
+        };
+        let files = TreeFiles::new(vec!["r.md".to_owned()]);
+        let b = log("p1.r1.b-mcp", Tools::BMcp);
+        let s = score_run(&b, &transcript, "/t/tree", &files, &grade);
+        let search_bytes = (failed.len() + first.len() + second.len()) as u64;
+        assert_eq!(
+            (
+                s.search_result_bytes,
+                s.read_result_bytes,
+                s.grep_result_bytes,
+                s.glob_result_bytes,
+                s.other_result_bytes
+            ),
+            (search_bytes, 9, 2, 6, 3)
+        );
+        assert_eq!(s.result_bytes, search_bytes + 9 + 2 + 6 + 3);
+        assert_eq!((s.search_calls, s.search_failures), (2, 1));
+        // 실패한 첫 호출은 건너뛰고, 첫 성공 검색(t4)은 3위, 모든 검색에서는 둘째 검색의 1위.
+        assert_eq!((s.search_hits, s.search_unjudged_hits), (6, 2));
+        assert_eq!(
+            (s.search_rel_rank, s.first_search_rel_rank),
+            (Some(1), Some(3))
+        );
+        // 트리 뿌리 끝의 `/` 는 같은 뿌리다.
+        let slash = score_run(&b, &transcript, "/t/tree/", &files, &grade);
+        assert_eq!(
+            (slash.search_rel_rank, slash.search_unjudged_hits),
+            (Some(1), 2)
+        );
+        // 관련 hit 가 없으면 빈칸. 트리 밖 경로는 판정 함수와 상관없이 판정 없음이다.
+        let none = score_run(&b, &transcript, "/t/tree", &files, &|_, _| Some(0));
+        assert_eq!(
+            (none.search_rel_rank, none.first_search_rel_rank),
+            (None, None)
+        );
+        assert_eq!((none.search_hits, none.search_unjudged_hits), (6, 1));
+        // 검색이 없는 실행은 빈칸이고 검색 바이트는 0 이다.
+        let plain = parse_stream(&tool_stream(
+            &[("t1", "Read", serde_json::json!({"file_path": "a.md"}))],
+            &[("t1", false, serde_json::json!("x\n"))],
+        ));
+        let a = score_run(&log("p1.r1.a", Tools::A), &plain, "/t/tree", &files, &grade);
+        assert_eq!(
+            (
+                a.result_bytes,
+                a.search_result_bytes,
+                a.search_hits,
+                a.search_rel_rank,
+                a.first_search_rel_rank
+            ),
+            (2, 0, 0, None, None)
+        );
+    }
+
+    /// `score` 가 runs.tsv 끝에 도구 결과 크기·검색 hit 칸을 붙이고(앞 칸은 그대로), 결과 바이트 지표 파일과 평균을
+    /// 낸다.
+    #[test]
+    fn score_writes_result_size_columns() {
+        let dir = std::env::temp_dir().join(format!("hapax-ab-result-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (tree, runs, out) = (dir.join("tree"), dir.join("runs"), dir.join("score"));
+        fs::create_dir_all(&tree).unwrap();
+        fs::create_dir_all(&runs).unwrap();
+        for name in ["a.md", "b.md"] {
+            fs::write(tree.join(name), "x\n").unwrap();
+        }
+        let (fp, _, _) = notes::tree_fingerprint(&tree).unwrap();
+        let qrels = dir.join("all.qrels");
+        fs::write(
+            &qrels,
+            format!(
+                "p1 0 {} 2\np1 0 {} 0\n",
+                notes::docid("a.md"),
+                notes::docid("b.md")
+            ),
+        )
+        .unwrap();
+        let root = tree.to_str().unwrap();
+        let hits = search_output(
+            &[
+                (&format!("{root}/b.md"), Some([1, 1]), &[]),
+                (&format!("{root}/a.md"), Some([1, 2]), &["H"]),
+                (&format!("{root}/zz.md"), Some([1, 1]), &[]),
+            ],
+            false,
+        );
+        let read = |id: &str| {
+            [
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": "a.md"}}]}}),
+                serde_json::json!({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": id, "content": "x\n"}]}}),
+            ]
+        };
+        write_run_with(&runs, "p1.r1.a", Tools::A, "a.md", &fp, &read("r1"));
+        let mut events = vec![
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "s1", "name": MCP_TOOL, "input": {"query": "노트"}}]}}),
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "s1", "content": [{"type": "text", "text": hits}]}]}}),
+        ];
+        events.extend(read("r2"));
+        write_run_with(&runs, "p1.r1.b-mcp", Tools::BMcp, "a.md", &fp, &events);
+        let tasks = vec!["p1".to_owned()];
+        let summary = score(&ScoreOptions {
+            runs: &runs,
+            qrels: std::slice::from_ref(&qrels),
+            tree: &tree,
+            tree_fingerprint: &fp,
+            tasks: &tasks,
+            reps: 1,
+            arms: [Tools::A, Tools::BMcp],
+            allow_partial: false,
+            out: &out,
+        })
+        .unwrap();
+        assert!(summary.metrics_written);
+        let read_out = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+        let table = read_out("runs.tsv");
+        let rows: Vec<Vec<&str>> = table.lines().map(|l| l.split('\t').collect()).collect();
+        let old = "id\tqid\trep\ttools\ttimed_out\tresult_before_timeout\tanswered\tanswer_format\tgrades\tmissing\treach\tany\ttop2\tinput_tokens\toutput_tokens\tthinking_tokens\tfirst_context\tlast_context\tturn_input_tokens\tturns\ttool_calls\ttools_used\ttool_errors\tpermission_denials\tsearch_calls\tsearch_failures\tother_bash\twall_secs\tcost_usd\tinit_profile\tline_suffix\tfirst_grade_source\tinit_core";
+        let header = table.lines().next().unwrap();
+        assert_eq!(
+            header.strip_prefix(old),
+            Some(
+                "\tresult_bytes\tsearch_result_bytes\tread_result_bytes\tgrep_result_bytes\tglob_result_bytes\tother_result_bytes\tsearch_hits\tsearch_unjudged_hits\tsearch_rel_rank\tfirst_search_rel_rank"
+            )
+        );
+        assert!(rows.iter().all(|row| row.len() == 43), "{table}");
+        let new = |id: &str| -> Vec<&str> {
+            rows.iter().find(|row| row[0] == id).unwrap()[33..].to_vec()
+        };
+        let total = (hits.len() + 2).to_string();
+        let search = hits.len().to_string();
+        assert_eq!(
+            new("p1.r1.a"),
+            ["2", "0", "2", "0", "0", "0", "0", "0", "", ""]
+        );
+        assert_eq!(
+            new("p1.r1.b-mcp"),
+            [
+                total.as_str(),
+                search.as_str(),
+                "2",
+                "0",
+                "0",
+                "0",
+                "3",
+                "1",
+                "2",
+                "2"
+            ]
+        );
+        assert_eq!(read_out("result_bytes.a.tsv"), "p1\t2\n");
+        assert_eq!(read_out("result_bytes.b-mcp.tsv"), format!("p1\t{total}\n"));
+        assert_eq!(read_out("search_result_bytes.a.tsv"), "p1\t0\n");
+        assert_eq!(
+            read_out("search_result_bytes.b-mcp.tsv"),
+            format!("p1\t{search}\n")
+        );
+        let means = |arm: &str| &summary.arms[arm].means;
+        assert_eq!(means("a")["search_hits"], 0.0);
+        assert_eq!(means("b-mcp")["search_hits"], 3.0);
+        assert_eq!(means("b-mcp")["search_result_bytes"], hits.len() as f64);
+        assert_eq!(means("a")["result_bytes"], 2.0);
+        // search_hits 는 지표 파일을 쓰지 않는다.
+        assert!(!out.join("search_hits.a.tsv").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
