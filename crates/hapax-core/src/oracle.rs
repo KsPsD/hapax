@@ -1,22 +1,23 @@
 //! oracle: 압축·사전 없이, 분석된 토큰 열에서 바로 세어 모든 문서를 채점하는 느리지만 뻔한 구현.
 //!
 //! 문서마다 토큰을 세어 (단어 번호, tf) 표를 만들고, df 는 그 표에 단어가 있는 문서 수로, dl 은 토큰 수로 센다.
-//! 질의마다 모든 문서를 차례로 돌며 질의 단어(처음 나온 순서)마다 tf 를 찾아 [`Bm25`] 로 더한다. 점수가 0 보다 큰
+//! 질의마다 모든 문서를 차례로 돌며 질의 단어(처음 나온 순서)마다 tf 를 찾아 [`Scorer`] 로 더한다. 점수가 0 보다 큰
 //! 문서를 순위 순서로 정렬해 앞 k 개를 낸다. 엔진([`crate::search`])과 같은 점수 함수·같은 합산 순서를 쓰므로
 //! 둘의 결과는 (docid, 점수 비트)까지 같아야 한다. 엔진이 따로 하는 일 — VByte·간격 부호화, fst 사전, 파일 배치,
 //! 문서 길이 표, TAAT 누적, 힙 선택 — 은 여기 하나도 없다.
 //!
-//! 공유: 분석([`crate::analysis`]), [`Bm25`], [`group_terms`], [`rank_cmp`]. 이 넷이 틀리면 대조로는 잡히지 않는다.
-//! 그래서 `group_terms`·`rank_cmp` 는 기대값을 박아 둔 단위 시험([`crate::search`])으로 고정했고, 분석은
-//! `hapax-bench` 의 tantivy·베이스라인 토큰 열 대조 시험이, `Bm25` 는 tantivy 길이 실험(MIRACL 네 지표 일치)이
-//! 따로 확인한다.
+//! 공유: 분석([`crate::analysis`]), [`Scorer`](그 안의 [`Bm25`]·[`Bm25Plus`](crate::search::Bm25Plus)),
+//! [`group_terms`], [`rank_cmp`]. 이것들이 틀리면 대조로는 잡히지 않는다. 그래서 `group_terms`·`rank_cmp` 는
+//! 기대값을 박아 둔 단위 시험([`crate::search`])으로 고정했고, 분석은 `hapax-bench` 의 tantivy·베이스라인 토큰 열
+//! 대조 시험이, `Bm25` 는 tantivy 길이 실험(MIRACL 네 지표 일치)이, BM25+ 는 손으로 센 고정값 시험
+//! (`tests/scorer.rs`)이 따로 확인한다.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, bail};
 
 use crate::analysis::Token;
-use crate::search::{Bm25, Hit, group_terms, rank_cmp};
+use crate::search::{Bm25, Hit, Scorer, group_terms, rank_cmp};
 
 /// 토큰 열에서 센 말뭉치 통계.
 pub struct Oracle {
@@ -96,8 +97,15 @@ impl Oracle {
         self.vocab.get(term).map_or(0, |&id| self.df[id as usize])
     }
 
-    /// 모든 문서를 채점해 상위 `k` 개를 낸다. `keep` 으로 거른 oracle 에 걸러진 단어를 물으면 오류다.
-    pub fn search(&self, terms: &[String], params: Bm25, k: usize) -> Result<Vec<Hit>> {
+    /// 모든 문서를 `scorer`([`Scorer`] 나 [`Bm25`]·`Bm25Plus`)로 채점해 상위 `k` 개를 낸다. `keep` 으로 거른
+    /// oracle 에 걸러진 단어를 물으면 오류다.
+    pub fn search(
+        &self,
+        terms: &[String],
+        scorer: impl Into<Scorer>,
+        k: usize,
+    ) -> Result<Vec<Hit>> {
+        let scorer = scorer.into();
         let n = self.num_docs();
         let avgdl = if n == 0 {
             0.0
@@ -122,8 +130,8 @@ impl Oracle {
                 let Some(id) = id else { continue };
                 if let Ok(i) = entries.binary_search_by_key(&id, |e| e.0) {
                     let weight = Bm25::weight(count, n, self.df[id as usize]);
-                    let norm = params.norm(self.doc_lens[doc as usize], avgdl);
-                    score += params.term_score(weight, entries[i].1, norm);
+                    let norm = scorer.norm(self.doc_lens[doc as usize], avgdl);
+                    score += scorer.term_score(weight, entries[i].1, norm);
                     matched = true;
                 }
             }

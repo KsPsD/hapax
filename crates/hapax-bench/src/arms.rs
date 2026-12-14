@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hapax_core::analysis::{Analyzer, Arm, hex};
 use hapax_core::fusion;
 use hapax_core::index::{self, Index};
-use hapax_core::search::{Bm25, Searcher};
+use hapax_core::search::{Bm25, Scorer, Searcher};
 use hapax_eval::trec::{Qrels, Run};
 use hapax_eval::{Evaluation, Metric};
 use serde_json::{Value, json};
@@ -424,9 +424,9 @@ pub fn notes_core_index(base: &Path, arm: Arm, threads: usize) -> Result<Value> 
 }
 
 /// hapax 엔진 run 의 조건. `pool` 은 `condition.corpus` 가 지금 사본(`notes:<sha256>`)인지 본다.
-fn engine_condition(arm: Arm, analysis: &[u8; 32], k1: f64, b: f64, snapshot: &str) -> Condition {
+fn engine_condition(arm: Arm, scorer: Scorer, analysis: &[u8; 32], snapshot: &str) -> Condition {
     Condition {
-        variant: format!("core-{}-k1_{k1}-b_{b}", arm.name()),
+        variant: crate::engine::variant(arm, scorer),
         analyzer: hex(analysis),
         corpus: format!("notes:{snapshot}"),
     }
@@ -436,6 +436,8 @@ pub struct NotesSearchArgs<'a> {
     pub arm: Arm,
     pub k1: f64,
     pub b: f64,
+    /// BM25+ 의 δ(없으면 BM25)
+    pub delta: Option<f64>,
     pub topics: &'a Path,
     pub k: usize,
     pub out: &'a Path,
@@ -445,6 +447,8 @@ pub struct NotesSearchArgs<'a> {
 /// 색인이 지금 분석기·지금 사본에서 나온 것이 아니면 멈춘다.
 pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Value> {
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
+    // 매개변수는 사본·색인을 읽기 전에 본다(잘못된 값이면 곧바로 멈춘다).
+    let scorer = crate::engine::scorer(args.k1, args.b, args.delta)?;
     let snapshot = notes::fingerprint(&base.join(notes::SNAPSHOT_FILE))?;
     let analyzer = Analyzer::new(args.arm)?;
     let analysis = analyzer.fingerprint()?;
@@ -464,7 +468,7 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
     );
     let topics_sha256 = sha256_file(args.topics)?;
     let topics = crate::pool::read_unique_pairs(args.topics)?;
-    let mut searcher = Searcher::new(&index, Bm25::new(args.k1, args.b)?);
+    let mut searcher = Searcher::new(&index, scorer);
     let mut results: Vec<(String, Hits)> = Vec::with_capacity(topics.len());
     let mut empty = 0usize;
     for (qid, query) in &topics {
@@ -477,10 +481,10 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
             .collect::<Result<Hits>>()?;
         results.push((qid.clone(), hits));
     }
-    let condition = engine_condition(args.arm, &analysis, args.k1, args.b, &snapshot);
+    let condition = engine_condition(args.arm, scorer, &analysis, &snapshot);
     crate::write_run(args.out, &engine_tag(&condition.variant), &results)?;
     let run_sha256 = sha256_file(args.out)?;
-    let cond = json!({
+    let mut cond = json!({
         "condition": condition,
         "k": args.k,
         "engine": ENGINE,
@@ -491,11 +495,12 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
         "topics_sha256": topics_sha256,
         "queries": topics.len(),
     });
+    crate::engine::add_scorer(&mut cond, scorer);
     fs::write(
         crate::run_condition_path(args.out),
         serde_json::to_string_pretty(&cond)?,
     )?;
-    Ok(json!({
+    let mut report = json!({
         "arm": args.arm.name(),
         "k1": args.k1,
         "b": args.b,
@@ -503,7 +508,9 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
         "empty_queries": empty,
         "snapshot": snapshot,
         "run_sha256": run_sha256,
-    }))
+    });
+    crate::engine::add_scorer(&mut report, scorer);
+    Ok(report)
 }
 
 /// `notes-core-search` 가 조건 파일의 `engine` 에 적는 값.
@@ -884,6 +891,7 @@ mod tests {
                     arm,
                     k1: 0.9,
                     b: 0.4,
+                    delta: None,
                     topics: &topics,
                     k: 100,
                     out: &out,
@@ -993,6 +1001,7 @@ mod tests {
                 arm: Arm::G,
                 k1: 0.9,
                 b: 0.4,
+                delta: None,
                 topics: &topics,
                 k: 10,
                 out: &shallow,
@@ -1012,6 +1021,7 @@ mod tests {
                 arm: Arm::M,
                 k1: 0.9,
                 b: 0.4,
+                delta: None,
                 topics: &topics2,
                 k: 100,
                 out: &m2,
@@ -1054,6 +1064,7 @@ mod tests {
                 arm: Arm::G,
                 k1: 0.9,
                 b: 0.4,
+                delta: None,
                 topics: &edited,
                 k: 100,
                 out: &g_edited,
@@ -1076,6 +1087,7 @@ mod tests {
                 arm: Arm::M,
                 k1: 0.9,
                 b: 0.4,
+                delta: None,
                 topics: &edited,
                 k: 100,
                 out: &m_edited,
@@ -1111,6 +1123,7 @@ mod tests {
                 arm: Arm::G,
                 k1: 1.2,
                 b: 0.75,
+                delta: None,
                 topics: &topics,
                 k: 100,
                 out: &outs[0],
@@ -1146,6 +1159,7 @@ mod tests {
                 arm: Arm::G,
                 k1: 0.9,
                 b: 0.4,
+                delta: None,
                 topics: &topics,
                 k: 10,
                 out: &tmp.join("runs/stale.run"),
@@ -1155,6 +1169,147 @@ mod tests {
         assert!(format!("{error:#}").contains("다른 사본"), "{error:#}");
         let error = fuse(&outs, 100, false, &tmp.join("runs/stale-rrf.run")).unwrap_err();
         assert!(format!("{error:#}").contains("다른 사본"), "{error:#}");
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// `--delta`: 주면 run 이름·tag·조건 파일에 δ 가 들어가고, 빼면 조건 파일의 칸이 그 전과 같다.
+    #[test]
+    fn notes_core_search_records_delta_only_when_given() {
+        let tmp = std::env::temp_dir().join(format!("hapax-arms-delta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("notes");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("검색.md"),
+            "# 검색 엔진\nBM25 로 노트를 찾는다.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("긴.md"),
+            format!("# 긴 글\n{}검색\n", "낱말 ".repeat(200)),
+        )
+        .unwrap();
+        let config =
+            CorpusConfig::from_json(&json!({ "name": "synthetic", "root": root }).to_string())
+                .unwrap();
+        let base = crate::notes_dir(&tmp.join("cache"), &config);
+        notes::write_snapshot(&base, &notes::read(&config).unwrap()).unwrap();
+        let topics = tmp.join("topics.tsv");
+        fs::write(&topics, "q1\t검색 엔진\nq2\t낱말\n").unwrap();
+        notes_core_index(&base, Arm::M, 1).unwrap();
+        let search = |delta: Option<f64>, out: &Path| {
+            notes_core_search(
+                &base,
+                &NotesSearchArgs {
+                    arm: Arm::M,
+                    k1: 0.9,
+                    b: 0.4,
+                    delta,
+                    topics: &topics,
+                    k: 100,
+                    out,
+                },
+            )
+        };
+        let keys = |cond: &Value| -> Vec<String> {
+            let mut keys: Vec<String> = cond.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+
+        let bm25 = tmp.join("runs/bm25.run");
+        let report = search(None, &bm25).unwrap();
+        assert!(report.get("delta").is_none() && report.get("scorer").is_none());
+        let cond = read_condition(&bm25).unwrap();
+        assert_eq!(
+            keys(&cond),
+            [
+                "arm",
+                "b",
+                "condition",
+                "engine",
+                "k",
+                "k1",
+                "queries",
+                "run_sha256",
+                "topics_sha256"
+            ]
+        );
+        assert_eq!(cond["condition"]["variant"], "core-m-k1_0.9-b_0.4");
+        assert!(
+            fs::read_to_string(&bm25)
+                .unwrap()
+                .lines()
+                .all(|line| line.ends_with(" hapax-core-m-k1_0.9-b_0.4"))
+        );
+
+        let plus = tmp.join("runs/plus.run");
+        let report = search(Some(1.0), &plus).unwrap();
+        assert_eq!(
+            (&report["scorer"], &report["delta"]),
+            (&json!("bm25+"), &json!(1.0))
+        );
+        let cond = read_condition(&plus).unwrap();
+        assert_eq!(cond["condition"]["variant"], "core-m-k1_0.9-b_0.4-delta_1");
+        assert_eq!(
+            (&cond["scorer"], &cond["delta"]),
+            (&json!("bm25+"), &json!(1.0))
+        );
+        let text = fs::read_to_string(&plus).unwrap();
+        assert!(
+            text.lines()
+                .all(|line| line.ends_with(" hapax-core-m-k1_0.9-b_0.4-delta_1"))
+        );
+        // 같은 문서가 맞고 점수만 커진다(단어가 있는 문서마다 c_t·idf·δ).
+        let (a, b) = (
+            Run::from_path(&bm25).unwrap(),
+            Run::from_path(&plus).unwrap(),
+        );
+        for qid in ["q1", "q2"] {
+            let mut x = a.ranking(qid).to_vec();
+            let mut y = b.ranking(qid).to_vec();
+            x.sort();
+            y.sort();
+            assert_eq!(x, y, "{qid}");
+        }
+        // 다른 조건이라 같이 합칠 수 있다.
+        let fused = tmp.join("runs/rrf.run");
+        notes_fuse(
+            &base,
+            &NotesFuseArgs {
+                runs: &[bm25, plus],
+                rrf_k: 60,
+                depth: 100,
+                k: 100,
+                allow_ragged: false,
+                out: &fused,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_condition(&fused).unwrap()["condition"]["variant"],
+            "rrf-k60-d100(core-m-k1_0.9-b_0.4+core-m-k1_0.9-b_0.4-delta_1)"
+        );
+        // 받지 않는 δ 는 run 을 쓰기 전에 멈춘다.
+        let bad = tmp.join("runs/bad.run");
+        let error = search(Some(-1.0), &bad).unwrap_err();
+        assert!(format!("{error:#}").contains("0 이상"), "{error:#}");
+        assert!(!bad.exists());
+        // 사본·색인을 읽기 전에 본다: 없는 폴더여도 δ 오류가 먼저 난다.
+        let error = notes_core_search(
+            &tmp.join("nowhere"),
+            &NotesSearchArgs {
+                arm: Arm::M,
+                k1: 0.9,
+                b: 0.4,
+                delta: Some(f64::INFINITY),
+                topics: &topics,
+                k: 100,
+                out: &bad,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("0 이상"), "{error:#}");
         fs::remove_dir_all(&tmp).unwrap();
     }
 
