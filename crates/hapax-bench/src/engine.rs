@@ -156,13 +156,14 @@ pub struct SearchArgs {
 /// 잰다. 같은 질의 묶음을 한 번 돌려 데운 뒤 두 번째 바퀴만 남긴다(베이스라인 `search` 와 같은 방식).
 pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value> {
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
+    // 매개변수는 색인을 열기 전에 본다(잘못된 값이면 곧바로 멈춘다).
+    let scorer = scorer(args.k1, args.b, args.delta)?;
     let analyzer = Analyzer::new(args.arm)?;
     let path = index_path(data, args.arm);
     let start = Instant::now();
     let index = Index::open(&path)?;
     let open_secs = start.elapsed().as_secs_f64();
     check_index(&index, &analyzer)?;
-    let scorer = scorer(args.k1, args.b, args.delta)?;
     let mut searcher = if args.tantivy_lengths {
         Searcher::with_lengths(&index, scorer, tantivy_length)
     } else {
@@ -278,6 +279,12 @@ pub struct OracleArgs {
 /// 보이고 실패한다. oracle 은 색인 파일을 쓰지 않고 말뭉치를 다시 분석해 질의 단어의 tf·df·dl 을 센다.
 pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
+    // 모든 (k1, b)·δ 를 색인을 열고 oracle 을 만들기(말뭉치 재분석, 1분 남짓) 전에 본다.
+    let scorers = args
+        .params
+        .iter()
+        .map(|&(k1, b)| scorer(k1, b, args.delta))
+        .collect::<Result<Vec<_>>>()?;
     let analyzer = Analyzer::new(args.arm)?;
     let index = Index::open(&index_path(data, args.arm))?;
     check_index(&index, &analyzer)?;
@@ -337,8 +344,8 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
     }
 
     let mut checks = Vec::new();
-    for &(k1, b) in &args.params {
-        let scorer = scorer(k1, b, args.delta)?;
+    for &scorer in &scorers {
+        let Bm25 { k1, b } = scorer.bm25();
         let start = Instant::now();
         let mut searcher = Searcher::new(&index, scorer);
         let engine: Vec<Vec<Hit>> = queries
@@ -585,6 +592,44 @@ mod tests {
             object,
             json!({ "k1": 0.9, "scorer": "bm25+", "delta": 1.0 })
         );
+    }
+
+    /// 잘못된 δ·(k1, b) 는 색인·말뭉치를 건드리기 전에 멈춘다: 없는 데이터 폴더여도 매개변수 오류가 먼저 난다.
+    #[test]
+    fn bad_parameters_stop_before_the_index_is_opened() {
+        let nowhere =
+            std::env::temp_dir().join(format!("hapax-engine-nowhere-{}", std::process::id()));
+        assert!(!nowhere.exists());
+        let oracle = |params: Vec<(f64, f64)>, delta| {
+            let args = OracleArgs {
+                arm: Arm::M,
+                splits: vec![Split::Dev],
+                queries: 0,
+                k: 100,
+                params,
+                delta,
+                threads: 1,
+            };
+            format!("{:#}", core_oracle_check(&nowhere, &args).unwrap_err())
+        };
+        let error = oracle(vec![(1.2, 0.75), (0.9, 0.4)], Some(1e7));
+        assert!(error.contains("0 이상"), "{error}");
+        // 둘째 쌍만 잘못돼도 첫 쌍을 대조하기 전에 멈춘다.
+        let error = oracle(vec![(0.9, 0.4), (0.9, 1.5)], None);
+        assert!(error.contains("b 1.5"), "{error}");
+        let args = SearchArgs {
+            arm: Arm::M,
+            split: Split::Dev,
+            k1: 0.9,
+            b: 0.4,
+            delta: Some(f64::NAN),
+            k: 100,
+            out: None,
+            tantivy_lengths: false,
+            latencies: None,
+        };
+        let error = format!("{:#}", core_search(&nowhere, &nowhere, &args).unwrap_err());
+        assert!(error.contains("0 이상"), "{error}");
     }
 
     #[test]

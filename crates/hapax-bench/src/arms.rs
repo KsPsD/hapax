@@ -447,6 +447,8 @@ pub struct NotesSearchArgs<'a> {
 /// 색인이 지금 분석기·지금 사본에서 나온 것이 아니면 멈춘다.
 pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Value> {
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
+    // 매개변수는 사본·색인을 읽기 전에 본다(잘못된 값이면 곧바로 멈춘다).
+    let scorer = crate::engine::scorer(args.k1, args.b, args.delta)?;
     let snapshot = notes::fingerprint(&base.join(notes::SNAPSHOT_FILE))?;
     let analyzer = Analyzer::new(args.arm)?;
     let analysis = analyzer.fingerprint()?;
@@ -466,7 +468,6 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
     );
     let topics_sha256 = sha256_file(args.topics)?;
     let topics = crate::pool::read_unique_pairs(args.topics)?;
-    let scorer = crate::engine::scorer(args.k1, args.b, args.delta)?;
     let mut searcher = Searcher::new(&index, scorer);
     let mut results: Vec<(String, Hits)> = Vec::with_capacity(topics.len());
     let mut empty = 0usize;
@@ -1294,6 +1295,21 @@ mod tests {
         let error = search(Some(-1.0), &bad).unwrap_err();
         assert!(format!("{error:#}").contains("0 이상"), "{error:#}");
         assert!(!bad.exists());
+        // 사본·색인을 읽기 전에 본다: 없는 폴더여도 δ 오류가 먼저 난다.
+        let error = notes_core_search(
+            &tmp.join("nowhere"),
+            &NotesSearchArgs {
+                arm: Arm::M,
+                k1: 0.9,
+                b: 0.4,
+                delta: Some(f64::INFINITY),
+                topics: &topics,
+                k: 100,
+                out: &bad,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("0 이상"), "{error:#}");
         fs::remove_dir_all(&tmp).unwrap();
     }
 

@@ -90,7 +90,8 @@ impl Bm25 {
 
 /// BM25+(Lv·Zhai 2011) 매개변수와 단어 몫. BM25 의 단어 몫 괄호 안(`q`)에 δ 를 더한 뒤 가중치를 곱한다.
 ///
-/// δ 는 포화 **밖**에 더한다. 그래서 단어가 있는 문서의 몫은 문서 길이와 상관없이 `c_t · idf · δ` 보다 크다.
+/// δ 는 포화 **밖**에 더한다. 그래서 단어가 있는 문서의 몫은 문서 길이와 상관없이 `c_t · idf · δ` 아래로 내려가지
+/// 않는다. 몫의 범위는 [`Bm25Plus::term_score`] 에 적었다.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Bm25Plus {
     bm25: Bm25,
@@ -128,6 +129,14 @@ impl Bm25Plus {
     ///
     /// `q` 는 [`Bm25::term_score`] 의 괄호 안과 같은 식·같은 연산 순서다. q > 0 이라 δ = 0 이면 `q + 0.0 = q` 이고
     /// 점수 비트가 BM25 와 같다.
+    ///
+    /// 몫의 범위(tf ≥ 1): 수학적으로는 k1 > 0 이면 `c_t·idf·δ < 몫 < c_t·idf·(k1+1+δ)` 다(k1 = 0 이면 q = 1 이라
+    /// 위쪽이 등호). f64 에서는 늘 `0 < 몫` 이고 `c_t·idf·δ ≤ 몫` 이지만, 경계에서 반올림이 걸린다.
+    /// - 위쪽: norm 이 tf 에 비해 아주 작아 `tf + norm` 이 tf 로 반올림되면 q 는 `(tf·(k1+1))/tf` 를 반올림한 값이라
+    ///   k1 + 1 과 같거나 끝자리 하나만큼 클 수 있다(예: k1 1e-20).
+    /// - 아래쪽: q 가 δ 에 비해 아주 작아 `q + δ` 가 δ 로 반올림되면 등호가 된다.
+    ///
+    /// 엄격한 부등식을 보는 시험(`tests/scorer.rs`, I-8)은 반올림이 닿지 않는 범위(k1 ≥ 0.1)에서 돈다.
     #[inline]
     pub fn term_score(&self, weight: f64, tf: u32, norm: f64) -> f64 {
         let tf = f64::from(tf);
@@ -139,8 +148,14 @@ impl Bm25Plus {
 /// 채점 종류. 엔진([`Searcher`])과 oracle 이 이 값 하나를 받아 같은 함수를 부른다.
 ///
 /// 갈래마다 단어 몫이 다를 뿐, 가중치(`c_t · idf`, 문서 단위 df)·합산 순서·동점 규칙은 같다. 필드별 정규화를 쓰는
-/// 채점(BM25F·BM25F+)은 같은 자리의 새 갈래로 들어온다.
+/// 채점(BM25F·BM25F+)은 같은 자리의 새 갈래로 들어온다. 그래서 `#[non_exhaustive]` 다 — 이 crate 밖에서 갈래를
+/// match 하면 와일드카드 갈래가 있어야 한다.
+///
+/// [`Scorer::bm25`]·[`Scorer::norm`]·[`Scorer::term_score`] 는 **BM25 계열(단일 필드: BM25·BM25+) 전용**이다.
+/// BM25F 갈래는 문서 길이 하나와 tf 하나가 아니라 문서마다 필드별 정규화 값과 단어의 필드별 tf 를 받아
+/// pseudo-tf 를 만드는 다른 경로를 쓴다.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum Scorer {
     Bm25(Bm25),
     Bm25Plus(Bm25Plus),
@@ -155,7 +170,8 @@ impl Scorer {
         }
     }
 
-    /// 길이 정규화에 쓰는 BM25 매개변수(k1, b).
+    /// 길이 정규화에 쓰는 BM25 매개변수(k1, b). BM25 계열(단일 필드) 전용이다 — 필드마다 b 가 다른 BM25F 에는
+    /// 문서 하나에 b 하나가 없다.
     pub fn bm25(&self) -> Bm25 {
         match self {
             Self::Bm25(params) => *params,
@@ -171,13 +187,15 @@ impl Scorer {
         }
     }
 
-    /// 문서 길이 정규화. 두 갈래 모두 [`Bm25::norm`] 이다.
+    /// 문서 길이 정규화. 두 갈래 모두 [`Bm25::norm`] 이다. BM25 계열(단일 필드) 전용이다 — BM25F 는 문서마다
+    /// 필드별 정규화 값을 따로 미리 계산하는 다른 경로를 쓴다.
     #[inline]
     pub fn norm(&self, dl: u32, avgdl: f64) -> f64 {
         self.bm25().norm(dl, avgdl)
     }
 
-    /// 단어가 있는 문서(tf ≥ 1)의 단어 몫. `weight` 는 [`Bm25::weight`].
+    /// 단어가 있는 문서(tf ≥ 1)의 단어 몫. `weight` 는 [`Bm25::weight`]. BM25 계열(단일 필드) 전용이다 — BM25F 는
+    /// tf 하나와 norm 하나가 아니라 필드별 tf 와 필드별 정규화 값으로 몫을 내는 다른 경로를 쓴다.
     #[inline]
     pub fn term_score(&self, weight: f64, tf: u32, norm: f64) -> f64 {
         match self {

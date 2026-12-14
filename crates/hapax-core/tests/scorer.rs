@@ -189,7 +189,6 @@ const QUERIES: [&str; 7] = [
 
 #[test]
 fn engine_matches_oracle_with_k_plus_one_on_fixed_corpus() {
-    let mut tied = 0usize;
     for analyzer in [ws(), m()] {
         let (index, oracle) = build(analyzer, &CORPUS);
         for (k1, b) in [(1.2, 0.75), (0.9, 0.4), (0.0, 0.0), (2.0, 1.0)] {
@@ -197,6 +196,7 @@ fn engine_matches_oracle_with_k_plus_one_on_fixed_corpus() {
                 let scorer = plus(k1, b, delta);
                 let mut searcher = Searcher::new(&index, scorer);
                 assert_eq!(searcher.scorer(), scorer);
+                let mut tied = 0usize;
                 for query in QUERIES {
                     let terms = analyzer.terms(query).unwrap();
                     for k in 1..=CORPUS.len() + 1 {
@@ -208,11 +208,16 @@ fn engine_matches_oracle_with_k_plus_one_on_fixed_corpus() {
                         );
                     }
                 }
+                // 같은 글 셋이 이 (분석기, θ, δ) 에서도 경계 동점을 만들었는지 — 동점 규칙(docid 오름차순)까지
+                // 견줬다는 뜻이다.
+                assert!(
+                    tied > 0,
+                    "{:?} ({k1}, {b}, {delta}): 경계 동점이 없다",
+                    analyzer.arm()
+                );
             }
         }
     }
-    // 같은 글 셋이 경계 동점을 만들었는지 — 동점 규칙(docid 오름차순)까지 견줬다는 뜻이다.
-    assert!(tied > 0);
 }
 
 /// 작은 낱말 집합으로 무작위 말뭉치를 만든다. 낱말이 적어 동점·긴 포스팅·한 문서 안 반복이 자주 생긴다.
@@ -310,7 +315,7 @@ fn zero_delta_is_bm25_on_fixed_corpus() {
 // ── I-8: 단어 몫의 범위와 tf 단조성 ───────────────────────────────────────────────────────────────────
 
 /// k1 = 0 이면 포화가 계단이다(q = 1 = k1 + 1). 그때 몫은 상한 `c_t·idf·(k1+1+δ)` 와 **같다** — 아래 proptest 의
-/// 엄격한 부등식은 k1 > 0 에서만이다.
+/// 엄격한 부등식은 수학적으로 k1 > 0 에서만이고, f64 에서는 norm 이 tf 에 비해 아주 작지 않을 때만이다(k1 ≥ 0.1 로 둔다).
 #[test]
 fn zero_k1_reaches_the_bound_exactly() {
     for delta in [0.0, 1.0] {
