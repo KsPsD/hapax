@@ -144,7 +144,8 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         threads: usize,
     },
-    /// hapax 엔진(TAAT 전수 BM25)으로 질의를 돌려 TREC run 을 쓴다. 지연은 단일 스레드, 한 바퀴 데운 뒤 잰다
+    /// hapax 엔진(TAAT 전수 BM25, `--delta` 면 BM25+)으로 질의를 돌려 TREC run 을 쓴다. 지연은 단일 스레드,
+    /// 한 바퀴 데운 뒤 잰다
     CoreSearch {
         #[arg(long, value_enum)]
         arm: arms::EngineArm,
@@ -154,10 +155,14 @@ enum Command {
         k1: f64,
         #[arg(long)]
         b: f64,
+        /// BM25+ 의 δ(유한한 0 이상). 주면 단어가 있는 문서의 단어 몫마다 c_t·idf·δ 를 더하고, run 이름·tag 에
+        /// `-delta_<δ>` 를 붙인다. 빼면 BM25 그대로다(이름·내용이 그 전과 같다)
+        #[arg(long)]
+        delta: Option<f64>,
         /// 질의당 결과 수(1 이상)
         #[arg(long, default_value_t = 100)]
         k: usize,
-        /// run 파일(기본: $CACHE/runs/miracl-ko-<split>-core-<arm>-k1_<k1>-b_<b>.run)
+        /// run 파일(기본: $CACHE/runs/miracl-ko-<split>-core-<arm>-k1_<k1>-b_<b>[-delta_<δ>][-tlen].run)
         #[arg(long)]
         out: Option<PathBuf>,
         /// 실험: 채점 길이를 tantivy 처럼 1바이트로 양자화한다(구현 차이를 떼어 재는 용도)
@@ -187,6 +192,9 @@ enum Command {
         /// BM25 b(--k1 과 짝)
         #[arg(long = "b")]
         b: Vec<f64>,
+        /// BM25+ 의 δ(유한한 0 이상). 주면 모든 (k1, b) 를 그 δ 의 BM25+ 로 대조한다. 빼면 BM25 다
+        #[arg(long)]
+        delta: Option<f64>,
         /// 분석·oracle 채점 스레드 수
         #[arg(long, default_value_t = 4)]
         threads: usize,
@@ -575,7 +583,7 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         threads: usize,
     },
-    /// 노트 사본의 hapax 엔진 색인으로 질의 TSV(qid 탭 질의)를 돌려 TREC run 과 `<run>.cond.json`(사본·팔·θ·분석
+    /// 노트 사본의 hapax 엔진 색인으로 질의 TSV(qid 탭 질의)를 돌려 TREC run 과 `<run>.cond.json`(사본·팔·θ(·δ)·분석
     /// fingerprint·run sha256·질의 파일 sha256·질의 수)을 쓴다. `notes-fuse`·`pool` 이 그 조건으로 짝을 확인한다
     NotesCoreSearch {
         #[arg(long)]
@@ -586,6 +594,10 @@ enum Command {
         k1: f64,
         #[arg(long)]
         b: f64,
+        /// BM25+ 의 δ(유한한 0 이상). 주면 variant·tag 에 `-delta_<δ>` 를 붙이고 조건 파일에 `scorer`·`delta` 를
+        /// 적는다. 빼면 BM25 그대로다(이름·조건 파일이 그 전과 같다)
+        #[arg(long)]
+        delta: Option<f64>,
         #[arg(long)]
         topics: PathBuf,
         #[arg(long, default_value_t = 100)]
@@ -932,6 +944,7 @@ fn main() -> Result<()> {
             split,
             k1,
             b,
+            delta,
             k,
             out,
             tantivy_lengths,
@@ -942,6 +955,7 @@ fn main() -> Result<()> {
                 split,
                 k1,
                 b,
+                delta,
                 k,
                 out,
                 tantivy_lengths,
@@ -957,6 +971,7 @@ fn main() -> Result<()> {
             k,
             k1,
             b,
+            delta,
             threads,
         } => {
             let args = engine::OracleArgs {
@@ -965,6 +980,7 @@ fn main() -> Result<()> {
                 queries,
                 k,
                 params: engine::param_pairs(&k1, &b)?,
+                delta,
                 threads,
             };
             let report = engine::core_oracle_check(&data, &args)?;
@@ -1706,6 +1722,7 @@ fn main() -> Result<()> {
             arm,
             k1,
             b,
+            delta,
             topics,
             k,
             out,
@@ -1718,6 +1735,7 @@ fn main() -> Result<()> {
                     arm: arm.arm(),
                     k1,
                     b,
+                    delta,
                     topics: &topics,
                     k,
                     out: &out,

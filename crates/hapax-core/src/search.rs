@@ -1,13 +1,18 @@
-//! TAAT BM25 검색: 질의 단어마다 포스팅 전체를 누적기에 더하고(전수, 가지치기 없음), 상위 k 개를 힙으로 고른다.
+//! TAAT BM25·BM25+ 검색: 질의 단어마다 포스팅 전체를 누적기에 더하고(전수, 가지치기 없음), 상위 k 개를 힙으로 고른다.
 //!
 //! # 점수
 //!
 //! ```text
-//! score(d) = Σ_t  c_t · idf(t) · tf·(k1+1) / (tf + k1·(1 − b + b·dl/avgdl))
+//! BM25     score(d) = Σ_t  c_t · idf(t) · q(t, d)
+//! BM25+    score(d) = Σ_t  c_t · idf(t) · (q(t, d) + δ)         — δ ≥ 0, t 가 있는 문서에서만 더한다
+//! q(t, d)  = tf·(k1+1) / (tf + k1·(1 − b + b·dl/avgdl))
 //! idf(t)   = ln(1 + (N − df + 0.5) / (df + 0.5))          — 늘 양수(df ≤ N)
 //! ```
 //!
 //! - dl 은 양자화하지 않은 정확한 토큰 수, avgdl = Σ dl / N 이다.
+//! - 채점 종류는 [`Scorer`] 로 고른다. BM25+(Lv·Zhai 2011)는 단어가 있는 문서마다 `c_t · idf · δ` 를 더해, 문서가
+//!   아무리 길어도 단어 하나가 있는 문서와 없는 문서의 점수 차가 그 아래로 내려가지 않게 한다(LB2 하한). δ = 0 이면
+//!   BM25 와 점수 비트가 같다.
 //! - **질의 단어의 중복**은 tantivy 베이스라인과 같다. 베이스라인은 분석한 단어마다 TermQuery 를 SHOULD 로 묶어
 //!   같은 단어가 c 번 나오면 그 단어의 점수를 c 번 더한다. 여기서는 단어를 처음 나온 순서로 한 번씩만 남기고
 //!   가중치에 c 를 곱한다(`c_t`). 수학적으로 같은 점수이고 포스팅은 한 번만 읽는다.
@@ -17,9 +22,10 @@
 //!
 //! # 부동소수점
 //!
-//! 점수는 f64 이고 연산 순서를 [`Bm25`] 의 세 함수로 고정한다. 문서 점수는 0.0 에서 시작해 질의 단어(처음 나온
-//! 순서)마다 그 단어의 몫을 차례로 더한 값이다. [`crate::oracle`] 이 같은 함수·같은 순서로 계산하므로 두 구현의
-//! 점수는 비트 단위로 같아야 한다. `ln` 은 플랫폼 libm 을 쓴다 — 다른 플랫폼에서는 끝자리가 다를 수 있다.
+//! 점수는 f64 이고 연산 순서를 [`Bm25`] 의 세 함수와 [`Bm25Plus::term_score`] 로 고정한다. 문서 점수는 0.0 에서
+//! 시작해 질의 단어(처음 나온 순서)마다 그 단어의 몫을 차례로 더한 값이다. [`crate::oracle`] 이 같은 [`Scorer`]·같은
+//! 순서로 계산하므로 두 구현의 점수는 비트 단위로 같아야 한다. `ln` 은 플랫폼 libm 을 쓴다 — 다른 플랫폼에서는
+//! 끝자리가 다를 수 있다.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -79,6 +85,117 @@ impl Bm25 {
     #[inline]
     pub fn weight(count: u32, n: u32, df: u32) -> f64 {
         f64::from(count) * Self::idf(n, df)
+    }
+}
+
+/// BM25+(Lv·Zhai 2011) 매개변수와 단어 몫. BM25 의 단어 몫 괄호 안(`q`)에 δ 를 더한 뒤 가중치를 곱한다.
+///
+/// δ 는 포화 **밖**에 더한다. 그래서 단어가 있는 문서의 몫은 문서 길이와 상관없이 `c_t · idf · δ` 보다 크다.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Bm25Plus {
+    bm25: Bm25,
+    delta: f64,
+}
+
+impl Bm25Plus {
+    /// δ 의 상한. [`Bm25::MAX_K1`] 과 같은 까닭이다: 질의 단어 가중치(`c_t · idf` ≤ 2^32 · 22.2 남짓)에
+    /// `q + δ` ≤ MAX_K1 + 1 + MAX_DELTA 를 곱해도 유한하다.
+    pub const MAX_DELTA: f64 = 1e6;
+
+    /// δ 는 유한하고 0 이상 [`Bm25Plus::MAX_DELTA`] 이하여야 한다. 음수면 단어 몫이 0 이하가 될 수 있고(처음 닿음
+    /// 판정과 "포스팅에 있는 문서 = 점수가 양수인 문서"가 깨진다), NaN·inf 면 점수가 유한하지 않다. −0 은 +0 으로 둔다
+    /// (run 이름에 `-0` 이 찍히지 않게).
+    pub fn new(bm25: Bm25, delta: f64) -> Result<Self> {
+        ensure!(
+            delta.is_finite() && (0.0..=Self::MAX_DELTA).contains(&delta),
+            "δ {delta} 는 0 이상 {} 이하의 유한한 수여야 한다 — 음수면 단어 몫이 0 이하가 될 수 있고, NaN·inf 면 \
+             점수가 유한하지 않다",
+            Self::MAX_DELTA
+        );
+        let delta = if delta == 0.0 { 0.0 } else { delta };
+        Ok(Self { bm25, delta })
+    }
+
+    pub fn bm25(&self) -> Bm25 {
+        self.bm25
+    }
+
+    pub fn delta(&self) -> f64 {
+        self.delta
+    }
+
+    /// 단어 하나의 몫 `weight · (q + δ)`, `q = (tf · (k1 + 1)) / (tf + norm)`. `weight` 는 `c_t · idf`.
+    ///
+    /// `q` 는 [`Bm25::term_score`] 의 괄호 안과 같은 식·같은 연산 순서다. q > 0 이라 δ = 0 이면 `q + 0.0 = q` 이고
+    /// 점수 비트가 BM25 와 같다.
+    #[inline]
+    pub fn term_score(&self, weight: f64, tf: u32, norm: f64) -> f64 {
+        let tf = f64::from(tf);
+        let q = (tf * (self.bm25.k1 + 1.0)) / (tf + norm);
+        weight * (q + self.delta)
+    }
+}
+
+/// 채점 종류. 엔진([`Searcher`])과 oracle 이 이 값 하나를 받아 같은 함수를 부른다.
+///
+/// 갈래마다 단어 몫이 다를 뿐, 가중치(`c_t · idf`, 문서 단위 df)·합산 순서·동점 규칙은 같다. 필드별 정규화를 쓰는
+/// 채점(BM25F·BM25F+)은 같은 자리의 새 갈래로 들어온다.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scorer {
+    Bm25(Bm25),
+    Bm25Plus(Bm25Plus),
+}
+
+impl Scorer {
+    /// 사람이 읽는 이름(`bm25`, `bm25+`).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Bm25(_) => "bm25",
+            Self::Bm25Plus(_) => "bm25+",
+        }
+    }
+
+    /// 길이 정규화에 쓰는 BM25 매개변수(k1, b).
+    pub fn bm25(&self) -> Bm25 {
+        match self {
+            Self::Bm25(params) => *params,
+            Self::Bm25Plus(params) => params.bm25(),
+        }
+    }
+
+    /// BM25+ 의 δ. BM25 면 `None`.
+    pub fn delta(&self) -> Option<f64> {
+        match self {
+            Self::Bm25(_) => None,
+            Self::Bm25Plus(params) => Some(params.delta()),
+        }
+    }
+
+    /// 문서 길이 정규화. 두 갈래 모두 [`Bm25::norm`] 이다.
+    #[inline]
+    pub fn norm(&self, dl: u32, avgdl: f64) -> f64 {
+        self.bm25().norm(dl, avgdl)
+    }
+
+    /// 단어가 있는 문서(tf ≥ 1)의 단어 몫. `weight` 는 [`Bm25::weight`].
+    #[inline]
+    pub fn term_score(&self, weight: f64, tf: u32, norm: f64) -> f64 {
+        match self {
+            Self::Bm25(params) => params.term_score(weight, tf, norm),
+            Self::Bm25Plus(params) => params.term_score(weight, tf, norm),
+        }
+    }
+}
+
+impl From<Bm25> for Scorer {
+    fn from(params: Bm25) -> Self {
+        Self::Bm25(params)
+    }
+}
+
+impl From<Bm25Plus> for Scorer {
+    fn from(params: Bm25Plus) -> Self {
+        Self::Bm25Plus(params)
     }
 }
 
@@ -162,36 +279,42 @@ pub fn top_k(hits: impl IntoIterator<Item = Hit>, k: usize) -> Vec<Hit> {
 /// 검색기. 문서마다 길이 정규화 값을 미리 계산하고, 질의 사이에 누적기를 다시 쓴다(질의 하나씩 순서대로).
 pub struct Searcher<'i> {
     index: &'i Index,
-    params: Bm25,
+    scorer: Scorer,
     norms: Vec<f64>,
     acc: Vec<f64>,
     touched: Vec<u32>,
 }
 
 impl<'i> Searcher<'i> {
-    pub fn new(index: &'i Index, params: Bm25) -> Self {
-        Self::with_lengths(index, params, |dl| dl)
+    /// `scorer` 는 [`Scorer`] 나 [`Bm25`]·[`Bm25Plus`] 다.
+    pub fn new(index: &'i Index, scorer: impl Into<Scorer>) -> Self {
+        Self::with_lengths(index, scorer, |dl| dl)
     }
 
     /// 실험용: 채점에 쓰는 문서 길이를 `length(dl)` 로 바꾼다(avgdl 은 그대로 정확한 Σ dl / N). 예를 들어
     /// tantivy 의 1바이트 길이 양자화를 재현해 그 몫만 떼어 잰다. oracle 과 같은 점수는 [`Searcher::new`] 만 낸다.
-    pub fn with_lengths(index: &'i Index, params: Bm25, length: impl Fn(u32) -> u32) -> Self {
+    pub fn with_lengths(
+        index: &'i Index,
+        scorer: impl Into<Scorer>,
+        length: impl Fn(u32) -> u32,
+    ) -> Self {
+        let scorer = scorer.into();
         let avgdl = index.avgdl();
         let n = index.num_docs();
         let norms = (0..n)
-            .map(|d| params.norm(length(index.dl(d)), avgdl))
+            .map(|d| scorer.norm(length(index.dl(d)), avgdl))
             .collect();
         Self {
             index,
-            params,
+            scorer,
             norms,
             acc: vec![0.0; n as usize],
             touched: Vec::new(),
         }
     }
 
-    pub fn params(&self) -> Bm25 {
-        self.params
+    pub fn scorer(&self) -> Scorer {
+        self.scorer
     }
 
     /// 분석한 질의 단어 열로 상위 `k` 개를 낸다.
@@ -217,6 +340,11 @@ impl<'i> Searcher<'i> {
     }
 
     /// TAAT: 단어마다 포스팅을 디코딩해 누적기에 더한다. 몫은 늘 양수라서 누적기가 0 이면 처음 닿은 문서다.
+    ///
+    /// 몫이 양수인 까닭: 가중치 `c_t · idf` 는 c_t ≥ 1 이고 df ≤ N 이라 idf > 0 이다. 포스팅의 문서는 tf ≥ 1 이고
+    /// norm 은 유한한 0 이상이라 `q = tf·(k1+1)/(tf + norm)` > 0 이다. BM25+ 는 여기에 δ ≥ 0 을 더하므로
+    /// `q + δ` > 0 이다. 그래서 한 번 닿은 문서의 누적값은 0 보다 크고, 0.0 인 칸은 아직 닿지 않은 문서다. 몫이 0 이나
+    /// 음수일 수 있는 채점(δ < 0, 필드 가중치 0)을 들이면 이 판정을 바꿔야 한다.
     fn accumulate(&mut self, terms: &[String]) -> Result<()> {
         let n = self.index.num_docs();
         for query in group_terms(terms) {
@@ -230,7 +358,7 @@ impl<'i> Searcher<'i> {
                     .acc
                     .get_mut(doc as usize)
                     .context("포스팅의 docid 가 N 을 넘는다")?;
-                let score = self.params.term_score(weight, tf, self.norms[doc as usize]);
+                let score = self.scorer.term_score(weight, tf, self.norms[doc as usize]);
                 if *slot == 0.0 {
                     self.touched.push(doc);
                 }
@@ -310,6 +438,71 @@ mod tests {
         for tf in [1, u32::MAX] {
             let score = params.term_score(Bm25::weight(1, n, n), tf, norm);
             assert!(score.is_finite() && score > 0.0, "tf {tf}: {score}");
+        }
+    }
+
+    #[test]
+    fn delta_must_be_finite_and_non_negative() {
+        let bm25 = Bm25::new(0.9, 0.4).unwrap();
+        for delta in [
+            -1.0,
+            -f64::MIN_POSITIVE,
+            f64::NAN,
+            -f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            Bm25Plus::MAX_DELTA * 1.0001,
+            f64::MAX,
+        ] {
+            let error = Bm25Plus::new(bm25, delta).unwrap_err().to_string();
+            assert!(error.contains("0 이상"), "{delta}: {error}");
+        }
+        for delta in [0.0, f64::MIN_POSITIVE, 0.5, 1.0, Bm25Plus::MAX_DELTA] {
+            let plus = Bm25Plus::new(bm25, delta).unwrap();
+            assert_eq!((plus.bm25(), plus.delta()), (bm25, delta));
+        }
+        // −0 은 +0 으로 둔다.
+        let zero = Bm25Plus::new(bm25, -0.0).unwrap().delta();
+        assert_eq!(zero.to_bits(), 0.0f64.to_bits());
+        assert_eq!(format!("{zero}"), "0");
+    }
+
+    #[test]
+    fn scorer_dispatches_and_names() {
+        let bm25 = Bm25::new(1.2, 0.75).unwrap();
+        let plus = Bm25Plus::new(bm25, 1.0).unwrap();
+        let (a, b) = (Scorer::from(bm25), Scorer::from(plus));
+        assert_eq!((a.name(), a.bm25(), a.delta()), ("bm25", bm25, None));
+        assert_eq!((b.name(), b.bm25(), b.delta()), ("bm25+", bm25, Some(1.0)));
+        let norm = a.norm(7, 4.0);
+        assert_eq!(norm.to_bits(), bm25.norm(7, 4.0).to_bits());
+        assert_eq!(norm.to_bits(), b.norm(7, 4.0).to_bits());
+        let weight = Bm25::weight(2, 10, 3);
+        assert_eq!(
+            a.term_score(weight, 3, norm).to_bits(),
+            bm25.term_score(weight, 3, norm).to_bits()
+        );
+        // BM25+ 의 몫 = BM25 의 몫 + c_t·idf·δ (끝자리까지는 아니다).
+        let gap = b.term_score(weight, 3, norm) - a.term_score(weight, 3, norm);
+        assert!((gap - weight).abs() < 1e-12, "{gap} != {weight}");
+    }
+
+    /// 가장 나쁜 경우에도 BM25+ 몫은 유한한 양수다: k1·δ 상한, b 1, dl / avgdl 이 N 에 닿는 문서, 가장 드문 단어를
+    /// 질의에 u32::MAX 번 적은 가중치, 가장 흔한 단어, tf 1·tf 최대.
+    #[test]
+    fn delta_is_bounded_so_scores_stay_finite_and_positive() {
+        let bm25 = Bm25::new(Bm25::MAX_K1, 1.0).unwrap();
+        let plus = Bm25Plus::new(bm25, Bm25Plus::MAX_DELTA).unwrap();
+        let n = (1u32 << 31) - 1;
+        let avgdl = f64::from(u32::MAX) / f64::from(n);
+        for dl in [1, u32::MAX] {
+            let norm = bm25.norm(dl, avgdl);
+            for weight in [Bm25::weight(u32::MAX, n, 1), Bm25::weight(1, n, n)] {
+                for tf in [1, u32::MAX] {
+                    let score = plus.term_score(weight, tf, norm);
+                    assert!(score.is_finite() && score > 0.0, "dl {dl} tf {tf}: {score}");
+                }
+            }
         }
     }
 }

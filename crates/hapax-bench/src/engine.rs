@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hapax_core::analysis::{Analyzer, Arm, hex};
 use hapax_core::index::{self, Index};
 use hapax_core::oracle::Oracle;
-use hapax_core::search::{Bm25, Hit, Searcher, group_terms};
+use hapax_core::search::{Bm25, Bm25Plus, Hit, Scorer, Searcher, group_terms};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 
@@ -117,11 +117,33 @@ fn tantivy_length(dl: u32) -> u32 {
     FieldNormReader::id_to_fieldnorm(FieldNormReader::fieldnorm_to_id(dl))
 }
 
+/// 엔진 명령의 채점: `delta` 가 없으면 BM25, 있으면 그 δ 의 BM25+ 다.
+pub(crate) fn scorer(k1: f64, b: f64, delta: Option<f64>) -> Result<Scorer> {
+    let bm25 = Bm25::new(k1, b)?;
+    Ok(match delta {
+        None => Scorer::Bm25(bm25),
+        Some(delta) => Scorer::Bm25Plus(Bm25Plus::new(bm25, delta)?),
+    })
+}
+
+/// 엔진 run 의 조건 이름 `core-<팔>-k1_<k1>-b_<b>`. BM25+ 면 `-delta_<δ>` 를 붙인다(δ 를 주지 않은 run 의 이름은
+/// 그 전과 같다). δ 는 [`Bm25Plus::new`] 가 정리한 값(−0 → 0)이다.
+pub(crate) fn variant(arm: Arm, scorer: Scorer) -> String {
+    let Bm25 { k1, b } = scorer.bm25();
+    let mut name = format!("core-{}-k1_{k1}-b_{b}", arm.name());
+    if let Some(delta) = scorer.delta() {
+        name.push_str(&format!("-delta_{delta}"));
+    }
+    name
+}
+
 pub struct SearchArgs {
     pub arm: Arm,
     pub split: Split,
     pub k1: f64,
     pub b: f64,
+    /// BM25+ 의 δ(없으면 BM25)
+    pub delta: Option<f64>,
     pub k: usize,
     pub out: Option<PathBuf>,
     /// 실험: 채점 길이를 tantivy 처럼 1바이트로 양자화한다
@@ -140,11 +162,11 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
     let index = Index::open(&path)?;
     let open_secs = start.elapsed().as_secs_f64();
     check_index(&index, &analyzer)?;
-    let params = Bm25::new(args.k1, args.b)?;
+    let scorer = scorer(args.k1, args.b, args.delta)?;
     let mut searcher = if args.tantivy_lengths {
-        Searcher::with_lengths(&index, params, tantivy_length)
+        Searcher::with_lengths(&index, scorer, tantivy_length)
     } else {
-        Searcher::new(&index, params)
+        Searcher::new(&index, scorer)
     };
     let topics = miracl::read_topics(data, args.split)?;
 
@@ -190,10 +212,8 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
     postings.sort_unstable_by(f64::total_cmp);
 
     let variant = format!(
-        "core-{}-k1_{}-b_{}{}",
-        args.arm.name(),
-        args.k1,
-        args.b,
+        "{}{}",
+        variant(args.arm, scorer),
         if args.tantivy_lengths { "-tlen" } else { "" }
     );
     let out = args.out.clone().unwrap_or_else(|| {
@@ -209,7 +229,7 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
         miracl::qrels_path(data, args.split).display(),
         out.display()
     );
-    Ok(json!({
+    let mut stats = json!({
         "arm": args.arm.name(),
         "split": args.split.name(),
         "k1": args.k1,
@@ -229,7 +249,17 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
         "index_bytes": index.size(),
         "run": out.display().to_string(),
         "run_sha256": run_sha256,
-    }))
+    });
+    add_scorer(&mut stats, scorer);
+    Ok(stats)
+}
+
+/// BM25+ 면 JSON 객체에 `scorer`·`delta` 를 더한다. BM25 면 그대로 둔다(δ 를 주지 않은 출력은 그 전과 같다).
+pub(crate) fn add_scorer(object: &mut Value, scorer: Scorer) {
+    if let (Some(delta), Some(map)) = (scorer.delta(), object.as_object_mut()) {
+        map.insert("scorer".to_owned(), json!(scorer.name()));
+        map.insert("delta".to_owned(), json!(delta));
+    }
 }
 
 pub struct OracleArgs {
@@ -239,6 +269,8 @@ pub struct OracleArgs {
     pub queries: usize,
     pub k: usize,
     pub params: Vec<(f64, f64)>,
+    /// BM25+ 의 δ(없으면 BM25). 모든 (k1, b) 에 같이 쓴다
+    pub delta: Option<f64>,
     pub threads: usize,
 }
 
@@ -306,9 +338,9 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
 
     let mut checks = Vec::new();
     for &(k1, b) in &args.params {
-        let params = Bm25::new(k1, b)?;
+        let scorer = scorer(k1, b, args.delta)?;
         let start = Instant::now();
-        let mut searcher = Searcher::new(&index, params);
+        let mut searcher = Searcher::new(&index, scorer);
         let engine: Vec<Vec<Hit>> = queries
             .iter()
             .map(|(_, terms)| searcher.search(terms, args.k))
@@ -319,7 +351,7 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
         let mut expected = oracle_search_all(
             &oracle,
             &queries,
-            params,
+            scorer,
             args.k.saturating_add(1),
             args.threads,
         )?;
@@ -335,12 +367,12 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
             );
             expected.truncate(args.k);
             if let Some(message) = first_difference(&index, engine, expected)? {
-                bail!("(k1 {k1}, b {b}) 질의 {qid}: {message}");
+                bail!("({}) 질의 {qid}: {message}", describe(scorer));
             }
             hits += engine.len();
             full += usize::from(engine.len() == args.k);
         }
-        checks.push(json!({
+        let mut check = json!({
             "k1": k1,
             "b": b,
             "queries": queries.len(),
@@ -350,9 +382,12 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
             "queries_with_tie_at_k": tied_boundary,
             "engine_secs": engine_secs,
             "oracle_secs": oracle_secs,
-        }));
+        });
+        add_scorer(&mut check, scorer);
+        checks.push(check);
         eprintln!(
-            "(k1 {k1}, b {b}) 질의 {}개 모두 같다 — hit {hits}개(docid·점수 비트)",
+            "({}) 질의 {}개 모두 같다 — hit {hits}개(docid·점수 비트)",
+            describe(scorer),
             queries.len()
         );
     }
@@ -386,10 +421,19 @@ pub fn param_pairs(k1: &[f64], b: &[f64]) -> Result<Vec<(f64, f64)>> {
     }
 }
 
+/// 사람이 읽는 매개변수: `k1 0.9, b 0.4`(BM25), `k1 0.9, b 0.4, δ 1`(BM25+).
+fn describe(scorer: Scorer) -> String {
+    let Bm25 { k1, b } = scorer.bm25();
+    match scorer.delta() {
+        None => format!("k1 {k1}, b {b}"),
+        Some(delta) => format!("k1 {k1}, b {b}, δ {delta}"),
+    }
+}
+
 fn oracle_search_all(
     oracle: &Oracle,
     queries: &[(String, Vec<String>)],
-    params: Bm25,
+    scorer: Scorer,
     k: usize,
     threads: usize,
 ) -> Result<Vec<Vec<Hit>>> {
@@ -400,7 +444,7 @@ fn oracle_search_all(
             .map(|part| {
                 scope.spawn(move || {
                     part.iter()
-                        .map(|(_, terms)| oracle.search(terms, params, k))
+                        .map(|(_, terms)| oracle.search(terms, scorer, k))
                         .collect::<Result<Vec<_>>>()
                 })
             })
@@ -498,6 +542,49 @@ mod tests {
         );
         let message = first_difference(&index, &expected, short).unwrap().unwrap();
         assert!(message.contains("oracle 없음"), "{message}");
+    }
+
+    #[test]
+    fn delta_names_the_run_only_when_given() {
+        let name = |arm, k1, b, delta| variant(arm, scorer(k1, b, delta).unwrap());
+        // δ 를 주지 않으면 이름은 그 전과 같다.
+        assert_eq!(name(Arm::M, 0.9, 0.4, None), "core-m-k1_0.9-b_0.4");
+        assert_eq!(
+            name(Arm::MMixed, 1.2, 0.75, None),
+            "core-m-mixed-k1_1.2-b_0.75"
+        );
+        assert_eq!(
+            name(Arm::M, 0.9, 0.4, Some(1.0)),
+            "core-m-k1_0.9-b_0.4-delta_1"
+        );
+        assert_eq!(
+            name(Arm::G, 0.9, 0.4, Some(0.25)),
+            "core-g-k1_0.9-b_0.4-delta_0.25"
+        );
+        assert_eq!(
+            name(Arm::M, 0.9, 0.4, Some(-0.0)),
+            "core-m-k1_0.9-b_0.4-delta_0"
+        );
+
+        assert_eq!(
+            scorer(0.9, 0.4, None).unwrap(),
+            Scorer::Bm25(Bm25::new(0.9, 0.4).unwrap())
+        );
+        let plus = scorer(0.9, 0.4, Some(1.0)).unwrap();
+        assert_eq!((plus.name(), plus.delta()), ("bm25+", Some(1.0)));
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(scorer(0.9, 0.4, Some(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(describe(plus), "k1 0.9, b 0.4, δ 1");
+
+        let mut object = json!({ "k1": 0.9 });
+        add_scorer(&mut object, scorer(0.9, 0.4, None).unwrap());
+        assert_eq!(object, json!({ "k1": 0.9 }));
+        add_scorer(&mut object, plus);
+        assert_eq!(
+            object,
+            json!({ "k1": 0.9, "scorer": "bm25+", "delta": 1.0 })
+        );
     }
 
     #[test]

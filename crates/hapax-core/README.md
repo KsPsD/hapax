@@ -1,13 +1,13 @@
 # hapax-core
 
-hapax 검색 엔진의 핵심이다. 평문을 분석해 단일 파일 역색인으로 만들고, TAAT BM25 로 찾는다. tantivy 에 기대지 않는다.
+hapax 검색 엔진의 핵심이다. 평문을 분석해 단일 파일 역색인으로 만들고, TAAT BM25(또는 BM25+)로 찾는다. tantivy 에 기대지 않는다.
 
 | 모듈 | 내용 |
 |---|---|
 | `analysis` | 글 → 토큰 열(단어, 위치). `Arm::Ws`(tantivy `default` 와 같은 토큰 열), `Arm::M`(lindera ko-dic + Nori 기본값), `Arm::G`(한글·한자 bigram, 가로 공백 접기), `Arm::MMixed`(M + 복합어 원형) |
 | `vbyte` | u32 VByte 부호화 |
 | `index` | 빌드(분석 → `HashMap` 누적 → 정렬 → `fst::Map` + VByte 포스팅·위치 → 파일 하나), 이전 색인과의 병합 빌드, 읽기 |
-| `search` | TAAT 전수 누적 BM25(k1·b 인자), 상위 k 힙 |
+| `search` | TAAT 전수 누적 채점(`Scorer`: BM25 는 k1·b, BM25+ 는 그에 δ), 상위 k 힙 |
 | `oracle` | 압축·사전 없이 토큰 열에서 바로 세어 모든 문서를 채점하는 대조용 구현 |
 | `fusion` | RRF(팔별 상위 100, Σ 1/(60 + 순위)). 점수 동점을 유리수로 가려 docid 오름차순으로 자른다 |
 | `corpus` | 노트 말뭉치 설정(`CorpusConfig`)과 읽기 규칙: `.md` 걷기, 제외, BOM·제목 줄, 비밀처럼 보이는 줄 빼기, 경로 → docid. 벤치의 노트 평가와 `hapax` CLI 가 같이 쓴다 |
@@ -111,10 +111,28 @@ id           외부 id 를 이어 붙인 것
 ## 점수
 
 ```text
-score(d) = Σ_t c_t · ln(1 + (N − df + 0.5)/(df + 0.5)) · tf(k1+1) / (tf + k1(1 − b + b·dl/avgdl))
+BM25    score(d) = Σ_t c_t · idf(t) · q(t, d)
+BM25+   score(d) = Σ_t c_t · idf(t) · (q(t, d) + δ)        δ ≥ 0, t 가 있는 문서에서만 더한다
+q(t, d) = tf(k1+1) / (tf + k1(1 − b + b·dl/avgdl))
+idf(t)  = ln(1 + (N − df + 0.5)/(df + 0.5))
+```
+
+채점 종류는 `Scorer` 로 고른다. `Searcher::new`·`Oracle::search` 는 `Scorer` 나 `Bm25`·`Bm25Plus` 를 받는다.
+
+```rust
+use hapax_core::search::{Bm25, Bm25Plus, Searcher};
+
+let bm25 = Bm25::new(0.9, 0.4)?;
+let mut plus = Searcher::new(&index, Bm25Plus::new(bm25, 1.0)?);  // BM25+, δ 1
 ```
 
 - dl 은 정확한 길이다(tantivy 처럼 1바이트로 양자화하지 않는다). 파일에도 정확한 길이를 저장하므로, 채점 때 양자화하려면 `Searcher::with_lengths` 로 길이 함수를 바꾸면 된다.
 - `c_t` 는 분석한 질의에서 단어가 나온 횟수다. 베이스라인(단어마다 SHOULD 절, 중복이면 두 번 더함)과 같은 점수다.
 - 동점은 docid(입력 순서) 오름차순이다.
-- 점수는 f64 이고 연산 순서를 `Bm25::{idf, norm, term_score}` 로 고정했다. 문서 점수는 질의 단어가 처음 나온 순서로 더한다. oracle 이 같은 순서로 계산하므로 두 결과는 (docid, 점수 비트)까지 같다.
+- 점수는 f64 이고 연산 순서를 `Bm25::{idf, norm, term_score}`·`Bm25Plus::term_score` 로 고정했다. 문서 점수는 질의 단어가 처음 나온 순서로 더한다. oracle 이 같은 `Scorer`·같은 순서로 계산하므로 두 결과는 (docid, 점수 비트)까지 같다.
+- **BM25+**(Lv·Zhai 2011)는 단어가 있는 문서마다 `c_t · idf · δ` 를 포화 **밖**에 더한다. 그래서 문서가 아무리 길어도 단어 하나가 있는 문서와 없는 문서의 점수 차가 그 아래로 내려가지 않는다(LB2 하한). BM25 는 (k1, b) 에 따라 긴 문서에서 이 하한을 어긴다.
+  - δ 는 유한한 0 이상, 상한 `Bm25Plus::MAX_DELTA`(1e6)다. 음수·NaN·inf 는 `Bm25Plus::new` 가 거부한다. −0 은 +0 으로 둔다.
+  - 몫은 `weight · (q + δ)` 다. `q` 는 BM25 몫의 괄호 안과 같은 식·같은 연산 순서라, δ = 0 이면 `q + 0.0 = q` 로 BM25 와 점수 비트가 같다(`tests/scorer.rs`).
+  - 단어가 있는 문서의 몫은 0 보다 크고 `c_t·idf·(k1+1+δ)` 보다 작다(k1 > 0. k1 = 0 이면 같다). tf 가 늘면 줄지 않는다.
+  - 몫이 늘 양수라서 누적기의 "처음 닿은 문서" 판정(누적값이 0.0)이 그대로 성립한다. 맞은 문서 집합은 BM25 와 같다.
+  - 색인 형식은 그대로다. BM25+ 는 BM25 와 같은 문서 블록·문서 길이만 읽는다.
