@@ -49,7 +49,8 @@ use sha2::{Digest, Sha256};
 use crate::analysis::{Analyzer, Token};
 
 /// 필드 규칙의 판. 어느 layout 이든 줄 → 필드 배정을 바꾸면 올린다. 고정 지문 시험
-/// (`fingerprints_are_pinned`)이 깨지면 이 판도 올린다.
+/// (`fingerprints_are_pinned`)이 깨지면 이 판도 올린다. 지문 시험은 탐침([`PROBE`])이 지나는 갈래의 변경만 잡는다.
+/// 줄 판정 함수(CLI snippet 과 같이 쓴다)를 고칠 때는 탐침에 그 갈래가 있는지 먼저 본다.
 ///
 /// 판: 1 — 첫 판(`single`·`first-line`·`note`).
 pub const FIELD_RULES_REVISION: u32 = 1;
@@ -277,9 +278,14 @@ fn note_fields(lines: &[&str]) -> Vec<u8> {
     out
 }
 
-/// layout 지문의 탐침. 규칙의 갈래(front matter 닫힘·안 닫힘, 펜스 둘, 주석, setext, H1 둘, 들여쓰기, CRLF, 빈 글)를
-/// 모두 지나간다.
-const PROBE: [&str; 10] = [
+/// layout 지문의 탐침. `note` 가 줄 판정 함수에서 쓰는 갈래마다 그 갈래가 배정을 가르는 줄이 있다: front matter
+/// (닫힘·안 닫힘·끝 탭), 펜스(백틱·물결, 길이, 들여쓰기, 정보 문자열의 백틱, 닫는 줄 뒤 글), 주석(여러 줄·한 줄·
+/// 들여쓰기·줄 중간에서 닫힘), ATX(단계·들여쓰기·`#` 뒤 공백·탭·태그), setext(밑줄 꼴·들여쓰기·끝 공백, 글 줄이 못
+/// 되는 인용·목록(표지 뒤 공백·탭)·들여쓴 코드·밑줄 모양, 앞 블록 — 문서 처음·빈 줄·공백만 있는 줄·펜스·주석·ATX·
+/// setext), H1 둘, CRLF(끝 줄의 `\r` 포함), 빈 글. 시험
+/// `probe_covers_note_branches` 가 배정을 고정하고, 변이(갈래 하나를 바꾸기)로 지문이 바뀌는지 확인했다. 배정에 영향이
+/// 없는 코드(ATX 글 다듬기 등)는 지문에 들지 않는다.
+const PROBE: [&str; 17] = [
     "",
     "file",
     "file\n---\ntitle: a\n# in front matter\n--- \n# First\nbody\n## Second\n# Again\n### Third ###",
@@ -290,6 +296,22 @@ const PROBE: [&str; 10] = [
     "file\n   # three\n    # four\n#tag #other\n\t# tab\n####### seven\n#",
     "file\r\n---\r\nk: v\r\n---\r\n# H1\r\nSetext\r\n---\r\nend\r",
     "file\n## no h1\nbody\nTitle\n=====",
+    // 글 줄이 못 되는 것: 인용·목록(`-`·`*`·`+`·`1.`·`1)`, 표지만)·들여쓴 코드·공백만·밑줄 모양. 표지 뒤 공백이 없거나
+    // 숫자가 열 자리면 글 줄이다.
+    "file\n> q\n===\n\n1. x\n---\n\n1) y\n===\n\n* z\n---\n\n+ w\n---\n\n*\n===\n\n-x\n===\n\n1.x\n===\n\n\
+     1234567890. x\n===\n\n    code\n===\n\n   \n===\n\n---\n---",
+    // 블록 뒤(공백만 있는 줄·펜스·주석·한 줄 주석·ATX)의 setext, `#` 뒤 탭, 들여쓰기 4칸 주석.
+    "file\npara\n   \nT\n===\np\n```\nc\n```\nU\n===\np\n<!--\nc\n-->\nV\n===\np\n<!-- c -->\nW\n===\np\n#\tt\n\
+     X\n===\n    <!--\n# y",
+    // 펜스: 정보 문자열의 백틱, 닫는 줄 뒤 글, 다른 글자, 들여쓰기 4칸, 두 개짜리.
+    "file\n``` a`b\n# x\n```\n``` y\n# in\n~~~\n    ```\n```\n``\n# z\n    ```\n# w",
+    // front matter 끝 탭, setext 밑줄의 들여쓰기·끝 공백·섞인 글자.
+    "file\n---\t\nk: v\n---\n\nT\n    ===\n\nU\n===  \n\nV\n=-=\n\n# h",
+    // 문서 처음과 front matter 바로 뒤도 블록 뒤다.
+    "file\nT\n===",
+    "file\n---\n---\nT\n===",
+    // 목록 표지 뒤 탭, 줄 중간에서 닫히는 주석, setext 바로 뒤 setext, 끝 줄의 `\r`(떼지 않는다).
+    "file\n\n-\tx\n===\n<!--\nx -->\n# h\nA\n===\nB\n---\nT\n===\r",
 ];
 
 // ── 줄 판정(CLI snippet 의 헤딩 경로와 같이 쓴다) ─────────────────────────────────────────────
@@ -583,25 +605,26 @@ mod tests {
     const PINNED: [(&str, &str); 3] = [
         (
             "single",
-            "68baf6e1e036c445616d4af56032c7a5d46fff68d9f34c96840cebcea39008c8",
+            "18b6ed910afa869f2e86deca09b6d275bd6ffc6eeb62dee92170715deefee3cd",
         ),
         (
             "first-line",
-            "0b2b02485d48024f2caafcbd8235c63bd56a469e98df5684a884c97c47ad736f",
+            "01779b13a9234a6819428c2866c4ea909405eeb01dce1c3279fb4753bfab77c4",
         ),
         (
             "note",
-            "2d1fd427f32400d2d373c3a4e67bac8baeea9d0cffb03107945e44ae6b41d38c",
+            "681f5b8a3d75d582b9f171d82dfce967a6b82380435cbca170a873686f25ac3b",
         ),
     ];
 
-    /// 탐침이 `note` 의 갈래를 다 지나간다(지문이 규칙 변경을 잡게).
+    /// 탐침의 `note` 배정. 갈래 하나를 바꾸면 이 값과 지문이 같이 바뀐다(변이로 확인한 갈래는 [`PROBE`] 설명).
     #[test]
     fn probe_covers_note_branches() {
         let all: String = PROBE.iter().map(|t| note(t)).collect::<Vec<_>>().join("|");
         assert_eq!(
             all,
-            "T|T|TBBBBTBHHH|TBBT|TBBBBBBBBBBBT|TBBBBTBB|TBHHBHHBBBBB|TTBBBBH|TBBBTHHB|THBBB"
+            "T|T|TBBBBTBHHH|TBBT|TBBBBBBBBBBBT|TBBBBTBB|TBHHBHHBBBBB|TTBBBBH|TBBBTHHB|THBBB|\
+             TBBBBBBBBBBBBBBBBBBHHBHHBHHBBBBBBBBB|TBBHHBBBBHHBBBBHHBBHHBTHHBH|TBTBBBBBBBHBH|TBBBBBBBHHBBBBT|THH|TBBHH|TBBBBBTHHHHBB"
         );
     }
 }
