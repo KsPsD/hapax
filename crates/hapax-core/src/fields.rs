@@ -283,9 +283,10 @@ fn note_fields(lines: &[&str]) -> Vec<u8> {
 /// 들여쓰기·줄 중간에서 닫힘), ATX(단계·들여쓰기·`#` 뒤 공백·탭·태그), setext(밑줄 꼴·들여쓰기·끝 공백, 글 줄이 못
 /// 되는 인용·목록(표지 뒤 공백·탭)·들여쓴 코드·밑줄 모양, 앞 블록 — 문서 처음·빈 줄·공백만 있는 줄·펜스·주석·ATX·
 /// setext), H1 둘, CRLF(끝 줄의 `\r` 포함), 빈 글. 시험
-/// `probe_covers_note_branches` 가 배정을 고정하고, 변이(갈래 하나를 바꾸기)로 지문이 바뀌는지 확인했다. 배정에 영향이
-/// 없는 코드(ATX 글 다듬기 등)는 지문에 들지 않는다.
-const PROBE: [&str; 17] = [
+/// `probe_covers_note_branches` 가 배정을 고정한다. 갈래를 끄거나 경계값(들여쓰기·자릿수·단계)을 한 칸 옮기는 변이로
+/// 지문이 바뀌는지 확인했다. 탐침에 없는 갈래·경계의 변경은 잡지 못한다. 배정에 영향이 없는 코드(ATX 글 다듬기
+/// 등)는 지문에 들지 않는다.
+const PROBE: [&str; 20] = [
     "",
     "file",
     "file\n---\ntitle: a\n# in front matter\n--- \n# First\nbody\n## Second\n# Again\n### Third ###",
@@ -312,6 +313,12 @@ const PROBE: [&str; 17] = [
     "file\n---\n---\nT\n===",
     // 목록 표지 뒤 탭, 줄 중간에서 닫히는 주석, setext 바로 뒤 setext, 끝 줄의 `\r`(떼지 않는다).
     "file\n\n-\tx\n===\n<!--\nx -->\n# h\nA\n===\nB\n---\nT\n===\r",
+    // 경계값: 숫자 없는 `.`·`)` 는 목록 표지가 아니다.
+    "file\n. x\n===\n\n) y\n---",
+    // 경계값: 앞 공백이 있는 `---` 는 front matter 경계가 아니다.
+    "file\n  ---\n# in\n  ---\n# h",
+    // 경계값: 들여쓰기 3칸(펜스 열기·닫기, 주석, setext 글 줄·밑줄), 아홉 자리 순번, 6단계 ATX.
+    "file\n   ```\n# a\n   ```\n   <!--\n# b\n   -->\n\n   T\n   ===\n\n123456789. x\n===\n###### six",
 ];
 
 // ── 줄 판정(CLI snippet 의 헤딩 경로와 같이 쓴다) ─────────────────────────────────────────────
@@ -605,15 +612,15 @@ mod tests {
     const PINNED: [(&str, &str); 3] = [
         (
             "single",
-            "18b6ed910afa869f2e86deca09b6d275bd6ffc6eeb62dee92170715deefee3cd",
+            "bc7aaf7a637c1374a7e1df2990fa8e10cb0be792a82255c5d0866f0375564952",
         ),
         (
             "first-line",
-            "01779b13a9234a6819428c2866c4ea909405eeb01dce1c3279fb4753bfab77c4",
+            "88c21b7c7c7985e6fc249817244424377e26e40757d6f1e260ad6177c0cab359",
         ),
         (
             "note",
-            "681f5b8a3d75d582b9f171d82dfce967a6b82380435cbca170a873686f25ac3b",
+            "0884769030af12d5b00cfbbc635c09176e71202695940bcd18988c53f9257e66",
         ),
     ];
 
@@ -624,7 +631,7 @@ mod tests {
         assert_eq!(
             all,
             "T|T|TBBBBTBHHH|TBBT|TBBBBBBBBBBBT|TBBBBTBB|TBHHBHHBBBBB|TTBBBBH|TBBBTHHB|THBBB|\
-             TBBBBBBBBBBBBBBBBBBHHBHHBHHBBBBBBBBB|TBBHHBBBBHHBBBBHHBBHHBTHHBH|TBTBBBBBBBHBH|TBBBBBBBHHBBBBT|THH|TBBHH|TBBBBBTHHHHBB"
+             TBBBBBBBBBBBBBBBBBBHHBHHBHHBBBBBBBBB|TBBHHBBBBHHBBBBHHBBHHBTHHBH|TBTBBBBBBBHBH|TBBBBBBBHHBBBBT|THH|TBBHH|TBBBBBTHHHHBB|THHBHH|TBTBH|TBBBBBBBHHBBBH"
         );
     }
 }
