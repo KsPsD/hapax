@@ -67,6 +67,7 @@ mod baseline;
 mod cli_incremental;
 mod cli_latency;
 mod engine;
+mod field_stats;
 mod judge;
 mod miracl;
 mod notes;
@@ -625,6 +626,22 @@ enum Command {
         /// run 출력(비공개)
         #[arg(long)]
         out: PathBuf,
+    },
+    /// 얼린 노트 사본의 필드 통계(`hapax_core::fields`): 문서 길이, layout·필드별 보유·길이·토큰 비중, 필드 블록 항목
+    /// 수, I-9 불일치 수, 줄 단위 분석 시간. 집계만 표준 출력에 낸다(문서별 값·제목·경로·단어는 내지 않는다)
+    NotesFieldStats {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[command(flatten)]
+        args: field_stats::Args,
+    },
+    /// MIRACL 말뭉치의 필드 통계(`notes-field-stats` 와 같은 집계)
+    FieldStats {
+        #[command(flatten)]
+        args: field_stats::Args,
+        /// N 개에 하나(0번부터)만 본다
+        #[arg(long, default_value_t = 1)]
+        every: usize,
     },
     /// MIRACL 질의를 hapax 엔진 팔의 분석기로 분석해 `qid<탭>단어 …` 로 쓴다(색인 불필요). 팔끼리 질의 분석이
     /// 갈리는 질의를 골라 지표 차이를 나눠 볼 때 쓴다
@@ -1765,6 +1782,15 @@ fn main() -> Result<()> {
                     out: &out,
                 },
             )?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        Command::NotesFieldStats { corpus, args } => {
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let report = field_stats::notes(&notes_dir(&cache, &config), &args)?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        Command::FieldStats { args, every } => {
+            let report = field_stats::miracl(&data, &args, every)?;
             println!("{}", serde_json::to_string(&report)?);
         }
         Command::CoreQueryTerms { arm, split, out } => {

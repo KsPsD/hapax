@@ -23,7 +23,7 @@
 //!
 //! # 헤딩 경로
 //!
-//! 창 시작 줄과 그 위에 있는 헤딩의 스택이다.
+//! 창 시작 줄과 그 위에 있는 헤딩의 스택이다. 줄 판정 함수는 색인의 필드 규칙과 같이 쓴다([`hapax_core::fields`]).
 //!
 //! - ATX 헤딩: `#`–`######`, 들여쓰기 3칸까지, `#` 뒤에 공백·탭이나 줄 끝.
 //! - setext 헤딩: 한 줄 문단(앞이 문서 처음·빈 줄·헤딩·펜스·주석) 바로 아래 `=` 줄(1단계)이나 `-` 줄(2단계).
@@ -43,6 +43,9 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use hapax_core::analysis::{Analyzer, Arm};
+use hapax_core::fields::{
+    atx_heading, comment_open, fence_closes, fence_open, paragraph_line, setext_underline,
+};
 
 use crate::secret;
 
@@ -382,117 +385,6 @@ fn cut(line: &str, center: Option<(usize, usize)>) -> (usize, usize, bool, bool)
         }
     };
     (offsets[from], offsets[to], from > 0, to < total)
-}
-
-/// ATX 헤딩이면 (단계, 글).
-fn atx_heading(line: &str) -> Option<(usize, String)> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    if indent > 3 {
-        return None;
-    }
-    let rest = &line[indent..];
-    let level = rest.len() - rest.trim_start_matches('#').len();
-    if !(1..=6).contains(&level) {
-        return None;
-    }
-    let after = &rest[level..];
-    if !(after.is_empty() || after.starts_with(' ') || after.starts_with('\t')) {
-        return None;
-    }
-    let mut title = after.trim_matches(|c| c == ' ' || c == '\t');
-    // 닫는 `#` 열: 공백 뒤에 오거나 제목 전체일 때만 뗀다.
-    let stripped = title.trim_end_matches('#');
-    if stripped.is_empty() {
-        title = "";
-    } else if stripped.len() < title.len() && stripped.ends_with([' ', '\t']) {
-        title = stripped.trim_end_matches([' ', '\t']);
-    }
-    Some((level, title.to_owned()))
-}
-
-/// 코드 펜스 여는 줄이면 (글자, 길이).
-fn fence_open(line: &str) -> Option<(char, usize)> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    if indent > 3 {
-        return None;
-    }
-    let rest = &line[indent..];
-    let c = rest.chars().next()?;
-    if c != '`' && c != '~' {
-        return None;
-    }
-    let run = rest.len() - rest.trim_start_matches(c).len();
-    if run < 3 {
-        return None;
-    }
-    // 백틱 펜스의 정보 문자열에는 백틱이 없다(CommonMark).
-    if c == '`' && rest[run..].contains('`') {
-        return None;
-    }
-    Some((c, run))
-}
-
-fn fence_closes(line: &str, (c, len): (char, usize)) -> bool {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    if indent > 3 {
-        return false;
-    }
-    let rest = &line[indent..];
-    let run = rest.len() - rest.trim_start_matches(c).len();
-    run >= len && rest[run..].trim_matches([' ', '\t']).is_empty()
-}
-
-/// setext 밑줄(`=` 줄은 1단계, `-` 줄은 2단계)이면 단계. 들여쓰기 3칸까지, 같은 글자만, 끝 공백 허용.
-fn setext_underline(line: &str) -> Option<usize> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    if indent > 3 {
-        return None;
-    }
-    let rest = line[indent..].trim_end_matches([' ', '\t']);
-    let c = rest.chars().next()?;
-    match c {
-        '=' | '-' if rest.chars().all(|x| x == c) => Some(if c == '=' { 1 } else { 2 }),
-        _ => None,
-    }
-}
-
-/// HTML 주석 여는 줄(들여쓰기 3칸까지 `<!--` 로 시작)이면 그 줄 안에서 닫히는가.
-fn comment_open(line: &str) -> Option<bool> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    let rest = line[indent..].strip_prefix("<!--")?;
-    (indent <= 3).then(|| rest.contains("-->"))
-}
-
-/// setext 헤딩의 글 줄이 될 수 있는 문단 줄인가. 빈 줄, 들여쓴 코드(4칸), ATX 헤딩, 펜스, 밑줄 모양, 인용, 목록
-/// 항목, HTML 주석은 아니다.
-fn paragraph_line(line: &str) -> bool {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    if line.trim().is_empty() || indent > 3 {
-        return false;
-    }
-    let rest = &line[indent..];
-    if atx_heading(line).is_some()
-        || fence_open(line).is_some()
-        || setext_underline(line).is_some()
-        || comment_open(line).is_some()
-        || rest.starts_with('>')
-    {
-        return false;
-    }
-    let marker_then_space = |after: &str| after.is_empty() || after.starts_with([' ', '\t']);
-    if let Some(after) = rest.strip_prefix(['-', '*', '+'])
-        && marker_then_space(after)
-    {
-        return false;
-    }
-    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    if (1..=9).contains(&digits)
-        && let Some(after) = rest[digits..].strip_prefix(['.', ')'])
-        && marker_then_space(after)
-    {
-        return false;
-    }
-    true
 }
 
 /// 헤딩 글 하나의 글자(char) 상한(`…` 포함).

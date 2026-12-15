@@ -19,6 +19,7 @@ hapax-bench core-tune --arm g [--split train] [--k1 … --b …]   # 격자 점�
 hapax-bench core-search --arm g --split dev --k1 0.9 --b 0.4 --latencies g.lat.tsv   # 질의별 지연도 쓴다
 hapax-bench core-fuse --run g.run --run m.run [--latencies g.lat.tsv --latencies m.lat.tsv] [--allow-ragged] --out rrf.run
 hapax-bench core-query-terms --arm m-mixed --split dev --out terms.tsv   # 질의 분석 결과(qid 탭 단어 …)
+hapax-bench field-stats --arm m-mixed --arm m --layout first-line [--every 10] [--threads 4]   # 필드 통계(집계)
 ```
 
 모든 명령은 `--cache <폴더>` 를 받는다.
@@ -45,6 +46,11 @@ hapax-bench core-query-terms --arm m-mixed --split dev --out terms.tsv   # 질�
 - 엔진 명령(`core-*`·`notes-core-*`)의 `--arm` 은 `ws`·`m`·`g`·`m-mixed` 다. `g`·`m-mixed` 는 W3 비교 팔이라([hapax-core 분석](../hapax-core/README.md#분석)) tantivy 기준선(`index`·`search`)과 `hapax` CLI 에는 없다.
 - `core-tune` 은 색인 하나를 열어 격자의 (k1, b)마다 분할의 모든 질의를 돌리고 nDCG@10·Recall@20·Recall@100·MRR@10 을 낸다. 격자 기본값은 k1 ∈ {0.6, 0.9, 1.2, 1.5} × b ∈ {0.3, 0.4, 0.5, 0.6, 0.75}, 분할 기본값은 train 이다. nDCG@10 이 가장 큰 점을 고르고, 같으면 (0.9, 0.4)에 가까운 점(1/100 단위 정수 거리), 그래도 같으면 k1·b 가 작은 점이다. run 파일은 쓰지 않는다. 고른 점의 run 은 `core-search` 로 만든다.
 - `core-fuse` 는 run 들을 RRF(`hapax_core::fusion`, k 60, 팔별 상위 100)로 합친다. 동점은 docid 오름차순이다. run 들의 질의(qid) 집합이 다르면 멈춘다. 결과가 없는 질의는 run 에 줄이 없으므로(MIRACL ws: dev 1·train 7 질의) 그런 run 을 합칠 때만 `--allow-ragged` 를 준다. `--latencies` 를 run 과 같은 순서로 하나씩 주면 질의마다 (구성 팔 지연의 합 + 합치는 시간)의 p50·p95 를 낸다. 팔을 한 스레드에서 차례로 돈 지연이다. 합치는 시간은 한 바퀴 데운 뒤 잰다.
+- `field-stats`·`notes-field-stats` 는 필드 규칙([hapax-core 필드](../hapax-core/README.md#필드))으로 나눈 말뭉치의 집계를 JSON 한 줄로 낸다. 분석기(`--arm`)·layout(`--layout`)을 여러 번 줄 수 있다. 색인은 만들지 않는다.
+  - 분석기마다: 문서 길이(Σdl, avgdl, p50·p90·p99·최대), 5.07×avgdl·12.73×avgdl 을 넘는 문서 수와 토큰 비중, I-9 불일치 문서 수(필드 토큰 열을 위치 순으로 합친 열 ≠ 글 전체 분석 열), I-1 위반 문서 수(필드 길이 합 ≠ dl).
+  - layout·필드마다: 가진 문서 수·비율, 평균(모든 문서로 나눈다)·p50·p90·p99·최대 길이, 토큰 비중. 필드 블록 항목 수(본문 밖 필드에 tf > 0 인 (단어, 문서) 쌍)와 전체 포스팅 수, 필드마다의 항목 수(`entries`).
+  - 분석 시간: 글 전체 분석과 layout 별 줄 단위 분석의 스레드 시간 합과 그 비(`per_line_over_whole`).
+  - 분위수는 선형 보간(Hyndman–Fan 7형)이다. `field-stats --every N` 은 N 개에 하나(0번부터)만 본다.
 - `core-oracle-check` 는 말뭉치를 다시 분석해 질의 단어의 tf·df·dl 을 센 oracle 과, 색인 파일을 읽는 엔진의 top-k 를 (docid, 점수 비트)까지 대조한다. df 와 (N, Σ dl) 도 맞춘다. 다르면 첫 어긋남을 보이고 실패한다. `--queries 0` 은 고른 분할의 질의 전부다. `--k1`·`--b` 는 같은 수만큼 짝지어 주거나 둘 다 뺀다(빼면 (1.2, 0.75)). 하나만 주면 오류다. `--delta` 를 주면 모든 (k1, b) 를 그 δ 의 BM25+ 로 대조하고, 출력의 점검마다 `scorer`·`delta` 를 적는다.
 - `--delta <δ>`(`core-search`·`core-oracle-check`·`notes-core-search`)는 BM25+ 의 δ 다([hapax-core 점수](../hapax-core/README.md#점수)). 유한한 0 이상(상한 1e6)이어야 하고, 음수·NaN·inf 는 거부한다. 빼면 BM25 그대로다.
   - 주면 run 이름·tag 의 variant 에 `-delta_<δ>` 를 붙인다(`core-m-k1_0.9-b_0.4-delta_1`, `--tantivy-lengths` 면 그 뒤에 `-tlen`). 출력 JSON 에 `scorer`(`bm25+`)·`delta` 를 더한다.
@@ -85,6 +91,7 @@ hapax-bench notes-analyze  --arm m-mixed --topics topics.tsv --out m-mixed.token
 hapax-bench notes-core-index  --corpus corpus.json --arm g          # hapax 엔진 팔(ws·m·g·m-mixed)
 hapax-bench notes-core-search --corpus corpus.json --arm g --k1 0.9 --b 0.4 [--delta 1] --topics topics.tsv --out g.run
 hapax-bench notes-fuse --corpus corpus.json --run g.run --run m.run [--allow-ragged] --out rrf-g-m.run   # RRF run
+hapax-bench notes-field-stats --corpus corpus.json --arm m-mixed --layout note --layout first-line   # 필드 통계(집계만 표준 출력)
 hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.run \
                   [--extra extra.tsv] [--needs needs.tsv] [--excerpt v2] \
                   [--max-packet-chars 150000] --out-dir packets                     # 판정 풀·묶음

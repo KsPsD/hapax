@@ -416,7 +416,8 @@ fn lowercase(text: &str) -> String {
     }
 }
 
-fn ws_tokens(text: &str, out: &mut Vec<Token>) {
+/// 위치 칸 수(버린 긴 토큰도 한 칸)를 돌려준다.
+fn ws_tokens(text: &str, out: &mut Vec<Token>) -> u32 {
     let mut position: u32 = 0;
     let mut push = |raw: &str, out: &mut Vec<Token>| {
         if raw.len() < WS_TOKEN_BYTES_LIMIT {
@@ -438,20 +439,24 @@ fn ws_tokens(text: &str, out: &mut Vec<Token>) {
     if let Some(from) = start {
         push(&text[from..], out);
     }
+    position
 }
 
-fn m_tokens(morph: &Morph, text: &str, out: &mut Vec<Token>) -> Result<()> {
+/// 위치 칸 수(= 낸 토큰 수)를 돌려준다.
+fn m_tokens(morph: &Morph, text: &str, out: &mut Vec<Token>) -> Result<u32> {
     let joined = morph.analyze(text)?;
     let pieces = joined
         .split(|c: char| c.is_ascii_whitespace())
         .filter(|piece| !piece.is_empty());
-    for (position, piece) in pieces.enumerate() {
+    let mut slots: u32 = 0;
+    for piece in pieces {
         out.push(Token {
             text: lowercase(piece),
-            position: position as u32,
+            position: slots,
         });
+        slots = slots.wrapping_add(1);
     }
-    Ok(())
+    Ok(slots)
 }
 
 /// G 가 한글로 보는 글자(아래 범위 가운데 `char::is_alphanumeric` 인 것, 한글 채움 글자([`is_hangul_filler`])는
@@ -550,7 +555,9 @@ fn g_class(c: char) -> GClass {
 ///
 /// NFC 정규화·폭 접기(NFKC)는 하지 않는다(ws·M 과 같다). 그래서 NFD 로 풀린 한글은 첫가끝 자모의 bigram 이 되고,
 /// 전각 라틴(`ＡＢ`)은 `ａｂ` 로 남는다.
-fn g_tokens(text: &str, out: &mut Vec<Token>) {
+///
+/// 위치 칸 수(버린 긴 토큰도 한 칸)를 돌려준다.
+fn g_tokens(text: &str, out: &mut Vec<Token>) -> u32 {
     struct State<'o> {
         out: &'o mut Vec<Token>,
         position: u32,
@@ -620,12 +627,15 @@ fn g_tokens(text: &str, out: &mut Vec<Token>) {
         state.word(&word);
     }
     state.flush_cjk();
+    state.position
 }
 
 /// M-mixed 토큰: [`Morph::mixed_pieces`] 를 소문자로 바꾸고 위치를 매긴다. 위치는 M 처럼 단어 순번이되 원형 뒤의 첫
 /// 조각은 원형과 같은 위치다. 같은 위치에 같은 단어가 또 오면(조각 하나짜리 원형) 한 번만 남긴다 — 색인은 한 단어의
 /// 위치가 엄격히 늘어야 한다.
-fn m_mixed_tokens(morph: &Morph, text: &str, out: &mut Vec<Token>) -> Result<()> {
+///
+/// 위치 칸 수(마지막 위치 + 1, 토큰이 없으면 0)를 돌려준다.
+fn m_mixed_tokens(morph: &Morph, text: &str, out: &mut Vec<Token>) -> Result<u32> {
     let start = out.len();
     // 지금 위치를 나누는 토큰들의 시작.
     let mut group = start;
@@ -644,7 +654,11 @@ fn m_mixed_tokens(morph: &Morph, text: &str, out: &mut Vec<Token>) -> Result<()>
         }
         out.push(Token { text, position });
     }
-    Ok(())
+    Ok(if out.len() > start {
+        position.wrapping_add(1)
+    } else {
+        0
+    })
 }
 
 /// 분석 코드의 논리를 바꾸면 올린다. 규칙 서술·의존성 판·유니코드 판·탐침 출력은 fingerprint 에 따로 들어가므로
@@ -707,13 +721,22 @@ impl Analyzer {
     /// 글을 토큰 열로 나눈다.
     pub fn tokens(&self, text: &str) -> Result<Vec<Token>> {
         let mut out = Vec::new();
-        match self.arm {
-            Arm::Ws => ws_tokens(text, &mut out),
-            Arm::M => m_tokens(self.morph()?, text, &mut out)?,
-            Arm::G => g_tokens(text, &mut out),
-            Arm::MMixed => m_mixed_tokens(self.morph()?, text, &mut out)?,
-        }
+        self.tokens_into(text, &mut out)?;
         Ok(out)
+    }
+
+    /// 글의 토큰을 `out` 뒤에 붙이고(위치는 이 글 안의 순번, 0부터) 이 글이 차지한 위치 칸 수를 돌려준다. 칸 수는
+    /// 다음 글을 이어 붙일 때 위치를 미는 양이다. ws·G 는 버린 긴 토큰의 칸도 세므로 마지막 토큰 위치 + 1 보다 클 수
+    /// 있다. M 은 토큰 수, M-mixed 는 마지막 위치 + 1(토큰이 없으면 0)이다.
+    ///
+    /// 필드 규칙([`crate::fields`])이 줄마다 분석해 이을 때 쓴다. 토큰은 [`Analyzer::tokens`] 와 같다.
+    pub fn tokens_into(&self, text: &str, out: &mut Vec<Token>) -> Result<u32> {
+        Ok(match self.arm {
+            Arm::Ws => ws_tokens(text, out),
+            Arm::M => m_tokens(self.morph()?, text, out)?,
+            Arm::G => g_tokens(text, out),
+            Arm::MMixed => m_mixed_tokens(self.morph()?, text, out)?,
+        })
     }
 
     /// 글을 단어 열로 나눈다(위치 없이). 질의 분석에 쓴다.

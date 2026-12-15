@@ -8,6 +8,7 @@
 //! - [`search`]: TAAT 전수 누적 BM25·BM25+([`search::Scorer`])와 상위 k 선택.
 //! - [`oracle`]: 압축·사전 없이 토큰 열에서 바로 채점하는 대조용 구현.
 //! - [`fusion`]: 팔별 상위 목록을 질의 때 합치는 RRF(Σ 1/(k + rank)).
+//! - [`fields`]: 색인 글을 줄 단위로 필드(title·heading·body)에 나누는 규칙(layout)과 필드별 토큰 열.
 //!
 //! ```no_run
 //! use hapax_core::analysis::{Analyzer, Arm};
@@ -27,6 +28,7 @@
 
 pub mod analysis;
 pub mod corpus;
+pub mod fields;
 pub mod fusion;
 pub mod index;
 pub mod oracle;
