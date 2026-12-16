@@ -111,6 +111,6 @@
    "configFile": "lakefile.lean"
   }
  ],
- "name": "hapax-proofs",
+ "name": "«hapax-proofs»",
  "lakeDir": ".lake"
 }

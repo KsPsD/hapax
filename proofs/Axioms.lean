@@ -4,6 +4,7 @@ import Hapax
 
 -- BM25 · BM25+
 #print axioms Hapax.idf_nonneg
+#print axioms Hapax.idf_pos
 #print axioms Hapax.sat_strictMono
 #print axioms Hapax.sat_lt_bound
 #print axioms Hapax.sat_subadd
@@ -18,6 +19,7 @@ import Hapax
 #print axioms Hapax.sat_incr_eq
 #print axioms Hapax.bm25plus_bound_le_uniform
 #print axioms Hapax.delta_one_suffices
+#print axioms Hapax.q_succ_sub_le
 #print axioms Hapax.lb2_bm25plus_uniform
 #print axioms Hapax.lb2_bm25_worst_iff
 #print axioms Hapax.lb2_worst_values

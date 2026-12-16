@@ -53,6 +53,14 @@ theorem idf_nonneg {N df : ℝ} (h0 : 0 ≤ df) (h1 : df ≤ N) : 0 ≤ idf N df
     apply div_nonneg <;> linarith
   linarith
 
+/-- 0 ≤ df ≤ N 이면 IDF 는 양수다. 그래서 단어가 있는 문서의 몫은 0 보다 크다(I-8 의 아래쪽). -/
+theorem idf_pos {N df : ℝ} (h0 : 0 ≤ df) (h1 : df ≤ N) : 0 < idf N df := by
+  unfold idf
+  apply Real.log_pos
+  have : 0 < (N - df + 0.5) / (df + 0.5) := by
+    apply div_pos <;> linarith
+  linarith
+
 theorem Bn_pos {b avg len : ℝ} (hb0 : 0 ≤ b) (hb1 : b ≤ 1) (ha : 0 < avg) (hL : 0 < len) :
     0 < Bn b avg len := by
   unfold Bn
@@ -82,7 +90,7 @@ theorem sat_lt_bound {k1 Kv x : ℝ} (hk : 0 < k1) (hK : 0 < Kv) (hx : 0 ≤ x) 
   nlinarith [mul_pos (by linarith : (0:ℝ) < k1 + 1) hK]
 
 /-- 부분가법성 `f(a + c) ≤ f(a) + f(c)`. 필드마다 따로 포화시켜 더하면, pseudo-tf 를 합친 뒤 한 번
-포화시키는 BM25F 보다 점수가 커진다. BM25F 가 포화를 한 번만 하는 까닭이다. -/
+포화시키는 BM25F 보다 점수가 크거나 같다. BM25F 가 포화를 한 번만 하는 까닭이다. -/
 theorem sat_subadd {k1 Kv a c : ℝ} (hk : 0 < k1) (hK : 0 < Kv) (ha : 0 ≤ a) (hc : 0 ≤ c) :
     (a + c) * (k1 + 1) / (a + c + Kv) ≤ a * (k1 + 1) / (a + Kv) + c * (k1 + 1) / (c + Kv) := by
   have h1 : a * (k1 + 1) / (a + c + Kv) ≤ a * (k1 + 1) / (a + Kv) :=
@@ -111,14 +119,16 @@ theorem q_eq_sat {k1 b avdl tf L : ℝ} (hk : 0 < k1) (htf : 0 ≤ tf) (hB : 0 <
   have h1 : tf + k1 * B ≠ 0 := by positivity
   rw [div_add' _ _ _ hB', div_mul_eq_mul_div, div_div_div_cancel_right₀ hB']
 
-/-! ## 2. LB2 (Lv·Zhai 2011) — D1 이 평균 길이일 때
+/-! ## 2. LB2 (Lv·Zhai 2011) — D1 이 평균 길이이고 q1 이 한 번일 때
 
-두 단어 질의 {q1, q2}, 두 단어의 IDF 가 같다(1 로 둔다). 문서는 (q1 횟수, q2 횟수, 길이)로 적는다.
-- D1 = (1, 0, |D1|), D2 = (x, 0, |D2|), 두 점수가 같다.
-- D1′ 은 D1 에 q1 을 하나 더한 것, D2′ 은 D2 에 q2 를 처음 넣은 것이다. 길이는 그대로 둔다.
+두 단어 질의 {q1, q2}, 두 단어의 IDF 가 같다(1 로 두고 약분한다). 문서는 (q1 횟수, q2 횟수, 길이)로 적는다.
+- 가정: D1 = (c1, 0, |D1|), D2 = (x, 0, |D2|), c1 > 0, x > 0, 두 점수가 같다.
+- D1′ 은 D1 에 q1 을 하나 더하고 질의어가 아닌 단어 하나를 뺀 것, D2′ 은 D2 에 q2 를 처음 넣고 질의어가 아닌
+  단어 하나를 뺀 것이다. 그래서 길이는 그대로다.
 - LB2: 새 단어를 덮는 쪽(D2′)이 같은 단어를 되풀이한 쪽(D1′)보다 높아야 한다.
 
-이 절은 |D1| = avdl 인 경우다. D1 의 길이까지 풀어 둔 것은 3절이다. -/
+이 절의 정리는 |D1| = avdl, c1 = 1 인 경우다(논문 식 (5)·(17)–(18) 의 유도와 같은 범위).
+|D1| 과 c1 ≥ 1 을 풀어 둔 것은 3절이다. -/
 
 /-- 두 단어 질의의 BM25 점수 -/
 def S2 (k1 b avdl c1 c2 L : ℝ) : ℝ := q k1 b avdl c1 L + q k1 b avdl c2 L
@@ -181,20 +191,6 @@ theorem lb2_bm25_iff {k1 b avdl L2 x : ℝ} (hk : 0 < k1) (hb0 : 0 < b) (hb1 : b
   unfold K
   exact bound_iff hk hb0 ha
 
-/-- `lb2_bm25_iff` 의 전제가 비어 있지 않다: 점수가 같은 D2 의 q1 횟수 x 가 있다(x = K/k1).
-x 는 실수다. tf 가 정수여야 하면 대부분의 길이에서 이런 D2 가 없다. -/
-theorem lb2_premise_nonvacuous {k1 b avdl L2 : ℝ} (hk : 0 < k1) (hb0 : 0 ≤ b) (hb1 : b ≤ 1)
-    (ha : 0 < avdl) (hL : 0 < L2) :
-    ∃ x > 0, S2 k1 b avdl 1 0 avdl = S2 k1 b avdl x 0 L2 := by
-  have hK : 0 < K k1 b avdl L2 := K_pos hk hb0 hb1 ha hL
-  refine ⟨K k1 b avdl L2 / k1, div_pos hK hk, ?_⟩
-  simp only [S2, q_zero, add_zero, q_one_avdl hk ha]
-  unfold q
-  have hk' : k1 ≠ 0 := hk.ne'
-  have hK' : K k1 b avdl L2 ≠ 0 := hK.ne'
-  field_simp
-  ring
-
 /-- (k1, b) = (1.2, 0.75) 의 문턱: 137/27 ≈ 5.07 × avdl. -/
 theorem lb2_threshold_1_2_0_75 :
     ((2 * (6/5:ℝ) + 2) / ((6/5) ^ 2 * (3/4)) + 1) = 137 / 27 := by norm_num
@@ -231,6 +227,24 @@ theorem lb2_bm25plus {δ k1 b avdl L2 x : ℝ} (hk : 0 < k1) (hb0 : 0 ≤ b) (hb
     unfold q; positivity
   rw [e2]
   linarith
+
+/-- LB2 의 전제가 비어 있지 않다: 어떤 D1 = (c1, 0, |D1|) 에 대해서도 점수가 같은 D2 의 q1 횟수
+x = c1·Bn(|D2|)/Bn(|D1|) 가 있다(|D1| = avdl, c1 = 1 이면 x = K(|D2|)/k1). BM25+ 에서도 같은 x 가 동점을 낸다.
+x 는 실수다. tf 가 정수여야 하면 대부분의 길이에서 이런 D2 가 없다. -/
+theorem lb2_premise_nonvacuous {k1 b avdl L1 L2 c1 : ℝ} (hk : 0 < k1) (hb0 : 0 ≤ b) (hb1 : b ≤ 1)
+    (ha : 0 < avdl) (hL1 : 0 < L1) (hL2 : 0 < L2) (hc : 0 < c1) :
+    ∃ x > 0, S2 k1 b avdl c1 0 L1 = S2 k1 b avdl x 0 L2 ∧
+      ∀ δ, S2p δ k1 b avdl c1 0 L1 = S2p δ k1 b avdl x 0 L2 := by
+  have hB1 : 0 < Bn b avdl L1 := Bn_pos hb0 hb1 ha hL1
+  have hB2 : 0 < Bn b avdl L2 := Bn_pos hb0 hb1 ha hL2
+  have hx : 0 < c1 * Bn b avdl L2 / Bn b avdl L1 := by positivity
+  have hq : q k1 b avdl c1 L1 = q k1 b avdl (c1 * Bn b avdl L2 / Bn b avdl L1) L2 := by
+    rw [q_eq_sat hk hc.le hB1, q_eq_sat hk hx.le hB2]
+    congr 1
+    field_simp
+  refine ⟨_, hx, ?_, fun δ => ?_⟩
+  · simp only [S2, q_zero, add_zero, hq]
+  · simp only [S2p, qPlus, if_neg hc.ne', if_neg hx.ne', ↓reduceIte, add_zero, hq]
 
 /-! ## 3. L1 — 포화 증분의 고른 상한
 
@@ -320,7 +334,7 @@ theorem delta_one_suffices {k1 : ℝ} (hk : k1 ≤ 2 + 2 * Real.sqrt 2) :
   have := mul_le_mul_of_nonneg_right (by linarith : k1 + 1 ≤ 3 + 2 * Real.sqrt 2) hs
   linarith [three_sub_mul_three_add]
 
-/-- δ 하한의 값: k1 0.9 에서 0.326, 1.2 에서 0.378, 1.5 에서 0.429(소수 셋째 자리에서 반올림). -/
+/-- L1 의 δ 조건(충분조건) `(k1+1)(3 − 2√2)` 의 값: k1 0.9 에서 0.326, 1.2 에서 0.378, 1.5 에서 0.429(소수 셋째 자리에서 반올림). -/
 theorem uniform_delta_values :
     (0.3255:ℝ) < (0.9 + 1) * (3 - 2 * Real.sqrt 2) ∧ (0.9 + 1) * (3 - 2 * Real.sqrt 2) < 0.3265 ∧
     (0.3770:ℝ) < (1.2 + 1) * (3 - 2 * Real.sqrt 2) ∧ (1.2 + 1) * (3 - 2 * Real.sqrt 2) < 0.3780 ∧
@@ -331,25 +345,31 @@ theorem uniform_delta_values :
   have hi : Real.sqrt 2 < 1.41422 := by nlinarith
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> nlinarith
 
-/-- **BM25+ 의 고른 δ 조건** `δ ≥ (k1+1)(3 − 2√2)` 이면 BM25+ 는 D1·D2 의 길이가 무엇이든 LB2 를 지킨다.
-2절의 `lb2_bm25plus` 는 |D1| = avdl 인 경우다. -/
-theorem lb2_bm25plus_uniform {δ k1 b avdl L1 L2 x : ℝ} (hk : 0 < k1) (hb0 : 0 ≤ b) (hb1 : b ≤ 1)
-    (ha : 0 < avdl) (hL1 : 0 < L1) (hL2 : 0 < L2) (hx : 0 < x)
-    (hδ : (k1 + 1) * (3 - 2 * Real.sqrt 2) ≤ δ)
-    (heq : S2p δ k1 b avdl 1 0 L1 = S2p δ k1 b avdl x 0 L2) :
-    S2p δ k1 b avdl 2 0 L1 < S2p δ k1 b avdl x 1 L2 := by
-  have hx1 : q k1 b avdl x L2 = q k1 b avdl 1 L1 := by
-    have h := heq
-    simp only [S2p, qPlus, if_neg one_ne_zero, if_neg hx.ne', ↓reduceIte, add_zero] at h
-    linarith
-  simp only [S2p, qPlus, if_neg (two_ne_zero : (2:ℝ) ≠ 0), if_neg hx.ne',
-    if_neg one_ne_zero, ↓reduceIte, add_zero, hx1]
-  have hB1 : 0 < Bn b avdl L1 := Bn_pos hb0 hb1 ha hL1
+/-- L1 을 BM25 몫에 쓴 꼴: q1 이 c1 ≥ 1 번 있는 문서에 하나를 더하면 몫이 `(k1+1)(3 − 2√2)` 보다 많이 늘지 않는다.
+`q(c, L) = sat(c/Bn)` 이고, `a = 1/Bn ≤ c1/Bn = x` 다. -/
+lemma q_succ_sub_le {k1 b avdl L1 c1 : ℝ} (hk : 0 < k1) (hB1 : 0 < Bn b avdl L1) (hc : 1 ≤ c1) :
+    q k1 b avdl (c1 + 1) L1 - q k1 b avdl c1 L1 ≤ (k1 + 1) * (3 - 2 * Real.sqrt 2) := by
   have ha1 : 0 < 1 / Bn b avdl L1 := div_pos one_pos hB1
-  have hincr := sat_incr_le hk ha1 le_rfl
-  have e2 : (2:ℝ) / Bn b avdl L1 = 1 / Bn b avdl L1 + 1 / Bn b avdl L1 := by ring
-  rw [← e2] at hincr
-  rw [← q_eq_sat hk zero_le_two hB1, ← q_eq_sat hk zero_le_one hB1] at hincr
+  have hxa : 1 / Bn b avdl L1 ≤ c1 / Bn b avdl L1 := div_le_div_of_nonneg_right hc hB1.le
+  have hincr := sat_incr_le hk ha1 hxa
+  rw [← add_div, ← q_eq_sat hk (by linarith) hB1, ← q_eq_sat hk (by linarith) hB1] at hincr
+  exact hincr
+
+/-- **BM25+ 의 고른 δ 조건** `δ ≥ (k1+1)(3 − 2√2)` 이면 BM25+ 는 |D1|·|D2| 와 D1 의 q1 횟수 c1 ≥ 1 이
+무엇이든 LB2 를 지킨다. 2절의 `lb2_bm25plus` 는 |D1| = avdl, c1 = 1 인 경우다. -/
+theorem lb2_bm25plus_uniform {δ k1 b avdl L1 L2 c1 x : ℝ} (hk : 0 < k1) (hb0 : 0 ≤ b) (hb1 : b ≤ 1)
+    (ha : 0 < avdl) (hL1 : 0 < L1) (hL2 : 0 < L2) (hc : 1 ≤ c1) (hx : 0 < x)
+    (hδ : (k1 + 1) * (3 - 2 * Real.sqrt 2) ≤ δ)
+    (heq : S2p δ k1 b avdl c1 0 L1 = S2p δ k1 b avdl x 0 L2) :
+    S2p δ k1 b avdl (c1 + 1) 0 L1 < S2p δ k1 b avdl x 1 L2 := by
+  have hc0 : c1 ≠ 0 := (by linarith : (0:ℝ) < c1).ne'
+  have hc1 : c1 + 1 ≠ 0 := (by linarith : (0:ℝ) < c1 + 1).ne'
+  have hx1 : q k1 b avdl x L2 = q k1 b avdl c1 L1 := by
+    have h := heq
+    simp only [S2p, qPlus, if_neg hc0, if_neg hx.ne', ↓reduceIte, add_zero] at h
+    linarith
+  simp only [S2p, qPlus, if_neg hc1, if_neg hx.ne', if_neg one_ne_zero, ↓reduceIte, add_zero, hx1]
+  have hincr := q_succ_sub_le hk (Bn_pos hb0 hb1 ha hL1) hc
   have hK : 0 < K k1 b avdl L2 := K_pos hk hb0 hb1 ha hL2
   have hpos : 0 < q k1 b avdl 1 L2 := by
     unfold q; positivity
@@ -403,12 +423,12 @@ lemma q_one_gt_iff {k1 Kv : ℝ} (hk : 0 < k1) (hK : 0 < Kv) :
     have h2 := mul_lt_mul_of_pos_left (by linarith : (3 - 2 * r) * (1 + Kv) < 1) hc
     nlinarith
 
-/-- **최악 문턱** `k1·(1 − b) < √2` 이면: 모든 |D1| 과 점수가 같은 모든 D2 에서 BM25 가 LB2 를 지킨다
-↔ `|D2| < T(k1, b)·avdl`. -/
+/-- **최악 문턱** `k1·(1 − b) < √2` 이면: 모든 |D1|, D1 의 모든 q1 횟수 c1 ≥ 1, 점수가 같은 모든 D2 에서
+BM25 가 LB2 를 지킨다 ↔ `|D2| < T(k1, b)·avdl`. 문턱을 내는 최악의 D1 은 c1 = 1 이다. -/
 theorem lb2_bm25_worst_iff {k1 b avdl L2 : ℝ} (hk : 0 < k1) (hb0 : 0 < b) (hb1 : b ≤ 1)
     (ha : 0 < avdl) (hL2 : 0 < L2) (hfeas : k1 * (1 - b) < Real.sqrt 2) :
-    (∀ L1 > 0, ∀ x > 0, S2 k1 b avdl 1 0 L1 = S2 k1 b avdl x 0 L2 →
-        S2 k1 b avdl 2 0 L1 < S2 k1 b avdl x 1 L2) ↔
+    (∀ L1 > 0, ∀ c1 ≥ 1, ∀ x > 0, S2 k1 b avdl c1 0 L1 = S2 k1 b avdl x 0 L2 →
+        S2 k1 b avdl (c1 + 1) 0 L1 < S2 k1 b avdl x 1 L2) ↔
       L2 < lb2WorstThreshold k1 b * avdl := by
   have hr0 := sqrt_two_pos
   have hK2 : 0 < K k1 b avdl L2 := K_pos hk hb0.le hb1 ha hL2
@@ -434,23 +454,19 @@ theorem lb2_bm25_worst_iff {k1 b avdl L2 : ℝ} (hk : 0 < k1) (hb0 : 0 < b) (hb1
       rw [q_eq_sat hk hx.le hB2, q_eq_sat hk zero_le_one hB1pos, hxdef]
       congr 1
       field_simp
-    have h := hall L1 hL1 x hx (by simp only [S2, q_zero, add_zero, hxq])
+    have h := hall L1 hL1 1 le_rfl x hx (by simp only [S2, q_zero, add_zero, hxq])
     simp only [S2, q_zero, add_zero, hxq] at h
     have hinv : 1 / Bn b avdl L1 = k1 / r := by rw [hB1]; field_simp
     have eq := sat_incr_eq hk
-    have e2 : (2:ℝ) / Bn b avdl L1 = 1 / Bn b avdl L1 + 1 / Bn b avdl L1 := by ring
-    rw [q_eq_sat hk zero_le_two hB1pos, q_eq_sat hk zero_le_one hB1pos, e2, hinv] at h
+    have e2 : ((1:ℝ) + 1) / Bn b avdl L1 = 1 / Bn b avdl L1 + 1 / Bn b avdl L1 := by ring
+    rw [q_eq_sat hk (by norm_num) hB1pos, q_eq_sat hk zero_le_one hB1pos, e2, hinv] at h
     linarith
-  · intro hgt L1 hL1 x hx heq
-    have hx1 : q k1 b avdl x L2 = q k1 b avdl 1 L1 := by
+  · intro hgt L1 hL1 c1 hc x hx heq
+    have hx1 : q k1 b avdl x L2 = q k1 b avdl c1 L1 := by
       simp only [S2, q_zero, add_zero] at heq
       exact heq.symm
     simp only [S2, q_zero, add_zero, hx1]
-    have hB1 : 0 < Bn b avdl L1 := Bn_pos hb0.le hb1 ha hL1
-    have ha1 : 0 < 1 / Bn b avdl L1 := div_pos one_pos hB1
-    have hincr := sat_incr_le hk ha1 le_rfl
-    have e2 : (2:ℝ) / Bn b avdl L1 = 1 / Bn b avdl L1 + 1 / Bn b avdl L1 := by ring
-    rw [← e2, ← q_eq_sat hk zero_le_two hB1, ← q_eq_sat hk zero_le_one hB1] at hincr
+    have hincr := q_succ_sub_le hk (Bn_pos hb0.le hb1 ha hL1) hc
     linarith
 
 /-- 최악 문턱의 값: (0.9, 0.4) 에서 11.91–11.92 × avdl, (1.2, 0.75) 에서 5.03–5.04 × avdl.
@@ -501,12 +517,7 @@ def bm25fTerm (k1 idf : ℝ) (w bf avg len tf : ι → ℝ) : ℝ :=
 def bm25fPlusTerm (δ k1 idf : ℝ) (w bf avg len tf : ι → ℝ) : ℝ :=
   if ∃ f, 0 < tf f then idf * (sat k1 (pseudoTf w bf avg len tf) + δ) else 0
 
-/-- 문서 점수 `Σ_t c_t·idf(t)·sat(x(t, d))` -/
-def bm25fScore {τ : Type*} (Q : Finset τ) (c idf : τ → ℝ) (k1 : ℝ) (w bf avg len : ι → ℝ)
-    (tf : τ → ι → ℝ) : ℝ :=
-  ∑ t ∈ Q, c t * bm25fTerm k1 (idf t) w bf avg len (tf t)
-
-/-- BM25F+ 문서 점수 -/
+/-- BM25F+ 문서 점수 `Σ_t c_t·bm25fPlusTerm(t, d)`. `tf t` 는 단어 t 의 필드별 tf 다. -/
 def bm25fPlusScore {τ : Type*} (Q : Finset τ) (c idf : τ → ℝ) (δ k1 : ℝ) (w bf avg len : ι → ℝ)
     (tf : τ → ι → ℝ) : ℝ :=
   ∑ t ∈ Q, c t * bm25fPlusTerm δ k1 (idf t) w bf avg len (tf t)
@@ -576,32 +587,66 @@ lemma pseudoTf_add_one [DecidableEq ι] {w bf avg len tf : ι → ℝ} (f : ι) 
   rw [hrest, Function.update_self]
   ring
 
-/-- **L1 의 BM25F+ 따름 — 같은 필드 안의 LB2** `δ ≥ (k1+1)(3 − 2√2)` 이면, D1 에 이미 q1 이 있는 필드 f 에
-q1 을 하나 더한 D1′ 은, 점수가 같던 D2 에 q2 를 처음 넣은 D2′ 보다 낮다.
-D1 의 필드 길이·가중치·`b_f`, D2 의 q1 pseudo-tf `x2`, q2 pseudo-tf `y` 는 무엇이든 된다.
+lemma bm25fPlusTerm_zero (δ k1 idf : ℝ) (w bf avg len : ι → ℝ) :
+    bm25fPlusTerm δ k1 idf w bf avg len 0 = 0 := by
+  simp [bm25fPlusTerm]
 
-범위: D1 에서 늘어나는 필드 f 에 q1 이 이미 있어야 한다(`1 ≤ tf f`). 다른 필드에만 있던 단어가 필드 f 에
-처음 나타나는 경우(필드를 넘는 증분)는 x < a 일 수 있어 이 명제 밖이다. -/
-theorem lb2_bm25fplus_same_field [DecidableEq ι] {δ k1 x2 y : ℝ} (hk : 0 < k1)
-    (hδ : (k1 + 1) * (3 - 2 * Real.sqrt 2) ≤ δ) {w bf avg len tf : ι → ℝ}
-    (hw : ∀ g, 0 < w g) (hB : ∀ g, 0 < tf g → 0 < Bn (bf g) (avg g) (len g))
-    (f : ι) (hf : 1 ≤ tf f) (hy : 0 < y)
-    (heq : sat k1 (pseudoTf w bf avg len tf) + δ = sat k1 x2 + δ) :
-    sat k1 (pseudoTf w bf avg len (Function.update tf f (tf f + 1))) + δ <
-      (sat k1 x2 + δ) + (sat k1 y + δ) := by
-  have hf0 : 0 < tf f := by linarith
-  have hBf := hB f hf0
+/-- **L1 의 BM25F+ 따름 — 같은 필드 안의 LB2** 두 단어 질의 {q1, q2}(같은 IDF, c_t = 1)를 BM25F+ 문서 점수로 본다.
+`tf1`·`tf2` 는 D1·D2 에서 q1 의 필드별 tf, `tfq2` 는 D2′ 에서 q2 의 필드별 tf 다.
+- 가정: D1 의 필드 f 에 q1 이 이미 있다(`1 ≤ tf1 f`), D1·D2 에 q2 는 없다, 두 점수가 같다.
+- 결론: D1 의 필드 f 에 q1 을 하나 더한 D1′ 은, D2 에 q2 를 처음 넣은 D2′ 보다 낮다.
+- 질의어가 아닌 단어를 하나씩 빼서 길이를 맞춘다고 보고, 필드 길이 `len1`·`len2` 는 그대로 둔다.
+- D1 의 필드 길이·가중치·`b_f`, D2 의 q1 tf, D2′ 의 q2 tf 는 무엇이든 된다.
+
+범위: 필드 f 에 q1 이 이미 있어야 한다. 다른 필드에만 있던 단어가 필드 f 에 처음 나타나는 경우(필드를 넘는
+증분)는 x < a 일 수 있어 이 명제 밖이다. -/
+theorem lb2_bm25fplus_same_field [DecidableEq ι] {δ k1 idf : ℝ} (hk : 0 < k1) (hidf : 0 < idf)
+    (hδ : (k1 + 1) * (3 - 2 * Real.sqrt 2) ≤ δ) {w bf avg len1 len2 tf1 tf2 tfq2 : ι → ℝ}
+    (hw : ∀ g, 0 < w g) (hB1 : ∀ g, 0 < tf1 g → 0 < Bn (bf g) (avg g) (len1 g))
+    (hB2 : ∀ g, 0 < tfq2 g → 0 < Bn (bf g) (avg g) (len2 g))
+    (f : ι) (hf : 1 ≤ tf1 f) (hq2 : ∃ g, 0 < tfq2 g)
+    (heq : bm25fPlusScore univ (fun _ => 1) (fun _ => idf) δ k1 w bf avg len1 ![tf1, 0] =
+      bm25fPlusScore univ (fun _ => 1) (fun _ => idf) δ k1 w bf avg len2 ![tf2, 0]) :
+    bm25fPlusScore univ (fun _ => 1) (fun _ => idf) δ k1 w bf avg len1
+        ![Function.update tf1 f (tf1 f + 1), 0] <
+      bm25fPlusScore univ (fun _ => 1) (fun _ => idf) δ k1 w bf avg len2 ![tf2, tfq2] := by
+  simp only [bm25fPlusScore, Fin.sum_univ_two, Matrix.cons_val_zero, Matrix.cons_val_one,
+    one_mul, bm25fPlusTerm_zero, add_zero] at heq ⊢
+  have hf0 : 0 < tf1 f := by linarith
+  have hBf := hB1 f hf0
   have hwf := hw f
-  rw [pseudoTf_add_one f hf0]
-  have ha : 0 < w f / Bn (bf f) (avg f) (len f) := div_pos hwf hBf
-  have hxa : w f / Bn (bf f) (avg f) (len f) ≤ pseudoTf w bf avg len tf := by
-    have h1 : w f / Bn (bf f) (avg f) (len f) ≤ w f * tf f / Bn (bf f) (avg f) (len f) := by
+  -- D1 과 D1′ 의 q1 기여
+  have hT1 : bm25fPlusTerm δ k1 idf w bf avg len1 tf1 =
+      idf * (sat k1 (pseudoTf w bf avg len1 tf1) + δ) := by
+    unfold bm25fPlusTerm; rw [if_pos ⟨f, hf0⟩]
+  have hT1' : bm25fPlusTerm δ k1 idf w bf avg len1 (Function.update tf1 f (tf1 f + 1)) =
+      idf * (sat k1 (pseudoTf w bf avg len1 tf1 + w f / Bn (bf f) (avg f) (len1 f)) + δ) := by
+    unfold bm25fPlusTerm
+    rw [if_pos ⟨f, by rw [Function.update_self]; linarith⟩, pseudoTf_add_one f hf0]
+  -- D2′ 의 q2 기여는 idf·δ 보다 크다
+  obtain ⟨g, hg⟩ := hq2
+  have hBg := hB2 g hg
+  have hwg := hw g
+  have hP2 : 0 < pseudoTf w bf avg len2 tfq2 :=
+    lt_of_lt_of_le (by positivity) (field_le_pseudoTf hw hB2 g hg)
+  have hTq : bm25fPlusTerm δ k1 idf w bf avg len2 tfq2 =
+      idf * (sat k1 (pseudoTf w bf avg len2 tfq2) + δ) := by
+    unfold bm25fPlusTerm; rw [if_pos ⟨g, hg⟩]
+  -- L1
+  have ha : 0 < w f / Bn (bf f) (avg f) (len1 f) := div_pos hwf hBf
+  have hxa : w f / Bn (bf f) (avg f) (len1 f) ≤ pseudoTf w bf avg len1 tf1 := by
+    have h1 : w f / Bn (bf f) (avg f) (len1 f) ≤ w f * tf1 f / Bn (bf f) (avg f) (len1 f) := by
       apply div_le_div_of_nonneg_right _ hBf.le
       nlinarith
-    exact le_trans h1 (field_le_pseudoTf hw hB f hf0)
+    exact le_trans h1 (field_le_pseudoTf hw hB1 f hf0)
   have hincr := sat_incr_le hk ha hxa
-  have hsy := sat_pos hk hy
-  linarith
+  have hsy := sat_pos hk hP2
+  rw [hT1', hTq]
+  rw [hT1] at heq
+  have h1 := mul_le_mul_of_nonneg_left (by linarith : sat k1 (pseudoTf w bf avg len1 tf1 +
+      w f / Bn (bf f) (avg f) (len1 f)) + δ ≤ (sat k1 (pseudoTf w bf avg len1 tf1) + δ) + δ) hidf.le
+  have h2 := mul_lt_mul_of_pos_left (by linarith : δ < sat k1 (pseudoTf w bf avg len2 tfq2) + δ) hidf
+  nlinarith
 
 end Fields
 
