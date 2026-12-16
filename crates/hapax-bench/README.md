@@ -20,6 +20,9 @@ hapax-bench core-search --arm m-mixed --layout first-line --split dev --k1 0.9 -
 hapax-bench core-oracle-check --arm m-mixed --layout first-line --split train --split dev --queries 0 \
             --k1 0.9 --field-b 0.5,0.4 --field-w 2,1 [--delta 1]   # BM25F(+) 엔진 = oracle
 hapax-bench core-tune --arm g [--split train] [--k1 … --b …]   # 격자 점마다 지표, 고른 (k1, b)
+hapax-bench core-stage-tune --arm m --tune bm25f|bm25-plus|bm25 [--threads 4]   # W4 단계 조정(train 만, 아래)
+hapax-bench core-index  --arm m --text no-title     # A1: 제목 줄을 뺀 색인 core-m-notitle.idx(본문만)
+hapax-bench core-search --arm m --text no-title --split dev --k1 0.9 --b 0.4   # run variant core-m-notitle-…
 hapax-bench core-search --arm g --split dev --k1 0.9 --b 0.4 --latencies g.lat.tsv   # 질의별 지연도 쓴다
 hapax-bench core-fuse --run g.run --run m.run [--latencies g.lat.tsv --latencies m.lat.tsv] [--allow-ragged] --out rrf.run
 hapax-bench core-query-terms --arm m-mixed --split dev --out terms.tsv   # 질의 분석 결과(qid 탭 단어 …)
@@ -49,6 +52,18 @@ hapax-bench field-stats --arm m-mixed --arm m --layout first-line [--every 10] [
   - `--tantivy-lengths` 는 실험용이다. 채점 길이를 tantivy 의 1바이트 fieldnorm 으로 양자화해, 베이스라인과의 차이 가운데 그 몫만 떼어 잰다.
 - 엔진 명령(`core-*`·`notes-core-*`)의 `--arm` 은 `ws`·`m`·`g`·`m-mixed` 다. `g`·`m-mixed` 는 W3 비교 팔이라([hapax-core 분석](../hapax-core/README.md#분석)) tantivy 기준선(`index`·`search`)과 `hapax` CLI 에는 없다.
 - `core-tune` 은 색인 하나를 열어 격자의 (k1, b)마다 분할의 모든 질의를 돌리고 nDCG@10·Recall@20·Recall@100·MRR@10 을 낸다. 격자 기본값은 k1 ∈ {0.6, 0.9, 1.2, 1.5} × b ∈ {0.3, 0.4, 0.5, 0.6, 0.75}, 분할 기본값은 train 이다. nDCG@10 이 가장 큰 점을 고르고, 같으면 (0.9, 0.4)에 가까운 점(1/100 단위 정수 거리), 그래도 같으면 k1·b 가 작은 점이다. run 파일은 쓰지 않는다. 고른 점의 run 은 `core-search` 로 만든다.
+- `core-stage-tune` 은 W4 단계 조정(결정 028, 좌표 상승 한 바퀴)이다. 출발점은 고정 θ(k1 0.9, 모든 b_f 0.4, 모든 w_f 1, `w_body` 는 늘 1)다. 단계마다 그 단계의 좌표만 움직이고 나머지는 앞 단계의 선택을 쓴다. `core-tune` 의 출력·고르기 규칙은 그대로다(이전 결과 문서의 재현용).
+  - `--tune bm25f`(F): `first-line` 색인. S1 `w_title` {1,2,3,5,8} → S2 `b_title` {0,0.4,0.75} → S3 `k1` {0.6,0.9,1.2,1.5} × `b_body` {0.3,0.4,0.5,0.6,0.75} → S4 S1 선택의 이웃(각 축 ±1칸, 격자 밖은 뺀다). 노트(`notes-core-tune`)는 `note` 색인이고 S1 에 `w_heading` {1,2,3,5}, S2 에 `b_heading` {0,0.4,0.75} 가 더해진다. FP 는 고른 θ 에 `--delta 1` 을 얹는다(출력의 `fp_search_args`, 다시 조정하지 않는다).
+  - `--tune bm25`(A0t)·`--tune bm25-plus`(P, δ 1): 판 1 색인에서 S3 격자(`k1` × `b`)만.
+  - 목적은 nDCG@10(판정 없는 문서는 0)이다. 그 단계 최댓값 M 에서 `M − x ≤ 0.005` 인 점은 동점이다(경계 포함, f64 끝자리 오차를 덮으려고 1e-12 를 더해 견준다). 동점이면 (1) 그 단계 출발점에 가까운 점(축마다 격자 칸 수 차이의 제곱합), (2) 그래도 같으면 좌표 순서대로 사전식으로 작은 값이다. 좌표 순서는 S1·S4 `w_title`, `w_heading` / S2 `b_title`, `b_heading` / S3 `k1`, `b_body`(BM25(+)는 `k1`, `b`)다.
+  - 격자는 넓히지 않는다. 고른 점이 축의 첫 칸·끝 칸이면 단계의 `edge` 에 `low`·`high` 로 적는다(S4 는 S1 의 전체 격자 기준).
+  - 출력 JSON: 단계마다 `axes`(좌표·격자), `start`, `points`(격자점마다 nDCG@10·Recall@20·Recall@100·MRR@10·judged@10), `max_ndcg10`, `ties`, `chosen`, `moved`, `edge`, 그 단계 뒤의 `theta`. 끝에 고른 θ(`chosen`)와 그 θ 의 run 을 만드는 인자(`search_args`)가 있다.
+  - 조정 입력은 고정이다. MIRACL 은 train 만 받는다(`--split dev` 는 거부한다). 노트(`notes-core-tune`)는 나눔 파일의 `dev` 만 받는다(인자로 열지 않는다). 질의 파일에 나눔 파일에 없는 qid 나 `dev` 가 아닌 qid(잠금 등)가 하나라도 있으면 사본·색인을 읽기 전에 멈춘다. qrels 는 `hapax-eval` 과 같게 다 읽은 뒤 질의 파일의 qid 로 거른다.
+  - 출력의 `inputs` 칸에 입력 지문이 있다: `topics_sha256`·`qrels_sha256`(노트는 `split_sha256` 도), 조정에 쓴(거른) 판정의 `qrels_fingerprint`(`Qrels::fingerprint`, 16진수), 색인 파일 이름 `index` 와 헤더 체크섬 `index_checksum`. θ 를 얼릴 때 이 칸을 그대로 옮긴다.
+  - 격자 점을 스레드로 나눠 돌린다. 점마다 검색기가 따로라 결과는 스레드 수와 상관없다(`secs` 만 다르다).
+- `--text no-title`(`core-index`·`core-search`·`notes-core-index`·`notes-core-search`)은 A1(제목 줄을 뺀 색인, layout `single` 만)이다. MIRACL 은 `text` 만, 노트는 색인 글의 첫 줄(파일 이름, `file_text` 가 떼는 줄)을 뺀다.
+  - 색인 파일은 `core-<팔>-notitle.idx`, run variant·tag 는 `core-<팔>-notitle-<채점>` 이다. 출력·조건 파일에 `"text": "no-title"` 이 든다. 빼면(`full`) 이름·바이트·출력이 그 전과 같다.
+  - 헤더 지문: MIRACL 은 본문만의 입력 열 sha256(`MIRACL_INPUT_NO_TITLE` 에 고정), 노트는 sha256(`hapax-notes-text-no-title\0` ‖ `file_text` 탐침 셋(첫 줄이 이름, 이름만, 이름이 아닌 첫 줄)의 출력마다 `\0` 을 붙인 것 ‖ 사본 sha256)이다. 그래서 A1 색인을 A0 자리에 두거나 그 반대면 검색이 멈춘다. 노트 조건 파일의 `condition.corpus` 는 같은 사본(`notes:<sha256>`)이라 `pool`·`notes-fuse` 에 A0 run 과 함께 넣을 수 있고, variant 로 갈린다.
 - `core-fuse` 는 run 들을 RRF(`hapax_core::fusion`, k 60, 팔별 상위 100)로 합친다. 동점은 docid 오름차순이다. run 들의 질의(qid) 집합이 다르면 멈춘다. 결과가 없는 질의는 run 에 줄이 없으므로(MIRACL ws: dev 1·train 7 질의) 그런 run 을 합칠 때만 `--allow-ragged` 를 준다. `--latencies` 를 run 과 같은 순서로 하나씩 주면 질의마다 (구성 팔 지연의 합 + 합치는 시간)의 p50·p95 를 낸다. 팔을 한 스레드에서 차례로 돈 지연이다. 합치는 시간은 한 바퀴 데운 뒤 잰다.
 - `field-stats`·`notes-field-stats` 는 필드 규칙([hapax-core 필드](../hapax-core/README.md#필드))으로 나눈 말뭉치의 집계를 JSON 한 줄로 낸다. 분석기(`--arm`)·layout(`--layout`)을 여러 번 줄 수 있다. 색인은 만들지 않는다.
   - 분석기마다: 문서 길이(Σdl, avgdl, p50·p90·p99·최대), 5.07×avgdl·12.73×avgdl 을 넘는 문서 수와 토큰 비중, I-9 불일치 문서 수(필드 토큰 열을 위치 순으로 합친 열 ≠ 글 전체 분석 열), I-1 위반 문서 수(필드 길이 합 ≠ dl).
@@ -80,7 +95,8 @@ hapax-bench field-stats --arm m-mixed --arm m --layout first-line [--every 10] [
 │   ├── index-ws/                   # index 가 만든 색인
 │   ├── index-m/
 │   ├── core-<팔>.idx               # core-index 가 만든 hapax 엔진 색인(파일 하나, ws·m·g·m-mixed)
-│   └── core-<팔>-<layout>.idx      # core-index --layout first-line·note 가 만든 판 2 필드 색인
+│   ├── core-<팔>-<layout>.idx      # core-index --layout first-line·note 가 만든 판 2 필드 색인
+│   └── core-<팔>-notitle.idx       # core-index --text no-title 이 만든 A1 색인(본문만)
 └── runs/miracl-ko-<split>-<arm>.run
 ```
 
@@ -103,6 +119,9 @@ hapax-bench notes-core-index  --corpus corpus.json --arm m-mixed --layout note [
 hapax-bench notes-core-search --corpus corpus.json --arm m-mixed --layout note --k1 0.9 --field-b 0.4,0.4,0.4 --field-w 1,1,1 \
                               --topics topics.tsv --out f.run
 hapax-bench notes-fuse --corpus corpus.json --run g.run --run m.run [--allow-ragged] --out rrf-g-m.run   # RRF run
+hapax-bench notes-core-tune --corpus corpus.json --arm m-mixed --tune bm25f --topics dev.tsv --qrels all.qrels \
+                            --split split.tsv                # 단계 조정(집계만). 나눔 dev 밖의 qid 가 있으면 멈춘다
+hapax-bench notes-core-index --corpus corpus.json --arm m-mixed --text no-title   # A1 색인
 hapax-bench notes-field-stats --corpus corpus.json --arm m-mixed --layout note --layout first-line   # 필드 통계(집계만 표준 출력)
 hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.run \
                   [--extra extra.tsv] [--needs needs.tsv] [--excerpt v2] \

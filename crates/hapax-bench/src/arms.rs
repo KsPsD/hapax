@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 
 use crate::baseline::{Condition, Hits};
+use crate::engine::Text;
 use crate::miracl::{self, Split};
 use crate::notes;
 
@@ -99,6 +100,14 @@ pub struct TuneArgs {
 /// (고른 점의 run 은 `core-search` 로 만든다). 격자 점을 스레드로 나눈다(점마다 검색기·누적기가 따로다).
 pub fn core_tune(data: &Path, args: &TuneArgs) -> Result<Value> {
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
+    // 격자 점은 색인을 열기 전에 본다(다른 명령과 같다).
+    let mut points = Vec::new();
+    for &k1 in &args.k1 {
+        for &b in &args.b {
+            points.push(Bm25::new(k1, b)?);
+        }
+    }
+    ensure!(!points.is_empty(), "격자가 비었다");
     let analyzer = Analyzer::new(args.arm)?;
     let index = Index::open(&crate::engine::index_path(data, args.arm, Layout::Single))?;
     crate::engine::check_index(&index, &analyzer, Layout::Single)?;
@@ -107,13 +116,6 @@ pub fn core_tune(data: &Path, args: &TuneArgs) -> Result<Value> {
         .into_iter()
         .map(|(qid, text)| Ok((qid, analyzer.terms(&text)?)))
         .collect::<Result<_>>()?;
-    let mut points = Vec::new();
-    for &k1 in &args.k1 {
-        for &b in &args.b {
-            points.push(Bm25::new(k1, b)?);
-        }
-    }
-    ensure!(!points.is_empty(), "격자가 비었다");
     let start = Instant::now();
     let chunk = points.len().div_ceil(args.threads.max(1));
     let metrics = [
@@ -386,7 +388,36 @@ pub fn core_query_terms(data: &Path, arm: Arm, split: Split, out: &Path) -> Resu
 /// 노트 사본의 hapax 엔진 색인 경로: `$CACHE/notes/<이름>/core-<팔>.idx`(판 1), 필드 색인은
 /// `core-<팔>-<layout>.idx`(판 2).
 pub fn notes_index_path(base: &Path, arm: Arm, layout: Layout) -> PathBuf {
-    base.join(crate::engine::index_file(arm, layout))
+    notes_index_path_with(base, arm, layout, Text::Full)
+}
+
+/// 색인 글 규칙까지 받는 [`notes_index_path`]. A1(`no-title`)은 `core-<팔>-notitle.idx` 다.
+pub fn notes_index_path_with(base: &Path, arm: Arm, layout: Layout, text: Text) -> PathBuf {
+    base.join(crate::engine::index_file_with(arm, layout, text))
+}
+
+/// 노트 A1 지문에 넣는 [`notes::file_text`] 탐침: (상대 경로, 사본 글). 첫 줄이 이름, 이름만, 이름이 아닌 첫 줄.
+const FILE_TEXT_PROBES: [(&str, &str); 3] =
+    [("a/T.md", "T\nX"), ("a/T.md", "T"), ("a/T.md", "Y\nX")];
+
+/// 노트 색인 헤더의 말뭉치 fingerprint. `full` 은 사본 sha256 그대로다. `no-title`(A1)은
+/// sha256(`hapax-notes-text-no-title\0` ‖ 탐침마다 `file_text` 출력 ‖ `\0` ‖ 사본 sha256 32바이트)다. `full`
+/// 색인과 겹치지 않고, `file_text` 규칙이 탐침에서 달라지면 지문도 달라진다.
+fn notes_corpus_bytes(fingerprint: &str, text: Text) -> Result<[u8; 32]> {
+    let snapshot = snapshot_bytes(fingerprint)?;
+    Ok(match text {
+        Text::Full => snapshot,
+        Text::NoTitle => {
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(format!("hapax-notes-text-{}\0", text.name()).as_bytes());
+            for (relative, body) in FILE_TEXT_PROBES {
+                hasher.update(notes::file_text(relative, body).as_bytes());
+                hasher.update([0]);
+            }
+            hasher.update(snapshot);
+            hasher.finalize().into()
+        }
+    })
 }
 
 /// 사본 sha256(16진수 64자)을 색인 헤더의 말뭉치 fingerprint 32바이트로.
@@ -405,10 +436,14 @@ fn snapshot_bytes(fingerprint: &str) -> Result<[u8; 32]> {
 /// `notes-core-index`: 얼린 노트 사본을 hapax 엔진으로 색인한다. 헤더의 말뭉치 fingerprint 는 사본 파일의 sha256 이다.
 /// `layout` 이 `single` 이 아니면 판 2(필드 색인)다. 출력은 집계(크기·시간·불변조건)뿐이다. `compare_single` 이면 같은
 /// 분석기의 판 1 색인과 문서 블록·위치 블록을 견준다(I-3).
+///
+/// `text` 가 `no-title` 이면 A1 색인이다: 문서 글에서 첫 줄(파일 이름 줄)을 [`notes::file_text`] 로 떼고
+/// `core-<팔>-notitle.idx` 에 쓴다. 헤더의 말뭉치 fingerprint 는 [`notes_corpus_bytes`] 다.
 pub fn notes_core_index(
     base: &Path,
     arm: Arm,
     layout: Layout,
+    text: Text,
     threads: usize,
     compare_single: bool,
 ) -> Result<Value> {
@@ -416,18 +451,26 @@ pub fn notes_core_index(
         !(compare_single && layout == Layout::Single),
         "--compare-single 은 판 2 필드 색인(--layout first-line·note)에만 쓴다 — single 은 판 1 이라 자기 자신과 견주게 된다"
     );
+    text.check_layout(layout)?;
     let snapshot = notes::read_snapshot(base)?;
     let analyzer = Analyzer::new(arm)?;
     let docs: Vec<(&str, &str)> = snapshot
         .passages
         .iter()
-        .map(|p| (p.docid.as_str(), p.text.as_str()))
+        .zip(&snapshot.paths)
+        .map(|(p, (_, relative))| {
+            let body = match text {
+                Text::Full => p.text.as_str(),
+                Text::NoTitle => notes::file_text(relative, &p.text),
+            };
+            (p.docid.as_str(), body)
+        })
         .collect();
     let mut builder = index::Builder::new(&analyzer, threads)?
         .with_layout(layout)?
-        .with_corpus_fingerprint(snapshot_bytes(&snapshot.fingerprint)?);
+        .with_corpus_fingerprint(notes_corpus_bytes(&snapshot.fingerprint, text)?);
     builder.add(&docs)?;
-    let path = notes_index_path(base, arm, layout);
+    let path = notes_index_path_with(base, arm, layout, text);
     let stats = builder.write(&path)?;
     let mut out = json!({
         "arm": arm.name(),
@@ -436,6 +479,7 @@ pub fn notes_core_index(
         "index": path.display().to_string(),
         "build": stats,
     });
+    crate::engine::add_text(&mut out, text);
     if layout != Layout::Single || compare_single {
         let start = Instant::now();
         let index = Index::open(&path)?;
@@ -457,10 +501,32 @@ pub fn notes_core_index(
     Ok(out)
 }
 
+/// 노트 사본의 색인이 지금 분석기·layout·사본(`full` 색인 글)에서 나온 것인지 본다.
+pub(crate) fn check_notes_index(
+    index: &Index,
+    analyzer: &Analyzer,
+    layout: Layout,
+    snapshot: &str,
+) -> Result<()> {
+    index::ensure_header(index.header(), analyzer.arm(), &analyzer.fingerprint()?)?;
+    index::ensure_layout(index.header(), layout)?;
+    ensure!(
+        index.header().corpus == notes_corpus_bytes(snapshot, Text::Full)?,
+        "색인이 다른 사본(지금 사본 {snapshot})이나 다른 색인 글 규칙으로 만든 것이다 — notes-core-index 를 다시 돌려라"
+    );
+    Ok(())
+}
+
 /// hapax 엔진 run 의 조건. `pool` 은 `condition.corpus` 가 지금 사본(`notes:<sha256>`)인지 본다.
-fn engine_condition(arm: Arm, scorer: Scorer, analysis: &[u8; 32], snapshot: &str) -> Condition {
+fn engine_condition(
+    arm: Arm,
+    text: Text,
+    scorer: Scorer,
+    analysis: &[u8; 32],
+    snapshot: &str,
+) -> Condition {
     Condition {
-        variant: crate::engine::variant(arm, scorer),
+        variant: crate::engine::variant_with(arm, text, scorer),
         analyzer: hex(analysis),
         corpus: format!("notes:{snapshot}"),
     }
@@ -470,6 +536,8 @@ pub struct NotesSearchArgs<'a> {
     pub arm: Arm,
     /// 색인의 layout(`single` 이면 판 1 색인)
     pub layout: Layout,
+    /// 색인 글 규칙(`no-title` 이면 A1 색인)
+    pub text: Text,
     pub k1: f64,
     /// BM25(+) 의 b. BM25F 면 `None`
     pub b: Option<f64>,
@@ -496,24 +564,28 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
         &args.field_w,
         args.delta,
     )?;
+    args.text.check_layout(args.layout)?;
     let snapshot = notes::fingerprint(&base.join(notes::SNAPSHOT_FILE))?;
     let analyzer = Analyzer::new(args.arm)?;
     let analysis = analyzer.fingerprint()?;
-    let path = notes_index_path(base, args.arm, args.layout);
+    let path = notes_index_path_with(base, args.arm, args.layout, args.text);
     let index = Index::open(&path).with_context(|| {
         format!(
-            "{} — notes-core-index --arm {} --layout {} 를 먼저 돌려라",
+            "{} — notes-core-index --arm {} --layout {} --text {} 를 먼저 돌려라",
             path.display(),
             args.arm.name(),
-            args.layout.name()
+            args.layout.name(),
+            args.text.name()
         )
     })?;
     index::ensure_header(index.header(), args.arm, &analysis)?;
     index::ensure_layout(index.header(), args.layout)?;
     ensure!(
-        index.header().corpus == snapshot_bytes(&snapshot)?,
-        "{} 는 다른 사본으로 만든 색인이다(지금 사본 {snapshot}) — notes-core-index 를 다시 돌려라",
-        path.display()
+        index.header().corpus == notes_corpus_bytes(&snapshot, args.text)?,
+        "{} 는 다른 사본이나 다른 색인 글 규칙(지금 --text {})으로 만든 색인이다(지금 사본 {snapshot}) — \
+         notes-core-index 를 다시 돌려라",
+        path.display(),
+        args.text.name()
     );
     let topics_sha256 = sha256_file(args.topics)?;
     let topics = crate::pool::read_unique_pairs(args.topics)?;
@@ -530,7 +602,7 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
             .collect::<Result<Hits>>()?;
         results.push((qid.clone(), hits));
     }
-    let condition = engine_condition(args.arm, scorer, &analysis, &snapshot);
+    let condition = engine_condition(args.arm, args.text, scorer, &analysis, &snapshot);
     crate::write_run(args.out, &engine_tag(&condition.variant), &results)?;
     let run_sha256 = sha256_file(args.out)?;
     let mut cond = json!({
@@ -545,6 +617,7 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
         "queries": topics.len(),
     });
     crate::engine::add_layout(&mut cond, args.layout);
+    crate::engine::add_text(&mut cond, args.text);
     crate::engine::add_scorer(&mut cond, scorer);
     fs::write(
         crate::run_condition_path(args.out),
@@ -560,6 +633,7 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
         "run_sha256": run_sha256,
     });
     crate::engine::add_layout(&mut report, args.layout);
+    crate::engine::add_text(&mut report, args.text);
     crate::engine::add_scorer(&mut report, scorer);
     Ok(report)
 }
@@ -933,7 +1007,7 @@ mod tests {
 
         let mut outs = Vec::new();
         for arm in [Arm::G, Arm::M] {
-            let index = notes_core_index(&base, arm, Layout::Single, 2, false).unwrap();
+            let index = notes_core_index(&base, arm, Layout::Single, Text::Full, 2, false).unwrap();
             assert_eq!(index["docs"], 3);
             let out = tmp.join(format!("runs/{}.run", arm.name()));
             let report = notes_core_search(
@@ -941,6 +1015,7 @@ mod tests {
                 &NotesSearchArgs {
                     arm,
                     layout: Layout::Single,
+                    text: Text::Full,
                     k1: 0.9,
                     b: Some(0.4),
                     field_b: Vec::new(),
@@ -1054,6 +1129,7 @@ mod tests {
             &NotesSearchArgs {
                 arm: Arm::G,
                 layout: Layout::Single,
+                text: Text::Full,
                 k1: 0.9,
                 b: Some(0.4),
                 field_b: Vec::new(),
@@ -1077,6 +1153,7 @@ mod tests {
             &NotesSearchArgs {
                 arm: Arm::M,
                 layout: Layout::Single,
+                text: Text::Full,
                 k1: 0.9,
                 b: Some(0.4),
                 field_b: Vec::new(),
@@ -1123,6 +1200,7 @@ mod tests {
             &NotesSearchArgs {
                 arm: Arm::G,
                 layout: Layout::Single,
+                text: Text::Full,
                 k1: 0.9,
                 b: Some(0.4),
                 field_b: Vec::new(),
@@ -1149,6 +1227,7 @@ mod tests {
             &NotesSearchArgs {
                 arm: Arm::M,
                 layout: Layout::Single,
+                text: Text::Full,
                 k1: 0.9,
                 b: Some(0.4),
                 field_b: Vec::new(),
@@ -1188,6 +1267,7 @@ mod tests {
             &NotesSearchArgs {
                 arm: Arm::G,
                 layout: Layout::Single,
+                text: Text::Full,
                 k1: 1.2,
                 b: Some(0.75),
                 field_b: Vec::new(),
@@ -1227,6 +1307,7 @@ mod tests {
             &NotesSearchArgs {
                 arm: Arm::G,
                 layout: Layout::Single,
+                text: Text::Full,
                 k1: 0.9,
                 b: Some(0.4),
                 field_b: Vec::new(),
@@ -1268,13 +1349,14 @@ mod tests {
         notes::write_snapshot(&base, &notes::read(&config).unwrap()).unwrap();
         let topics = tmp.join("topics.tsv");
         fs::write(&topics, "q1\t검색 엔진\nq2\t낱말\n").unwrap();
-        notes_core_index(&base, Arm::M, Layout::Single, 1, false).unwrap();
+        notes_core_index(&base, Arm::M, Layout::Single, Text::Full, 1, false).unwrap();
         let search = |delta: Option<f64>, out: &Path| {
             notes_core_search(
                 &base,
                 &NotesSearchArgs {
                     arm: Arm::M,
                     layout: Layout::Single,
+                    text: Text::Full,
                     k1: 0.9,
                     b: Some(0.4),
                     field_b: Vec::new(),
@@ -1376,6 +1458,7 @@ mod tests {
             &NotesSearchArgs {
                 arm: Arm::M,
                 layout: Layout::Single,
+                text: Text::Full,
                 k1: 0.9,
                 b: Some(0.4),
                 field_b: Vec::new(),
@@ -1388,6 +1471,165 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("0 이상"), "{error:#}");
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// `core-tune` 은 격자 점을 색인을 열기 전에 본다(PR #22 fix 보고): 없는 데이터 폴더여도 격자 오류가 먼저 난다.
+    #[test]
+    fn core_tune_checks_the_grid_before_opening_the_index() {
+        let nowhere =
+            std::env::temp_dir().join(format!("hapax-arms-tune-nowhere-{}", std::process::id()));
+        assert!(!nowhere.exists());
+        let tune = |k1: Vec<f64>, b: Vec<f64>| {
+            let args = TuneArgs {
+                arm: Arm::M,
+                split: Split::Train,
+                k1,
+                b,
+                k: 100,
+                threads: 1,
+            };
+            format!("{:#}", core_tune(&nowhere, &args).unwrap_err())
+        };
+        let error = tune(vec![0.9, 1.2], vec![0.4, 1.5]);
+        assert!(error.contains("b 1.5"), "{error}");
+        let error = tune(vec![-1.0], vec![0.4]);
+        assert!(error.contains("k1"), "{error}");
+        let error = tune(Vec::new(), vec![0.4]);
+        assert!(error.contains("격자가 비었다"), "{error}");
+        // 격자가 맞으면 그다음에야 색인을 찾는다.
+        let error = tune(vec![0.9], vec![0.4]);
+        assert!(error.contains("core-m.idx"), "{error}");
+    }
+
+    /// A1(`--text no-title`): 노트 색인 글에서 첫 줄(파일 이름)만 뗀다. 색인 파일·헤더 지문·variant·조건 파일이
+    /// A0 와 갈린다.
+    #[test]
+    fn notes_no_title_index_drops_the_file_name_line() {
+        let tmp = std::env::temp_dir().join(format!("hapax-arms-notitle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("notes");
+        fs::create_dir_all(root.join("모음")).unwrap();
+        fs::write(root.join("모음/무궁화.md"), "꽃이 피었습니다\n둘째 줄 꽃\n").unwrap();
+        fs::write(root.join("장미.md"), "# 장미\n가시가 있는 꽃\n").unwrap();
+        let config =
+            CorpusConfig::from_json(&json!({ "name": "synthetic", "root": root }).to_string())
+                .unwrap();
+        let base = crate::notes_dir(&tmp.join("cache"), &config);
+        let fingerprint = notes::write_snapshot(&base, &notes::read(&config).unwrap()).unwrap();
+        let full = notes_core_index(&base, Arm::Ws, Layout::Single, Text::Full, 1, false).unwrap();
+        assert!(full.get("text").is_none());
+        let a1 = notes_core_index(&base, Arm::Ws, Layout::Single, Text::NoTitle, 1, false).unwrap();
+        assert_eq!(a1["text"], "no-title");
+        assert!(
+            a1["index"]
+                .as_str()
+                .unwrap()
+                .ends_with("core-ws-notitle.idx")
+        );
+        let full_index = Index::open(&notes_index_path(&base, Arm::Ws, Layout::Single)).unwrap();
+        let a1_index = Index::open(&notes_index_path_with(
+            &base,
+            Arm::Ws,
+            Layout::Single,
+            Text::NoTitle,
+        ))
+        .unwrap();
+        // 파일 이름에만 있는 단어(무궁화)는 A1 에 없고, 본문 단어는 그대로다. H1(# 장미)은 본문이라 남는다.
+        assert!(full_index.term("무궁화").unwrap().is_some());
+        assert!(a1_index.term("무궁화").unwrap().is_none());
+        assert_eq!(a1_index.term("장미").unwrap().unwrap().df, 1);
+        assert_eq!(
+            a1_index.term("꽃").unwrap().unwrap().df,
+            full_index.term("꽃").unwrap().unwrap().df
+        );
+        assert_eq!(a1_index.num_docs(), full_index.num_docs());
+        // 문서마다 줄어든 길이 = 파일 이름 줄의 토큰 수(무궁화 1, 장미 1).
+        assert_eq!(full_index.total_tokens() - a1_index.total_tokens(), 2);
+        // A1 지문의 고정값(탐침 출력 "X", "", "Y\nX" 가 들어간다).
+        assert_eq!(
+            hex(&notes_corpus_bytes(&"00".repeat(32), Text::NoTitle).unwrap()),
+            "8a5cc895b6a0c669a91a64fa6e699846fc8d646e2bee30554ece46fe5d015955"
+        );
+        // 헤더 지문: A1 은 사본 sha256 이 아니다.
+        assert_eq!(
+            full_index.header().corpus,
+            snapshot_bytes(&fingerprint).unwrap()
+        );
+        assert_ne!(a1_index.header().corpus, full_index.header().corpus);
+        // run: variant·tag·조건 파일이 A1 을 드러낸다.
+        let topics = tmp.join("topics.tsv");
+        fs::write(&topics, "q1\t꽃\nq2\t무궁화\n").unwrap();
+        let search = |text, out: &Path| {
+            notes_core_search(
+                &base,
+                &NotesSearchArgs {
+                    arm: Arm::Ws,
+                    layout: Layout::Single,
+                    text,
+                    k1: 0.9,
+                    b: Some(0.4),
+                    field_b: Vec::new(),
+                    field_w: Vec::new(),
+                    delta: None,
+                    topics: &topics,
+                    k: 10,
+                    out,
+                },
+            )
+        };
+        let a1_run = tmp.join("runs/a1.run");
+        let report = search(Text::NoTitle, &a1_run).unwrap();
+        assert_eq!(report["text"], "no-title");
+        let cond = read_condition(&a1_run).unwrap();
+        assert_eq!(cond["condition"]["variant"], "core-ws-notitle-k1_0.9-b_0.4");
+        assert_eq!(cond["text"], "no-title");
+        assert_eq!(cond["condition"]["corpus"], format!("notes:{fingerprint}"));
+        assert!(
+            fs::read_to_string(&a1_run)
+                .unwrap()
+                .lines()
+                .all(|line| line.ends_with(" hapax-core-ws-notitle-k1_0.9-b_0.4"))
+        );
+        let run = Run::from_path(&a1_run).unwrap();
+        assert!(
+            run.ranking("q2").is_empty(),
+            "A1 은 파일 이름 단어로 찾지 못한다"
+        );
+        let a0_run = tmp.join("runs/a0.run");
+        search(Text::Full, &a0_run).unwrap();
+        assert_eq!(
+            Run::from_path(&a0_run).unwrap().ranking("q2"),
+            [notes::docid("모음/무궁화.md")]
+        );
+        assert!(read_condition(&a0_run).unwrap().get("text").is_none());
+        // 두 run 은 조건이 달라 같이 합칠 수 있고, 풀에도 같이 들어간다(같은 사본).
+        notes_fuse(
+            &base,
+            &NotesFuseArgs {
+                runs: &[a0_run.clone(), a1_run.clone()],
+                rrf_k: 60,
+                depth: 10,
+                k: 10,
+                allow_ragged: false,
+                out: &tmp.join("runs/rrf.run"),
+            },
+        )
+        .unwrap();
+        // A1 색인 파일을 A0 자리에 두면 헤더 지문이 달라 멈춘다.
+        fs::copy(
+            notes_index_path_with(&base, Arm::Ws, Layout::Single, Text::NoTitle),
+            notes_index_path(&base, Arm::Ws, Layout::Single),
+        )
+        .unwrap();
+        let error = format!("{:#}", search(Text::Full, &a0_run).unwrap_err());
+        assert!(error.contains("색인 글 규칙"), "{error}");
+        // A1 은 판 1 에만.
+        let error = format!(
+            "{:#}",
+            notes_core_index(&base, Arm::Ws, Layout::Note, Text::NoTitle, 1, false).unwrap_err()
+        );
+        assert!(error.contains("--layout single"), "{error}");
         fs::remove_dir_all(&tmp).unwrap();
     }
 

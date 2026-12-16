@@ -76,6 +76,7 @@ mod query;
 mod seeds;
 #[cfg(test)]
 mod testutil;
+mod tune;
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -146,6 +147,10 @@ enum Command {
         /// `core-<arm>-<layout>.idx` 다
         #[arg(long, value_enum, default_value_t = Layout::Single)]
         layout: Layout,
+        /// 색인 글 규칙. `full`(기본)은 지금 색인 글, `no-title` 은 제목 줄을 뺀 글(A1, `core-<arm>-notitle.idx`,
+        /// layout single 만)이다
+        #[arg(long, value_enum, default_value_t = engine::Text::Full)]
+        text: engine::Text,
         /// 같은 분석기의 판 1 색인과 문서 블록·위치 블록·문서 길이·id 바이트를 견준다(I-3)
         #[arg(long)]
         compare_single: bool,
@@ -162,6 +167,10 @@ enum Command {
         /// `core-<arm>-<layout>.idx` 다
         #[arg(long, value_enum, default_value_t = Layout::Single)]
         layout: Layout,
+        /// 색인 글 규칙. `full`(기본)은 지금 색인 글, `no-title` 은 제목 줄을 뺀 글(A1, `core-<arm>-notitle.idx`,
+        /// layout single 만)이다
+        #[arg(long, value_enum, default_value_t = engine::Text::Full)]
+        text: engine::Text,
         #[arg(long, value_enum)]
         split: Split,
         #[arg(long)]
@@ -585,6 +594,47 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         threads: usize,
     },
+    /// W4 단계 조정(결정 028): `--tune bm25f` 는 first-line 색인에서 S1(w_title) → S2(b_title) → S3(k1 × b_body) →
+    /// S4(S1 선택의 이웃), `bm25`·`bm25-plus`(δ 1)는 판 1 색인에서 S3 만 돈다. 출발점은 고정 θ(k1 0.9, b 0.4, w 1),
+    /// 목적은 nDCG@10, 동점 폭 0.005(출발점에 가까운 점, 그다음 작은 값). 단계별 격자 전체를 JSON 으로 낸다
+    CoreStageTune {
+        #[arg(long, value_enum)]
+        arm: arms::EngineArm,
+        #[arg(long, value_enum)]
+        tune: tune::Family,
+        /// 조정 분할. train 만 받는다(dev 는 비교용이라 거부한다)
+        #[arg(long, value_enum, default_value_t = Split::Train)]
+        split: Split,
+        #[arg(long, default_value_t = 100)]
+        k: usize,
+        /// 격자 점을 나눠 도는 스레드 수(결과는 스레드 수와 상관없다)
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+    /// 노트 사본에서 W4 단계 조정을 돈다(`--tune bm25f` 는 note 색인, title·heading 두 필드). 질의 파일의 qid 가 모두
+    /// 나눔 파일의 dev 여야 한다 — 잠금 등 다른 나눔의 qid 나 나눔 파일에 없는 qid 가 하나라도 있으면 아무것도
+    /// 돌리기 전에 멈춘다. qrels 는 질의 파일의 qid 줄만 쓴다. 출력은 집계(격자 점의 평균 지표, judged@10 포함)뿐이다
+    NotesCoreTune {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long, value_enum)]
+        arm: arms::EngineArm,
+        #[arg(long, value_enum)]
+        tune: tune::Family,
+        /// 질의 TSV(qid 탭 질의)
+        #[arg(long)]
+        topics: PathBuf,
+        /// 판정(TREC qrels). 판정 없는 문서는 0 으로 센다
+        #[arg(long)]
+        qrels: PathBuf,
+        /// 나눔 TSV(qid 탭 나눔 …, 평가셋의 split.tsv). 조정 나눔은 dev 로 고정이다(인자로 열지 않는다)
+        #[arg(long)]
+        split: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        k: usize,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
     /// MIRACL run 들을 RRF(Σ 1/(k + rank), 팔별 상위 depth)로 합쳐 run 을 쓴다. 동점은 docid 오름차순이다.
     /// `--latencies` 를 run 마다 주면 질의마다 (구성 팔 지연의 합 + 합치는 시간)의 분위수를 낸다
     CoreFuse {
@@ -616,6 +666,10 @@ enum Command {
         /// `core-<arm>-<layout>.idx` 다
         #[arg(long, value_enum, default_value_t = Layout::Single)]
         layout: Layout,
+        /// 색인 글 규칙. `full`(기본)은 지금 색인 글, `no-title` 은 제목 줄을 뺀 글(A1, `core-<arm>-notitle.idx`,
+        /// layout single 만)이다
+        #[arg(long, value_enum, default_value_t = engine::Text::Full)]
+        text: engine::Text,
         /// 같은 분석기의 판 1 색인과 문서 블록·위치 블록 바이트를 견준다(I-3, 집계만 낸다)
         #[arg(long)]
         compare_single: bool,
@@ -633,6 +687,10 @@ enum Command {
         /// `core-<arm>-<layout>.idx` 다
         #[arg(long, value_enum, default_value_t = Layout::Single)]
         layout: Layout,
+        /// 색인 글 규칙. `full`(기본)은 지금 색인 글, `no-title` 은 제목 줄을 뺀 글(A1, `core-<arm>-notitle.idx`,
+        /// layout single 만)이다
+        #[arg(long, value_enum, default_value_t = engine::Text::Full)]
+        text: engine::Text,
         #[arg(long)]
         k1: f64,
         /// BM25(+) 의 b(BM25F 면 빼고 --field-b·--field-w)
@@ -1010,15 +1068,18 @@ fn main() -> Result<()> {
         Command::CoreIndex {
             arm,
             layout,
+            text,
             compare_single,
             threads,
         } => {
-            let stats = engine::core_index(&data, arm.arm(), layout, threads, compare_single)?;
+            let stats =
+                engine::core_index(&data, arm.arm(), layout, text, threads, compare_single)?;
             println!("{}", serde_json::to_string(&stats)?);
         }
         Command::CoreSearch {
             arm,
             layout,
+            text,
             split,
             k1,
             b,
@@ -1033,6 +1094,7 @@ fn main() -> Result<()> {
             let args = engine::SearchArgs {
                 arm: arm.arm(),
                 layout,
+                text,
                 split,
                 k1,
                 b,
@@ -1784,6 +1846,50 @@ fn main() -> Result<()> {
                 serde_json::to_string(&arms::core_tune(&data, &args)?)?
             );
         }
+        Command::CoreStageTune {
+            arm,
+            tune,
+            split,
+            k,
+            threads,
+        } => {
+            let report = tune::core_stage_tune(
+                &data,
+                &tune::StageTuneArgs {
+                    arm: arm.arm(),
+                    family: tune,
+                    split,
+                    k,
+                    threads,
+                },
+            )?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        Command::NotesCoreTune {
+            corpus,
+            arm,
+            tune,
+            topics,
+            qrels,
+            split,
+            k,
+            threads,
+        } => {
+            let config = notes::CorpusConfig::from_path(&corpus)?;
+            let report = tune::notes_core_tune(
+                &notes_dir(&cache, &config),
+                &tune::NotesTuneArgs {
+                    arm: arm.arm(),
+                    family: tune,
+                    topics: &topics,
+                    qrels: &qrels,
+                    split: &split,
+                    k,
+                    threads,
+                },
+            )?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
         Command::CoreFuse {
             runs,
             latencies,
@@ -1808,19 +1914,22 @@ fn main() -> Result<()> {
             corpus,
             arm,
             layout,
+            text,
             compare_single,
             threads,
         } => {
             let config = notes::CorpusConfig::from_path(&corpus)?;
             let base = notes_dir(&cache, &config);
             ensure_private(&base)?;
-            let report = arms::notes_core_index(&base, arm.arm(), layout, threads, compare_single)?;
+            let report =
+                arms::notes_core_index(&base, arm.arm(), layout, text, threads, compare_single)?;
             println!("{}", serde_json::to_string(&report)?);
         }
         Command::NotesCoreSearch {
             corpus,
             arm,
             layout,
+            text,
             k1,
             b,
             field_b,
@@ -1837,6 +1946,7 @@ fn main() -> Result<()> {
                 &arms::NotesSearchArgs {
                     arm: arm.arm(),
                     layout,
+                    text,
                     k1,
                     b,
                     field_b: optional_list(field_b.as_deref())?,
