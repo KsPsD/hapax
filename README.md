@@ -168,7 +168,7 @@ flowchart LR
 | [`crates/hapax-bench`](crates/hapax-bench) | 벤치: MIRACL-ko 받기·검증, tantivy BM25 베이스라인(ws·M), hapax 엔진 색인·검색·oracle 대조, CLI 지연 측정 |
 | [`datasets/`](datasets) | 공개 데이터 매니페스트(URL·크기·sha256). 데이터 자체는 저장소에 넣지 않는다 |
 | [`results/`](results) | 측정 기록: 수치, 해석, 재현 절차 |
-| `proofs/` | Lean 4 + Mathlib 증명(3주 차부터) |
+| [`proofs/`](proofs) | Lean 4 + Mathlib 증명: BM25·BM25+·BM25F 의 성질(LB2 문턱, δ 하한, 필드 바닥), nDCG ≤ 1, 가지치기 안전 조건. 정리와 코드·가설의 연결은 [proofs/README.md](proofs/README.md) |
 
 ## 로드맵
 
