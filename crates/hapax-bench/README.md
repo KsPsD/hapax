@@ -15,6 +15,10 @@ hapax-bench core-index  --arm m [--threads 4]       # → $CACHE/miracl-ko/core-
 hapax-bench core-search --arm m --split dev --k1 0.9 --b 0.4 [--delta 1] [--k 100] [--out x.run]
 hapax-bench core-oracle-check --arm m --split train --split dev --queries 0 \
             --k1 1.2 --b 0.75 --k1 0.9 --b 0.4 [--delta 1]   # 엔진 top-100 = oracle top-100 (docid·점수 비트)
+hapax-bench core-index  --arm m-mixed --layout first-line [--compare-single]   # 판 2 필드 색인 core-m-mixed-first-line.idx
+hapax-bench core-search --arm m-mixed --layout first-line --split dev --k1 0.9 --field-b 0.5,0.4 --field-w 2,1 [--delta 1]
+hapax-bench core-oracle-check --arm m-mixed --layout first-line --split train --split dev --queries 0 \
+            --k1 0.9 --field-b 0.5,0.4 --field-w 2,1 [--delta 1]   # BM25F(+) 엔진 = oracle
 hapax-bench core-tune --arm g [--split train] [--k1 … --b …]   # 격자 점마다 지표, 고른 (k1, b)
 hapax-bench core-search --arm g --split dev --k1 0.9 --b 0.4 --latencies g.lat.tsv   # 질의별 지연도 쓴다
 hapax-bench core-fuse --run g.run --run m.run [--latencies g.lat.tsv --latencies m.lat.tsv] [--allow-ragged] --out rrf.run
@@ -55,6 +59,10 @@ hapax-bench field-stats --arm m-mixed --arm m --layout first-line [--every 10] [
 - `--delta <δ>`(`core-search`·`core-oracle-check`·`notes-core-search`)는 BM25+ 의 δ 다([hapax-core 점수](../hapax-core/README.md#점수)). 유한한 0 이상(상한 1e6)이어야 하고, 음수·NaN·inf 는 거부한다. 빼면 BM25 그대로다.
   - 주면 run 이름·tag 의 variant 에 `-delta_<δ>` 를 붙인다(`core-m-k1_0.9-b_0.4-delta_1`, `--tantivy-lengths` 면 그 뒤에 `-tlen`). 출력 JSON 에 `scorer`(`bm25+`)·`delta` 를 더한다.
   - 빼면 run 이름·바이트·조건 파일·출력 JSON 이 `--delta` 가 생기기 전과 같다.
+- `--layout <single|first-line|note>`(`core-index`·`core-search`·`core-oracle-check`·`notes-core-index`·`notes-core-search`)는 색인의 필드 규칙이다([hapax-core 필드](../hapax-core/README.md#필드)). 기본 `single` 은 판 1 색인이고 파일 이름·출력이 그 전과 같다. `first-line`·`note` 는 판 2 필드 색인 `core-<팔>-<layout>.idx` 라 판 1 색인과 섞이지 않는다. 검색 명령은 색인 헤더의 layout·layout fingerprint 를 확인한다.
+  - `core-index`·`notes-core-index` 출력에는 구역 크기(`build.bytes`: 사전·포스팅 머리·문서 블록·필드 블록·위치 블록·문서 길이·필드 길이)와 `invariants.fields`(필드 블록 항목 수, 필드별 tf ≥ 1·tf = 1 쌍 수, 필드별 Σ len)가 있다. `first-line` 이면 `field_block_encodings` 가 지금 부호화(tf 1 표지)와 mask 비트 + tf 부호화의 크기를 견준다. `--compare-single` 은 같은 분석기의 판 1 색인과 단어마다 문서 블록·위치 블록 바이트와 문서 길이·id 를 견준다(I-3, 다르면 실패). 노트 쪽 출력은 집계뿐이다.
+  - 판 2 색인에서 낸 BM25(+) run 은 tag·바이트가 판 1 run 과 같다(I-4). `core-search` 의 기본 run 이름에만 `-on_<layout>` 을 붙여 판 1 run 을 덮지 않는다.
+- `--field-b`·`--field-w`(쉼표 목록, 필드 번호 순 — `first-line` 은 title,body, `note` 는 title,heading,body)를 주면 BM25F 다(`--delta` 면 BM25F+, `--b` 는 주지 않는다). variant 는 `core-<팔>-bm25f_<layout>-k1_<k1>-b_<b…>-w_<w…>[-delta_<δ>]`, 출력·조건 파일에 `scorer`(`bm25f`·`bm25f+`)·`field_b`·`field_w`·`layout`(·`delta`)이 든다. `core-oracle-check` 는 `--k1`·`--field-b`·`--field-w` 를 같은 수만큼 짝지어 여러 θ 를 한 번에 본다. w_f 는 1e-6 이상 1e6 이하(0·NaN·inf 는 거부), b_f 는 0 이상 1 이하다.
 
 ## 캐시
 
@@ -71,7 +79,8 @@ hapax-bench field-stats --arm m-mixed --arm m --layout first-line [--every 10] [
 │   ├── corpus/  topics/  qrels/    # fetch 가 받은 원본(sha256 대조)
 │   ├── index-ws/                   # index 가 만든 색인
 │   ├── index-m/
-│   └── core-<팔>.idx               # core-index 가 만든 hapax 엔진 색인(파일 하나, ws·m·g·m-mixed)
+│   ├── core-<팔>.idx               # core-index 가 만든 hapax 엔진 색인(파일 하나, ws·m·g·m-mixed)
+│   └── core-<팔>-<layout>.idx      # core-index --layout first-line·note 가 만든 판 2 필드 색인
 └── runs/miracl-ko-<split>-<arm>.run
 ```
 
@@ -90,6 +99,9 @@ hapax-bench notes-search   --corpus corpus.json --arm m --topics topics.tsv --ou
 hapax-bench notes-analyze  --arm m-mixed --topics topics.tsv --out m-mixed.tokens.tsv   # 질의 토큰 열(qid 탭 토큰 공백 구분, ws·m·g·m-mixed)
 hapax-bench notes-core-index  --corpus corpus.json --arm g          # hapax 엔진 팔(ws·m·g·m-mixed)
 hapax-bench notes-core-search --corpus corpus.json --arm g --k1 0.9 --b 0.4 [--delta 1] --topics topics.tsv --out g.run
+hapax-bench notes-core-index  --corpus corpus.json --arm m-mixed --layout note [--compare-single]   # 판 2 필드 색인
+hapax-bench notes-core-search --corpus corpus.json --arm m-mixed --layout note --k1 0.9 --field-b 0.4,0.4,0.4 --field-w 1,1,1 \
+                              --topics topics.tsv --out f.run
 hapax-bench notes-fuse --corpus corpus.json --run g.run --run m.run [--allow-ragged] --out rrf-g-m.run   # RRF run
 hapax-bench notes-field-stats --corpus corpus.json --arm m-mixed --layout note --layout first-line   # 필드 통계(집계만 표준 출력)
 hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.run \

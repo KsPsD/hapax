@@ -190,30 +190,10 @@ fn doc_stats(analyzer: &Analyzer, layouts: &[Layout], text: &str) -> Result<DocS
     })
 }
 
-/// 필드 열을 위치 순으로 합친 열이 `whole` 과 같은가(단어·위치). 같은 위치의 토큰은 한 줄 안이라 한 필드에 있고,
-/// 필드 안에서는 줄 순서 그대로다.
+/// 필드 열을 위치 순으로 합친 열([`FieldTokens::merged`], 판 2 색인이 문서 블록·위치 블록에 쓰는 열)이 `whole` 과
+/// 같은가(단어·위치).
 pub fn same_sequence(fields: &FieldTokens, whole: &[Token]) -> bool {
-    let total: usize = fields.fields.iter().map(Vec::len).sum();
-    if total != whole.len() {
-        return false;
-    }
-    let mut cursors = vec![0usize; fields.fields.len()];
-    for expected in whole {
-        let next = fields
-            .fields
-            .iter()
-            .enumerate()
-            .filter_map(|(f, tokens)| tokens.get(cursors[f]).map(|t| (t.position, f)))
-            .min();
-        let Some((_, f)) = next else {
-            return false;
-        };
-        if fields.fields[f][cursors[f]] != *expected {
-            return false;
-        }
-        cursors[f] += 1;
-    }
-    true
+    fields.merged() == whole
 }
 
 fn spread(values: &mut [f64]) -> Value {

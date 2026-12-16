@@ -1,13 +1,13 @@
 # hapax-core
 
-hapax 검색 엔진의 핵심이다. 평문을 분석해 단일 파일 역색인으로 만들고, TAAT BM25(또는 BM25+)로 찾는다. tantivy 에 기대지 않는다.
+hapax 검색 엔진의 핵심이다. 평문을 분석해 단일 파일 역색인으로 만들고, TAAT BM25(또는 BM25+·BM25F·BM25F+)로 찾는다. tantivy 에 기대지 않는다.
 
 | 모듈 | 내용 |
 |---|---|
 | `analysis` | 글 → 토큰 열(단어, 위치). `Arm::Ws`(tantivy `default` 와 같은 토큰 열), `Arm::M`(lindera ko-dic + Nori 기본값), `Arm::G`(한글·한자 bigram, 가로 공백 접기), `Arm::MMixed`(M + 복합어 원형) |
 | `vbyte` | u32 VByte 부호화 |
-| `index` | 빌드(분석 → `HashMap` 누적 → 정렬 → `fst::Map` + VByte 포스팅·위치 → 파일 하나), 이전 색인과의 병합 빌드, 읽기 |
-| `search` | TAAT 전수 누적 채점(`Scorer`: BM25 는 k1·b, BM25+ 는 그에 δ), 상위 k 힙 |
+| `index` | 빌드(분석 → `HashMap` 누적 → 정렬 → `fst::Map` + VByte 포스팅·위치 → 파일 하나), 이전 색인과의 병합 빌드, 읽기. 필드가 둘 이상인 layout 은 판 2(성긴 필드 블록·필드 길이) |
+| `search` | TAAT 전수 누적 채점(`Scorer`: BM25 는 k1·b, BM25+ 는 그에 δ, BM25F 는 k1·필드별 b·w(BM25F+ 는 δ)), 상위 k 힙 |
 | `oracle` | 압축·사전 없이 토큰 열에서 바로 세어 모든 문서를 채점하는 대조용 구현 |
 | `fusion` | RRF(팔별 상위 100, Σ 1/(60 + 순위)). 점수 동점을 유리수로 가려 docid 오름차순으로 자른다 |
 | `fields` | 색인 글을 줄 단위로 필드(title·heading·body)에 나누는 규칙(layout `single`·`first-line`·`note`), 필드별 토큰 열, layout 지문. 마크다운 줄 판정(ATX·setext 헤딩, 코드 펜스, HTML 주석)을 CLI snippet 과 같이 쓴다 |
@@ -53,7 +53,8 @@ builder.write("x.idx".as_ref())?;
   빠진 문서도 없는 단어는 위치 블록을 통째로 옮기고 문서 블록만 새 docid 로 다시 부호화한다.
 - 이전 색인이 깨졌는지는 통째로 옮긴 위치 블록의 값 개수 = Σ tf, 사전 오프셋의 순서, 문서마다 Σ tf = dl 로 본다. 어긋나면
   오류다(`check_invariants` 만큼 다 보지는 않는다 — 체크섬이 맞는 남의 파일을 믿지 않는 것은 같다).
-- 이전 색인과 arm·분석 fingerprint 가 다르면 거부한다. 형식 판은 그대로다(파일 형식이 바뀌지 않는다).
+- 이전 색인과 arm·분석 fingerprint 가 다르면 거부한다. layout·형식 판·layout fingerprint 가 달라도 거부한다(`with_layout` 은 `with_base` 보다 먼저 부른다).
+- 판 2(필드 색인)에서도 결과는 전체 빌드와 바이트가 같다. 필드 블록은 단어마다 디코딩해 새 docid 로 다시 부호화하고, 위치 바이트는 그대로 옮기고, 필드 길이는 이전 표에서 옮긴다. 끝에 문서·필드마다 Σ tf_f = 필드 길이인지 본다. `tests/merge.rs` 가 layout 셋 모두로 견준다.
 
 ## 분석
 
@@ -82,7 +83,7 @@ builder.write("x.idx".as_ref())?;
 
 ## 필드
 
-`fields` 는 색인 글을 줄 단위로 필드에 나눈다. 필드는 **색인 글의 줄을 나눈 것**이라 글을 더하거나 빼지 않는다. 그래서 토큰 열·dl·문서 단위 df 가 한 필드 색인과 같고, 필드를 나눠 바뀌는 것은 tf 정규화뿐이다. 색인 형식과 채점은 아직 이 규칙을 쓰지 않는다.
+`fields` 는 색인 글을 줄 단위로 필드에 나눈다. 필드는 **색인 글의 줄을 나눈 것**이라 글을 더하거나 빼지 않는다. 그래서 토큰 열·dl·문서 단위 df 가 한 필드 색인과 같고, 필드를 나눠 바뀌는 것은 tf 정규화뿐이다. 판 2 색인([색인 파일](#색인-파일))과 BM25F([점수](#점수))가 이 규칙을 쓴다.
 
 - **줄**: 색인 글(노트는 `Filter::note_text` 가 만든 `파일 이름\n본문`, BOM·비밀 줄 처리 뒤, MIRACL 은 `title\ntext`)을 `\n` 에서 나눈다. 줄 판정은 `\n` 바로 앞의 `\r` 하나를 뗀 글에 건다(CLI snippet 과 같다). 분석은 `\n` 사이의 글 그대로에 건다.
 - **layout**: 필드 번호는 아래 순서이고 본문이 늘 마지막이다.
@@ -104,7 +105,7 @@ builder.write("x.idx".as_ref())?;
   - 헤딩·펜스·주석 판정은 CLI snippet 의 헤딩 경로와 같은 함수, 같은 순서다. ATX 는 들여쓰기 3칸까지, `#` 뒤에 공백·탭이나 줄 끝이 있어야 한다(`#태그` 는 헤딩이 아니다). setext 글 줄은 블록 뒤(빈 줄·헤딩·펜스·주석 뒤)의 한 줄 문단이다.
   - 노트의 색인 글은 비밀처럼 보이는 줄을 뺀 뒤의 글이고, snippet 헤딩 경로는 원문을 본다. 그래서 두 배정이 갈릴 수 있다. 뺀 줄의 앞뒤 줄은 setext·블록 판정이 달라질 수 있다(예: 문단 줄과 밑줄 사이의 줄을 빼면 둘이 붙어 setext 가 된다). 뺀 줄이 펜스·주석을 여닫는 줄이었으면 그 뒤 배정이 통째로 갈린다(결정 028 의 알려진 한계).
 - **토큰 열**: 필드의 토큰 열은 그 필드에 속한 줄마다 분석해 이은 것이다(`Layout::tokens`). 위치는 문서 전체 순번이다. 줄의 위치는 앞 줄들이 차지한 위치 칸 수(`Analyzer::tokens_into`)만큼 민다. ws·G 는 버린 긴 토큰도 칸을 차지하므로 칸 수는 마지막 토큰 위치 + 1 보다 클 수 있다. 필드 길이는 그 필드의 토큰 수다(M-mixed 원형도 센다 — dl 과 같은 셈법).
-- **I-9**(줄 닫힘): 줄마다 분석해 이은 열 = 글 전체를 한 번에 분석한 열(단어·위치). ws·G 는 줄바꿈이 늘 경계라 정의로 성립한다. M·M-mixed(lindera)는 잰 사실이다. `tests/fields.rs` 의 proptest(분석기 넷)와 `hapax-bench` 의 `notes-field-stats`·`field-stats`(말뭉치 대조)가 지킨다. 이 성질이 어느 문서에서 깨지면 "줄마다 분석해 이은 것"을 정본으로 둔다.
+- **I-9**(줄 닫힘): 줄마다 분석해 이은 열 = 글 전체를 한 번에 분석한 열(단어·위치). ws·G 는 줄바꿈이 늘 경계라 정의로 성립한다. M·M-mixed(lindera)는 잰 사실이다. `tests/fields.rs` 의 proptest(분석기 넷)와 `hapax-bench` 의 `notes-field-stats`·`field-stats`(말뭉치 대조)가 지킨다. 이 성질이 어느 문서에서 깨지면 "줄마다 분석해 이은 것"을 정본으로 둔다. 판 2 색인은 문서마다 `Layout::tokens` 로 한 번만 분석하고, 문서 블록·위치 블록의 전체 토큰 열은 필드 열을 위치로 합쳐 만든다(`FieldTokens::merged`·`into_merged`, 위치가 같으면 필드 번호가 작은 쪽). 그래서 판 1 과 같은 바이트(I-3)·같은 BM25(I-4)는 I-9 가 성립할 때의 성질이다.
 - **판과 지문**: 규칙의 판은 `FIELD_RULES_REVISION`(지금 1)이다. layout 지문(`Layout::fingerprint`)은 규칙 이름·판·필드 이름·고정 탐침 글의 줄 → 필드 배정을 sha256 으로 해시한다(분석 지문과 같은 방식). 지문은 시험(`fingerprints_are_pinned`)으로 고정돼 있다. 탐침이 지나는 갈래·경계의 변경은 지문을 바꾼다(갈래를 끄거나 경계값을 한 칸 옮기는 변이 51가지로 확인). 탐침에 없는 갈래·경계의 변경은 시험이 잡지 못한다. 그래서 줄 판정 함수(CLI snippet 과 같이 쓴다)를 고칠 때는 그 갈래·경계가 탐침에 있는지 먼저 보고, 없으면 탐침을 보탠다. 배정이 바뀌면 판을 올린다.
 
 ## 합치기(RRF)
@@ -131,10 +132,29 @@ id 오프셋    (N + 1) × u32
 id           외부 id 를 이어 붙인 것
 ```
 
+**판 2**(필드 색인, `Builder::with_layout(Layout::FirstLine | Layout::Note)`)는 필드가 둘 이상인 색인에만 쓴다. 필드가 하나(`single`)면 판 1 그대로다. 이 코드는 두 판을 모두 읽는다.
+
+```text
+헤더 256 B   판 1 칸 + F(필드 수, 2..=4) · layout 코드(1 first-line, 2 note) · layout fingerprint · 구역 표 6칸
+포스팅       단어마다: VByte df · VByte 문서 블록 길이 · VByte 필드 블록 길이 · 문서 블록 · 필드 블록 · 위치 블록
+               문서 블록·위치 블록: 판 1 과 같은 바이트
+               필드 블록: 본문 밖 필드에 단어가 있는 문서만, docid 오름차순
+                 F = 2: VByte(간격 << 1 | tf_0==1) [+ VByte tf_0]   (본문 밖 필드가 하나라 있음 비트가 늘 1 → tf 1 표지로 쓴다)
+                 F ≥ 3: VByte(간격 << (F−1) | mask) · 있는 필드마다 VByte tf_f
+               본문 tf = 문서 블록의 tf − Σ 본문 밖 tf_f
+문서 길이    N × u32
+필드 길이    (F−1) × N × u32, 필드 번호 순(본문 길이 = dl − Σ)
+id 오프셋·id 판 1 과 같다
+```
+
+- layout 코드 0·범위 밖, F 범위 밖, F 가 layout 의 필드 수와 다르면 열지 않는다. 열 때 필드 길이 구역의 크기와 문서마다 Σ 본문 밖 len_f ≤ dl 도 본다. `check_invariants` 는 필드 블록의 docid ⊂ 문서 블록의 docid·엄격 증가·mask ≠ 0·Σ 본문 밖 tf_f ≤ tf, 문서·필드마다 Σ_t tf_f = len_f 를 본다(I-1·I-2).
+- BM25·BM25+ 는 필드 블록을 건너뛰어 판 1 과 같은 점수다(I-4). 한계: N < 2^(33−F).
+- 바이트는 `tests/fields_index.rs` 의 `field_index_bytes_are_pinned`(고정 말뭉치 × layout 둘 × 분석기 둘)가 고정한다. 부호화를 바꾸면 `FORMAT_VERSION_FIELDS` 를 올린다.
+
 - G·M-mixed 는 arm 번호만 더했고 형식 판은 그대로다. 그 전 바이너리는 번호를 몰라 이 색인을 열지 않는다(`Arm::from_code` 가 거부한다). ws·M 색인 바이트는 바뀌지 않았다.
-- 채점은 문서 블록만 읽는다. 위치 블록은 문서 블록 길이로 건너뛴다.
+- BM25·BM25+ 는 문서 블록만 읽고, BM25F 는 문서 블록과 필드 블록(판 2)을 읽는다. 위치 블록은 블록 길이로 건너뛴다.
 - 열 때(`Index::open`) 확인하는 것은 체크섬·헤더, 구역 경계, 문서 길이·id 오프셋 구역의 크기, id 오프셋, Σ dl 이다. 사전(fst)과 포스팅은 열 때 보지 않는다. `Index::check_invariants` 가 전체를 디코딩해 docid 엄격 증가, tf ≥ 1, 위치 엄격 증가, Σ tf = dl, df ≤ N, 항목들이 포스팅 구역을 빈틈없이 덮는지 본다(MIRACL 에서 1.5–2.7 s).
-- **신뢰 범위**: 체크섬은 우발 손상(잘린 쓰기, 디스크 오류)을 잡는 용도다. 인증이 아니라서, 바이트를 바꾸고 체크섬을 다시 계산한 파일은 열린다. **남이 준 색인 파일은 신뢰하지 않는다.** 그런 파일은 검색 중에 fst 안에서 panic 할 수 있다(fst 0.4 `Fst::new` 는 구조를 다 검증하지 않는다). 포스팅이 깨졌으면 검색이 오류를 내거나 틀린 결과를 낸다.
+- **신뢰 범위**: 체크섬은 우발 손상(잘린 쓰기, 디스크 오류)을 잡는 용도다. 인증이 아니라서, 바이트를 바꾸고 체크섬을 다시 계산한 파일은 열린다. **남이 준 색인 파일은 신뢰하지 않는다.** 그런 파일은 검색 중에 fst 안에서 panic 할 수 있다(fst 0.4 `Fst::new` 는 구조를 다 검증하지 않는다). 포스팅이 깨졌으면 검색이 오류를 내거나 틀린 결과를 낸다. 판 2 의 필드 길이를 바꾼 파일은 BM25F 몫이 유한하지 않을 수 있는데(필드 길이 0 인데 그 필드에 단어가 있고 b_f = 1 이면 NaN), BM25F 검색은 그런 몫을 오류로 바꾼다. `check_invariants` 는 이 위조를 Σ_t tf_f ≠ len_f 로 잡는다.
 
 ## 점수
 
@@ -145,7 +165,7 @@ q(t, d) = tf(k1+1) / (tf + k1(1 − b + b·dl/avgdl))
 idf(t)  = ln(1 + (N − df + 0.5)/(df + 0.5))
 ```
 
-채점 종류는 `Scorer` 로 고른다. `Searcher::new`·`Oracle::search` 는 `Scorer` 나 `Bm25`·`Bm25Plus` 를 받는다.
+채점 종류는 `Scorer` 로 고른다. `Searcher::new`·`Oracle::search` 는 `Scorer` 나 `Bm25`·`Bm25Plus`·`Bm25F` 를 받는다. `Scorer::bm25()` 는 BM25 계열에서만 `Some` 이다(BM25F 는 `Scorer::fields()`).
 
 ```rust
 use hapax_core::search::{Bm25, Bm25Plus, Searcher};
@@ -164,3 +184,14 @@ let mut plus = Searcher::new(&index, Bm25Plus::new(bm25, 1.0)?);  // BM25+, δ 1
   - 단어가 있는 문서의 몫은 0 보다 크다. 수학적으로는 k1 > 0 이면 `c_t·idf·(k1+1+δ)` 보다 작다(k1 = 0 이면 q = 1 이라 같다). f64 에서는 norm 이 tf 에 비해 아주 작으면(`tf + norm` 이 tf 로 반올림, 예: k1 1e-20) 상한과 같거나 끝자리 하나만큼 넘을 수 있다. 엄격한 `<` 를 보는 시험은 k1 ≥ 0.1 범위다. tf 가 늘면 줄지 않는다.
   - 몫이 늘 양수라서 누적기의 "처음 닿은 문서" 판정(누적값이 0.0)이 그대로 성립한다. 맞은 문서 집합은 BM25 와 같다.
   - 색인 형식은 그대로다. BM25+ 는 BM25 와 같은 문서 블록·문서 길이만 읽는다.
+
+```text
+BM25F   score(d) = Σ_t c_t · idf(t) · (x(k1+1)/(x + k1) + δ)      BM25F 는 δ = 0, BM25F+ 는 δ ≥ 0
+x(t, d) = Σ_{f : tf_f > 0} w_f · tf_f / B_f(d),  B_f(d) = (1 − b_f) + b_f · len_f(d) / avglen_f
+```
+
+- `Bm25F::new(layout, k1, b, w)` 는 필드 번호 순 `b`·`w` 를 필드 수만큼 받는다. 0 ≤ k1 ≤ 1e6, 0 ≤ b_f ≤ 1, 1e-6 ≤ w_f ≤ 1e6(유한)이다. w_f = 0·NaN·inf 는 거부한다(0 이면 단어가 있어도 몫이 0 이 될 수 있어 누적기의 처음 닿음 판정이 깨진다. 하한 1e-6 은 아주 작은 w 에서 x 가 0 으로 내려가지 않게 둔다). `with_delta(δ)` 가 BM25F+ 다.
+- idf 는 문서 단위 df(BM25 와 같은 `Bm25::weight`)다. avglen_f = Σ len_f / N(빈 필드도 N 에 든다).
+- 연산 순서: 문서마다 `Bm25F::inv` 로 `inv_f[d] = w_f / ((1.0 − b_f) + b_f · (len_f as f64 / avglen_f))` 를 미리 계산하고, `Bm25F::term_score` 가 필드 번호 오름차순으로 `tf_f as f64 * inv_f[d]` 를 더해(tf_f = 0 인 필드는 더하지 않는다 — b_f = 1, len_f = 0 이면 inv 가 inf 다) `q = (x * (k1 + 1.0)) / (x + k1)`, 몫 = `weight * (q + δ)` 를 낸다. 엔진과 oracle 이 이 두 함수를 부른다. δ = 0 이면 BM25F 와 비트가 같다(I-7).
+- 판 2 색인이 있어야 한다(`Searcher::try_new`·`try_with_lengths` 는 layout 이 다르면 오류, `new`·`with_lengths` 는 panic). 판 1 색인은 `single` BM25F(필드 하나)를 받는다.
+- 이름 조각(`Scorer::label`): `bm25f_<layout>-k1_<k1>-b_<b…>-w_<w…>[-delta_<δ>]`. BM25·BM25+ 의 조각은 그 전과 같다.

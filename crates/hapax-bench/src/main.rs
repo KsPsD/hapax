@@ -86,6 +86,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
+use hapax_core::fields::Layout;
 use hapax_eval::trec::{Run, write_ranking};
 
 use baseline::{Arm, Morph};
@@ -137,10 +138,17 @@ enum Command {
         keep_punct: bool,
     },
     /// hapax 엔진 색인을 만든다 → $CACHE/miracl-ko/core-<arm>.idx(베이스라인과 같은 문서 글·순서).
-    /// 다 쓰면 다시 열어 불변조건을 확인한다
+    /// 다 쓰면 다시 열어 불변조건을 확인한다. `--layout` 이면 판 2 필드 색인 core-<arm>-<layout>.idx 다
     CoreIndex {
         #[arg(long, value_enum)]
         arm: arms::EngineArm,
+        /// 필드 규칙. `single`(기본)은 판 1 색인 `core-<arm>.idx`, `first-line`·`note` 는 판 2 필드 색인
+        /// `core-<arm>-<layout>.idx` 다
+        #[arg(long, value_enum, default_value_t = Layout::Single)]
+        layout: Layout,
+        /// 같은 분석기의 판 1 색인과 문서 블록·위치 블록·문서 길이·id 바이트를 견준다(I-3)
+        #[arg(long)]
+        compare_single: bool,
         /// 분석 스레드 수(누적·쓰기는 한 스레드)
         #[arg(long, default_value_t = 4)]
         threads: usize,
@@ -150,12 +158,24 @@ enum Command {
     CoreSearch {
         #[arg(long, value_enum)]
         arm: arms::EngineArm,
+        /// 필드 규칙. `single`(기본)은 판 1 색인 `core-<arm>.idx`, `first-line`·`note` 는 판 2 필드 색인
+        /// `core-<arm>-<layout>.idx` 다
+        #[arg(long, value_enum, default_value_t = Layout::Single)]
+        layout: Layout,
         #[arg(long, value_enum)]
         split: Split,
         #[arg(long)]
         k1: f64,
+        /// BM25(+) 의 b(BM25F 면 빼고 --field-b·--field-w)
         #[arg(long)]
-        b: f64,
+        b: Option<f64>,
+        /// BM25F 의 필드별 b(쉼표 목록, 필드 번호 순 — first-line 은 title,body, note 는 title,heading,body).
+        /// --field-w 와 같이 주면 BM25F(--delta 면 BM25F+)이고 --b 는 주지 않는다
+        #[arg(long)]
+        field_b: Option<String>,
+        /// BM25F 의 필드별 w(쉼표 목록, 필드 번호 순, 1e-6 이상 1e6 이하)
+        #[arg(long)]
+        field_w: Option<String>,
         /// BM25+ 의 δ(유한한 0 이상). 주면 단어가 있는 문서의 단어 몫마다 c_t·idf·δ 를 더하고, run 이름·tag 에
         /// `-delta_<δ>` 를 붙인다. 빼면 BM25 그대로다(이름·내용이 그 전과 같다)
         #[arg(long)]
@@ -178,6 +198,10 @@ enum Command {
     CoreOracleCheck {
         #[arg(long, value_enum)]
         arm: arms::EngineArm,
+        /// 필드 규칙. `single`(기본)은 판 1 색인 `core-<arm>.idx`, `first-line`·`note` 는 판 2 필드 색인
+        /// `core-<arm>-<layout>.idx` 다
+        #[arg(long, value_enum, default_value_t = Layout::Single)]
+        layout: Layout,
         /// 질의 분할(여러 번 주면 차례로 잇는다)
         #[arg(long = "split", value_enum, default_values_t = [Split::Train])]
         splits: Vec<Split>,
@@ -193,6 +217,13 @@ enum Command {
         /// BM25 b(--k1 과 짝)
         #[arg(long = "b")]
         b: Vec<f64>,
+        /// BM25F 의 필드별 b(쉼표 목록, 필드 번호 순). 여러 번 주면 --k1·--field-w 와 순서대로 짝짓는다. 주면 모든 점검이
+        /// BM25F(--delta 면 BM25F+)이고 --b 는 주지 않는다
+        #[arg(long = "field-b")]
+        field_b: Vec<String>,
+        /// BM25F 의 필드별 w(쉼표 목록, 필드 번호 순, --field-b 와 짝)
+        #[arg(long = "field-w")]
+        field_w: Vec<String>,
         /// BM25+ 의 δ(유한한 0 이상). 주면 모든 (k1, b) 를 그 δ 의 BM25+ 로 대조한다. 빼면 BM25 다
         #[arg(long)]
         delta: Option<f64>,
@@ -581,6 +612,13 @@ enum Command {
         corpus: PathBuf,
         #[arg(long, value_enum)]
         arm: arms::EngineArm,
+        /// 필드 규칙. `single`(기본)은 판 1 색인 `core-<arm>.idx`, `first-line`·`note` 는 판 2 필드 색인
+        /// `core-<arm>-<layout>.idx` 다
+        #[arg(long, value_enum, default_value_t = Layout::Single)]
+        layout: Layout,
+        /// 같은 분석기의 판 1 색인과 문서 블록·위치 블록 바이트를 견준다(I-3, 집계만 낸다)
+        #[arg(long)]
+        compare_single: bool,
         #[arg(long, default_value_t = 4)]
         threads: usize,
     },
@@ -591,10 +629,22 @@ enum Command {
         corpus: PathBuf,
         #[arg(long, value_enum)]
         arm: arms::EngineArm,
+        /// 필드 규칙. `single`(기본)은 판 1 색인 `core-<arm>.idx`, `first-line`·`note` 는 판 2 필드 색인
+        /// `core-<arm>-<layout>.idx` 다
+        #[arg(long, value_enum, default_value_t = Layout::Single)]
+        layout: Layout,
         #[arg(long)]
         k1: f64,
+        /// BM25(+) 의 b(BM25F 면 빼고 --field-b·--field-w)
         #[arg(long)]
-        b: f64,
+        b: Option<f64>,
+        /// BM25F 의 필드별 b(쉼표 목록, 필드 번호 순 — first-line 은 title,body, note 는 title,heading,body).
+        /// --field-w 와 같이 주면 BM25F(--delta 면 BM25F+)이고 --b 는 주지 않는다
+        #[arg(long)]
+        field_b: Option<String>,
+        /// BM25F 의 필드별 w(쉼표 목록, 필드 번호 순, 1e-6 이상 1e6 이하)
+        #[arg(long)]
+        field_w: Option<String>,
         /// BM25+ 의 δ(유한한 0 이상). 주면 variant·tag 에 `-delta_<δ>` 를 붙이고 조건 파일에 `scorer`·`delta` 를
         /// 적는다. 빼면 BM25 그대로다(이름·조건 파일이 그 전과 같다)
         #[arg(long)]
@@ -766,6 +816,11 @@ fn run_condition_path(run: &Path) -> PathBuf {
     let mut name = run.as_os_str().to_owned();
     name.push(".cond.json");
     PathBuf::from(name)
+}
+
+/// `--field-b`·`--field-w` 의 쉼표 목록(없으면 빈 목록).
+fn optional_list(text: Option<&str>) -> Result<Vec<f64>> {
+    text.map_or(Ok(Vec::new()), engine::parse_list)
 }
 
 fn notes_dir(cache: &Path, config: &notes::CorpusConfig) -> PathBuf {
@@ -952,15 +1007,23 @@ fn main() -> Result<()> {
             );
             println!("{}", serde_json::to_string(&stats)?);
         }
-        Command::CoreIndex { arm, threads } => {
-            let stats = engine::core_index(&data, arm.arm(), threads)?;
+        Command::CoreIndex {
+            arm,
+            layout,
+            compare_single,
+            threads,
+        } => {
+            let stats = engine::core_index(&data, arm.arm(), layout, threads, compare_single)?;
             println!("{}", serde_json::to_string(&stats)?);
         }
         Command::CoreSearch {
             arm,
+            layout,
             split,
             k1,
             b,
+            field_b,
+            field_w,
             delta,
             k,
             out,
@@ -969,9 +1032,12 @@ fn main() -> Result<()> {
         } => {
             let args = engine::SearchArgs {
                 arm: arm.arm(),
+                layout,
                 split,
                 k1,
                 b,
+                field_b: optional_list(field_b.as_deref())?,
+                field_w: optional_list(field_w.as_deref())?,
                 delta,
                 k,
                 out,
@@ -983,20 +1049,35 @@ fn main() -> Result<()> {
         }
         Command::CoreOracleCheck {
             arm,
+            layout,
             splits,
             queries,
             k,
             k1,
             b,
+            field_b,
+            field_w,
             delta,
             threads,
         } => {
+            let fields = engine::field_params(&k1, &field_b, &field_w)?;
+            ensure!(
+                fields.is_empty() || b.is_empty(),
+                "BM25F(--field-b·--field-w)에는 --b 를 주지 않는다"
+            );
+            let params = if fields.is_empty() {
+                engine::param_pairs(&k1, &b)?
+            } else {
+                Vec::new()
+            };
             let args = engine::OracleArgs {
                 arm: arm.arm(),
+                layout,
+                fields,
                 splits,
                 queries,
                 k,
-                params: engine::param_pairs(&k1, &b)?,
+                params,
                 delta,
                 threads,
             };
@@ -1726,19 +1807,24 @@ fn main() -> Result<()> {
         Command::NotesCoreIndex {
             corpus,
             arm,
+            layout,
+            compare_single,
             threads,
         } => {
             let config = notes::CorpusConfig::from_path(&corpus)?;
             let base = notes_dir(&cache, &config);
             ensure_private(&base)?;
-            let report = arms::notes_core_index(&base, arm.arm(), threads)?;
+            let report = arms::notes_core_index(&base, arm.arm(), layout, threads, compare_single)?;
             println!("{}", serde_json::to_string(&report)?);
         }
         Command::NotesCoreSearch {
             corpus,
             arm,
+            layout,
             k1,
             b,
+            field_b,
+            field_w,
             delta,
             topics,
             k,
@@ -1750,8 +1836,11 @@ fn main() -> Result<()> {
                 &notes_dir(&cache, &config),
                 &arms::NotesSearchArgs {
                     arm: arm.arm(),
+                    layout,
                     k1,
                     b,
+                    field_b: optional_list(field_b.as_deref())?,
+                    field_w: optional_list(field_w.as_deref())?,
                     delta,
                     topics: &topics,
                     k,

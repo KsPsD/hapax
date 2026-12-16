@@ -19,18 +19,27 @@
 //! 이전 색인이 깨졌는지는 셋으로 본다. 통째로 옮긴 위치 블록이 정확히 Σ tf 개의 값인지, 이전 사전의 항목 오프셋이
 //! 순서대로인지, 끝에 문서마다 Σ tf = dl 인지다. 어긋나면 오류다(CLI 는 전체 재색인으로 넘어간다).
 //!
-//! **문서 블록·위치의 부호화를 바꾸면 [`super::FORMAT_VERSION`] 을 올린다.** 병합은 이전 색인의 위치 바이트를
+//! **판 2(필드 색인)**: 필드 블록은 단어마다 늘 디코딩해 새 docid 로 다시 부호화한다(이전 필드 블록과 새 문서의 필드
+//! 블록을 docid 순서로 합친다). 필드 길이는 이전 표에서 옮긴다. 끝에 문서·필드마다 Σ tf_f = 필드 길이인지 본다.
+//! 이전 색인과 layout·판·layout fingerprint 가 다르면 [`super::Builder::with_base`] 가 거부한다.
+//!
+//! **문서 블록·필드 블록·위치의 부호화를 바꾸면 그 판([`super::FORMAT_VERSION`], 판 2 는
+//! [`super::FORMAT_VERSION_FIELDS`])을 올린다.** 병합은 이전 색인의 위치 바이트를
 //! 디코딩하지 않고 그대로 옮기고, 문서 블록도 이전 색인이 이 판의 규칙으로 쓰였다고 보고 읽는다. 판을 그대로 두고
 //! 부호화만 바꾸면 이전 판이 쓴 색인과 병합한 결과에 옛 부호화가 섞인다. 체크섬은 새로 계산하므로 맞고, 값 개수가
 //! 맞으면 위 검사도 통과할 수 있다. 판을 올리면 이전 색인을 열지 못해(`Header::parse`) CLI 가 전체 재색인한다.
-//! 부호화가 바뀌었는지는 `tests/index.rs` 의 `index_bytes_are_pinned`(작은 고정 말뭉치의 색인 sha256, 두 arm)가 잡는다.
+//! 부호화가 바뀌었는지는 `tests/index.rs` 의 `index_bytes_are_pinned`(작은 고정 말뭉치의 색인 sha256, 두 arm)와
+//! `tests/fields_index.rs` 의 `field_index_bytes_are_pinned`(판 2, layout 둘)가 잡는다.
 
 use std::cmp::Ordering;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use fst::Streamer;
 
-use super::{Base, DROPPED, Dictionary, DocReader, PostingBytes, TermAcc, TermPostings};
+use super::{
+    Base, DROPPED, Dictionary, DocReader, FieldReader, OutsideTfs, PostingBytes, TermAcc,
+    TermPostings, encode_field_entry,
+};
 use crate::vbyte;
 
 /// 단어 하나의 포스팅을 docid 순서로 내는 읽개.
@@ -99,7 +108,7 @@ fn next<'b>(cursor: &mut Option<Cursor<'b>>) -> Result<Option<Posting<'b>>> {
 }
 
 /// `bytes[pos..]` 에서 VByte 값 `count` 개를 건너뛴 위치. 값은 맨 위 비트가 0 인 바이트에서 끝난다.
-fn skip_values(bytes: &[u8], mut pos: usize, count: u32) -> Result<usize> {
+pub(super) fn skip_values(bytes: &[u8], mut pos: usize, count: u32) -> Result<usize> {
     let mut left = count;
     while left > 0 {
         let byte = *bytes.get(pos).context("위치 블록이 중간에 끊겼다")?;
@@ -240,14 +249,116 @@ fn next_key(stream: &mut fst::map::Stream<'_>, key: &mut Vec<u8>) -> Option<u64>
     Some(offset)
 }
 
+/// 이전 필드 블록의 다음 항목(새 docid). 최종 열에 없는 문서는 넘긴다.
+fn next_old_field(
+    reader: &mut Option<FieldReader<'_>>,
+    remap: &[u32],
+) -> Result<Option<(u32, OutsideTfs)>> {
+    let Some(reader) = reader else {
+        return Ok(None);
+    };
+    loop {
+        let Some((doc, tfs)) = reader.next_entry()? else {
+            return Ok(None);
+        };
+        match remap.get(doc as usize) {
+            None => return Err(anyhow!("이전 색인 필드 블록의 docid {doc} 가 N 을 넘는다")),
+            Some(&DROPPED) => continue,
+            Some(&new) => return Ok(Some((new, tfs))),
+        }
+    }
+}
+
+fn next_new_field(reader: &mut Option<FieldReader<'_>>) -> Result<Option<(u32, OutsideTfs)>> {
+    match reader {
+        Some(reader) => reader.next_entry(),
+        None => Ok(None),
+    }
+}
+
+/// 단어 하나의 이전·새 필드 블록을 docid 순서로 합쳐 `out` 에 다시 부호화한다(판 2). 이전 항목은 docid 를 새 순번으로
+/// 바꾸고 최종 열에 없는 문서를 뺀다. 문서·필드마다 tf_f 를 `sums` 에 더한다(끝에 필드 길이와 견준다).
+fn merge_fields(
+    old: Option<TermPostings<'_>>,
+    remap: &[u32],
+    new: Option<&TermAcc>,
+    outside: usize,
+    out: &mut Vec<u8>,
+    sums: &mut [Vec<u64>],
+) -> Result<()> {
+    let mut a = old.map(|postings| postings.fields());
+    let mut b = new.map(|acc| FieldReader::new(&acc.fields, outside));
+    let (mut x, mut y) = (next_old_field(&mut a, remap)?, next_new_field(&mut b)?);
+    let mut last: Option<u32> = None;
+    loop {
+        let (doc, tfs) = match (x, y) {
+            (None, None) => break,
+            (Some(p), None) => {
+                x = next_old_field(&mut a, remap)?;
+                p
+            }
+            (None, Some(q)) => {
+                y = next_new_field(&mut b)?;
+                q
+            }
+            (Some(p), Some(q)) => {
+                ensure!(
+                    p.0 != q.0,
+                    "새 docid {} 가 이전 문서와 새 문서의 필드 블록에 함께 있다",
+                    p.0
+                );
+                if p.0 < q.0 {
+                    x = next_old_field(&mut a, remap)?;
+                    p
+                } else {
+                    y = next_new_field(&mut b)?;
+                    q
+                }
+            }
+        };
+        let gap = match last {
+            None => doc,
+            Some(last) => {
+                ensure!(
+                    doc > last,
+                    "합친 필드 블록의 docid 가 엄격 증가가 아니다({last} → {doc})"
+                );
+                doc - last
+            }
+        };
+        encode_field_entry(gap, &tfs[..outside], out);
+        for (f, &tf) in tfs[..outside].iter().enumerate() {
+            *sums[f]
+                .get_mut(doc as usize)
+                .with_context(|| format!("합친 필드 블록의 docid {doc} 가 N 을 넘는다"))? +=
+                u64::from(tf);
+        }
+        last = Some(doc);
+    }
+    ensure!(
+        out.len() <= u32::MAX as usize,
+        "필드 블록이 4 GiB 를 넘는다"
+    );
+    Ok(())
+}
+
 /// 이전 색인 `base` 와 새 단어들(`terms`, 사전 순서, 새 docid 로 누적된 것)을 합쳐 사전과 포스팅 구역을 만든다.
 /// `doc_lens` 는 최종 열의 문서 길이다(이전 문서는 이전 색인에서 옮긴 값).
 pub(super) fn merge(
     base: &Base<'_>,
     terms: Vec<(String, TermAcc)>,
     doc_lens: &[u32],
+    field_lens: &[Vec<u32>],
 ) -> Result<(Dictionary, Vec<u8>)> {
     let index = base.index;
+    let outside = index.num_fields() - 1;
+    ensure!(
+        field_lens.len() == outside,
+        "필드 길이 표 {}개가 이전 색인의 본문 밖 필드 수 {outside} 와 다르다",
+        field_lens.len()
+    );
+    let mut sum_field = vec![vec![0u64; doc_lens.len()]; outside];
+    let mut field_block = Vec::new();
     let added: usize = terms
         .iter()
         .map(|(_, acc)| acc.docs.len() + acc.positions.len() + 10)
@@ -330,6 +441,18 @@ pub(super) fn merge(
             doc_block.len() <= u32::MAX as usize,
             "문서 블록이 4 GiB 를 넘는다"
         );
+        // 필드 블록(판 2)은 늘 디코딩해 새 docid 로 다시 부호화한다.
+        field_block.clear();
+        if outside > 0 {
+            merge_fields(
+                old,
+                &base.remap,
+                new.as_ref().map(|(_, acc)| acc),
+                outside,
+                &mut field_block,
+                &mut sum_field,
+            )?;
+        }
         if df > 0 {
             let term: &[u8] = match &new {
                 Some((term, _)) => term.as_bytes(),
@@ -338,10 +461,19 @@ pub(super) fn merge(
             fst_builder
                 .insert(term, bytes.postings)
                 .map_err(|e| anyhow!("fst 사전: {e}"))?;
-            bytes.add(df, doc_block.len(), positions.len());
+            bytes.add(
+                df,
+                doc_block.len(),
+                (outside > 0).then_some(field_block.len()),
+                positions.len(),
+            );
             vbyte::encode(df, &mut out);
             vbyte::encode(doc_block.len() as u32, &mut out);
+            if outside > 0 {
+                vbyte::encode(field_block.len() as u32, &mut out);
+            }
             out.extend_from_slice(&doc_block);
+            out.extend_from_slice(&field_block);
             out.extend_from_slice(positions);
             term_count = term_count
                 .checked_add(1)
@@ -359,6 +491,14 @@ pub(super) fn merge(
             u64::from(dl) == tf,
             "병합한 문서 {doc} 의 Σ tf {tf} 가 길이 {dl} 와 다르다 — 이전 색인이 깨졌다"
         );
+    }
+    for (f, (lens, sums)) in field_lens.iter().zip(&sum_field).enumerate() {
+        for (doc, (&len, &sum)) in lens.iter().zip(sums).enumerate() {
+            ensure!(
+                u64::from(len) == sum,
+                "병합한 문서 {doc} 의 필드 {f} Σ tf {sum} 가 필드 길이 {len} 와 다르다 — 이전 색인이 깨졌다"
+            );
+        }
     }
     let fst = fst_builder
         .into_inner()

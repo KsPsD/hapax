@@ -2,8 +2,8 @@
 
 use std::sync::OnceLock;
 
-use hapax_core::analysis::{Analyzer, Arm, Token};
-use hapax_core::fields::{FieldTokens, Layout};
+use hapax_core::analysis::{Analyzer, Arm};
+use hapax_core::fields::Layout;
 use proptest::prelude::*;
 
 fn analyzer(arm: Arm) -> &'static Analyzer {
@@ -15,26 +15,6 @@ fn analyzer(arm: Arm) -> &'static Analyzer {
             .collect()
     });
     &all[Arm::ALL.iter().position(|&a| a == arm).unwrap()]
-}
-
-/// 필드 토큰 열을 위치 순으로 합친다. 같은 위치의 토큰(M-mixed 원형과 첫 조각)은 한 줄 안에 있어 한 필드에 있고,
-/// 필드 안에서는 줄 순서 그대로라 순서가 정해진다.
-fn merged(fields: &FieldTokens) -> Vec<Token> {
-    let mut cursors = vec![0usize; fields.fields.len()];
-    let total: usize = fields.fields.iter().map(Vec::len).sum();
-    let mut out = Vec::with_capacity(total);
-    while out.len() < total {
-        let (f, _) = fields
-            .fields
-            .iter()
-            .enumerate()
-            .filter_map(|(f, tokens)| tokens.get(cursors[f]).map(|t| (f, t.position)))
-            .min_by_key(|&(f, position)| (position, f))
-            .unwrap();
-        out.push(fields.fields[f][cursors[f]].clone());
-        cursors[f] += 1;
-    }
-    out
 }
 
 /// 줄 경계·마크다운 표지·긴 토큰·복합어·보이지 않는 글자를 섞은 조각.
@@ -110,9 +90,15 @@ fn check(arm: Arm, text: &str) -> Result<(), TestCaseError> {
         // I-1 의 일부: Σ len_f = dl.
         let total: u32 = fields.lengths().iter().sum();
         prop_assert_eq!(total as usize, whole.len(), "{} {:?}", layout.name(), text);
-        // 필드 열을 위치 순으로 합치면 문서 열이다.
+        // 필드 열을 위치 순으로 합치면 문서 열이다(`FieldTokens::merged`, 판 2 색인이 쓰는 열). 토큰을 옮기는 쪽
+        // (`into_merged`)도 같은 열이고, 필드 번호는 그 토큰이 든 필드다.
+        let (moved, numbers) = fields.clone().into_merged();
+        prop_assert_eq!(&moved, &whole);
+        for (token, &f) in moved.iter().zip(&numbers) {
+            prop_assert!(fields.fields[f as usize].contains(token));
+        }
         prop_assert_eq!(
-            merged(&fields),
+            fields.merged(),
             whole.clone(),
             "{} {:?}",
             layout.name(),
