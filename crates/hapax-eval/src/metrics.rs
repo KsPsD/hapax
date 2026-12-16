@@ -61,7 +61,7 @@ impl Metric {
     /// 순위 목록 하나의 지표 값.
     pub fn compute(self, ranking: &[String], judgments: &Judgments) -> f64 {
         let k = self.cutoff();
-        let top = &ranking[..ranking.len().min(k)];
+        let top = top_k(ranking, k);
         let grade = |docid: &str| judgments.get(docid).copied();
         let relevant = |docid: &str| grade(docid).is_some_and(|g| g > 0);
         match self {
@@ -94,6 +94,12 @@ impl Metric {
             Self::Judged(_) => top.iter().filter(|d| grade(d).is_some()).count() as f64 / k as f64,
         }
     }
+}
+
+/// 순위 목록의 상위 k 개. 지표가 `@k` 에서 보는 문서가 이것이다(rank 순서, 같은 rank 는 파일 순서 —
+/// [`Run::parse`]). `unjudged` 도 이 함수로 상위를 고른다.
+pub fn top_k(ranking: &[String], k: usize) -> &[String] {
+    &ranking[..ranking.len().min(k)]
 }
 
 fn gain(grade: Option<i32>) -> f64 {

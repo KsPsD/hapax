@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use hapax_eval::compare::{GUARD, PRIMARY};
 use hapax_eval::{
     Agreement, CompareConfig, Evaluation, Metric, Paired, Qrels, Report, Run, agreement, compare,
-    judged, merge, paired,
+    judged, merge, paired, unjudged,
 };
 use serde_json::json;
 
@@ -138,6 +138,27 @@ enum Command {
         #[arg(long)]
         allow_pending: bool,
         /// 합친 qrels
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// run 들의 상위 N 합집합에서 판정 없는 쌍을 `qid<TAB>docid`(qid·docid 순, 머리 줄 없음)로 쓴다
+    /// (`hapax-bench pool --depth 0 --extra` 의 입력). 표준 출력에 쌍 수·run 마다 기여·입력 sha256 을 JSON 으로 낸다
+    Unjudged {
+        /// 이미 한 판정(qrels). 여러 번 주면 합집합이다. 등급(0 포함)이 있으면 판정한 쌍이고, 같은 쌍이 여러 파일에
+        /// 같은 등급이면 하나로, 다른 등급이면 오류다
+        #[arg(long = "qrels", required = true)]
+        qrels: Vec<PathBuf>,
+        /// TREC run. 여러 번 줄 수 있다. 이름은 파일 이름에서 확장자를 뗀 것이고 겹치면 안 된다
+        #[arg(long = "run", required = true)]
+        runs: Vec<PathBuf>,
+        /// 질의마다 run 하나에서 볼 상위 수. `eval` 의 지표 `@N` 이 보는 문서와 같다(rank 순서, 같은 rank 는 파일 순서)
+        #[arg(long)]
+        depth: usize,
+        /// 질의 파일(`qid<TAB>질의`, `hapax-bench pool --topics` 와 같은 꼴). 주면 그 질의만 보고, run 에 그 밖의
+        /// 질의가 있으면 오류다
+        #[arg(long)]
+        topics: Option<PathBuf>,
+        /// 판정 없는 쌍 TSV
         #[arg(long)]
         out: PathBuf,
     },
@@ -396,7 +417,134 @@ fn main() -> Result<()> {
                 out.display()
             );
         }
+        Command::Unjudged {
+            qrels,
+            runs,
+            depth,
+            topics,
+            out,
+        } => run_unjudged(&qrels, &runs, depth, topics.as_deref(), &out)?,
     }
+    Ok(())
+}
+
+/// 파일을 읽어 (바이트, sha256) 을 돌려준다.
+fn read_with_sha256(path: &Path) -> Result<(Vec<u8>, String)> {
+    use sha2::Digest as _;
+    let bytes =
+        std::fs::read(path).with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
+    let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+    Ok((bytes, sha))
+}
+
+fn run_unjudged(
+    qrels_paths: &[PathBuf],
+    run_paths: &[PathBuf],
+    depth: usize,
+    topics_path: Option<&Path>,
+    out: &Path,
+) -> Result<()> {
+    let names: Vec<String> = run_paths.iter().map(|p| run_name(p)).collect();
+    unjudged::check_unique_names(names.iter().map(String::as_str))?;
+    let mut qrels_files = Vec::new();
+    for path in qrels_paths {
+        let (bytes, sha) = read_with_sha256(path)?;
+        let parsed =
+            Qrels::parse(&bytes[..]).with_context(|| format!("qrels {}", path.display()))?;
+        qrels_files.push((path, sha, parsed));
+    }
+    let mut run_files = Vec::new();
+    for (path, name) in run_paths.iter().zip(&names) {
+        let (bytes, sha) = read_with_sha256(path)?;
+        let run = Run::parse(&bytes[..]).with_context(|| format!("run {}", path.display()))?;
+        let warnings = run.warnings();
+        for (count, what) in [
+            (
+                warnings.queries_with_tied_ranks,
+                "질의에 같은 rank 가 있어 파일 순서로 풀었다",
+            ),
+            (
+                warnings.queries_with_score_inversions,
+                "질의에서 rank 순서와 score 순서가 어긋난다(rank 순서로 상위를 골랐다)",
+            ),
+            (
+                warnings.queries_with_score_ties,
+                "질의에 score 동점이 있다(rank 순서로 상위를 골랐다)",
+            ),
+        ] {
+            if count > 0 {
+                eprintln!("[{name}] {count}개 — {what}");
+            }
+        }
+        run_files.push((path, sha, run));
+    }
+    let topics = match topics_path {
+        Some(path) => {
+            let (bytes, sha) = read_with_sha256(path)?;
+            let text = unjudged::utf8(&bytes, &path.display().to_string())?;
+            let qids = unjudged::read_topics(text)
+                .with_context(|| format!("질의 파일 {}", path.display()))?;
+            Some((path, sha, qids))
+        }
+        None => None,
+    };
+    let labelled: Vec<(String, &Qrels)> = qrels_files
+        .iter()
+        .map(|(path, _, q)| (path.display().to_string(), q))
+        .collect();
+    let judged = unjudged::judged_union(&labelled)?;
+    let runs: Vec<(String, &Run)> = names
+        .iter()
+        .cloned()
+        .zip(run_files.iter().map(|(_, _, run)| run))
+        .collect();
+    let found = unjudged::unjudged(
+        &judged,
+        &runs,
+        topics.as_ref().map(|(_, _, qids)| qids.as_slice()),
+        depth,
+    )?;
+    for count in &found.runs {
+        if count.missing_queries > 0 {
+            eprintln!(
+                "[{}] {}개 — run 에 없는 질의다(그 질의에서 이 run 은 아무것도 올리지 않았다)",
+                count.run, count.missing_queries
+            );
+        }
+    }
+    write_file(out, |file| merge::write_pairs(file, &found.list))?;
+    let report = json!({
+        "depth": found.depth,
+        "queries": found.queries,
+        "pairs": found.pairs,
+        "judged": found.judged,
+        "unjudged": found.unjudged,
+        "queries_with_unjudged": found.queries_with_unjudged,
+        "runs": run_files
+            .iter()
+            .zip(&found.runs)
+            .map(|((path, sha, _), count)| json!({
+                "run": count.run,
+                "path": path.display().to_string(),
+                "sha256": sha,
+                "top_pairs": count.top_pairs,
+                "unjudged": count.unjudged,
+                "unjudged_only": count.unjudged_only,
+                "missing_queries": count.missing_queries,
+            }))
+            .collect::<Vec<_>>(),
+        "qrels": qrels_files
+            .iter()
+            .map(|(path, sha, _)| json!({"path": path.display().to_string(), "sha256": sha}))
+            .collect::<Vec<_>>(),
+        "topics": topics
+            .as_ref()
+            .map(|(path, sha, _)| json!({"path": path.display().to_string(), "sha256": sha})),
+        "out": out.display().to_string(),
+    });
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut stdout, &report)?;
+    writeln!(stdout)?;
     Ok(())
 }
 
