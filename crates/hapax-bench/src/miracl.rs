@@ -235,7 +235,7 @@ pub fn read_corpus_with(dir: &Path, rule: Text) -> Result<Vec<Passage>> {
 
 /// 질의: (qid, 질의 문장), 파일 순서.
 pub fn read_topics(dir: &Path, split: Split) -> Result<Vec<(String, String)>> {
-    let path = dir.join("topics").join(format!("{}.tsv", split.name()));
+    let path = topics_path(dir, split);
     let text =
         fs::read_to_string(&path).with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
     text.lines()
@@ -248,6 +248,11 @@ pub fn read_topics(dir: &Path, split: Split) -> Result<Vec<(String, String)>> {
             Ok((qid.to_owned(), query.to_owned()))
         })
         .collect()
+}
+
+/// 질의 파일 경로(`topics/<split>.tsv`).
+pub fn topics_path(dir: &Path, split: Split) -> PathBuf {
+    dir.join("topics").join(format!("{}.tsv", split.name()))
 }
 
 pub fn qrels_path(dir: &Path, split: Split) -> PathBuf {

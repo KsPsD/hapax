@@ -602,6 +602,7 @@ enum Command {
         arm: arms::EngineArm,
         #[arg(long, value_enum)]
         tune: tune::Family,
+        /// 조정 분할. train 만 받는다(dev 는 비교용이라 거부한다)
         #[arg(long, value_enum, default_value_t = Split::Train)]
         split: Split,
         #[arg(long, default_value_t = 100)]
@@ -611,7 +612,7 @@ enum Command {
         threads: usize,
     },
     /// 노트 사본에서 W4 단계 조정을 돈다(`--tune bm25f` 는 note 색인, title·heading 두 필드). 질의 파일의 qid 가 모두
-    /// 나눔 파일의 `--part` 여야 한다 — 잠금 등 다른 나눔의 qid 나 나눔 파일에 없는 qid 가 하나라도 있으면 아무것도
+    /// 나눔 파일의 dev 여야 한다 — 잠금 등 다른 나눔의 qid 나 나눔 파일에 없는 qid 가 하나라도 있으면 아무것도
     /// 돌리기 전에 멈춘다. qrels 는 질의 파일의 qid 줄만 쓴다. 출력은 집계(격자 점의 평균 지표, judged@10 포함)뿐이다
     NotesCoreTune {
         #[arg(long)]
@@ -626,12 +627,9 @@ enum Command {
         /// 판정(TREC qrels). 판정 없는 문서는 0 으로 센다
         #[arg(long)]
         qrels: PathBuf,
-        /// 나눔 TSV(qid 탭 나눔 …, 평가셋의 split.tsv)
+        /// 나눔 TSV(qid 탭 나눔 …, 평가셋의 split.tsv). 조정 나눔은 dev 로 고정이다(인자로 열지 않는다)
         #[arg(long)]
         split: PathBuf,
-        /// 조정할 나눔(예: dev)
-        #[arg(long)]
-        part: String,
         #[arg(long, default_value_t = 100)]
         k: usize,
         #[arg(long, default_value_t = 4)]
@@ -1874,7 +1872,6 @@ fn main() -> Result<()> {
             topics,
             qrels,
             split,
-            part,
             k,
             threads,
         } => {
@@ -1887,7 +1884,6 @@ fn main() -> Result<()> {
                     topics: &topics,
                     qrels: &qrels,
                     split: &split,
-                    part: &part,
                     k,
                     threads,
                 },

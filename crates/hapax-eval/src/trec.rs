@@ -94,6 +94,11 @@ impl Qrels {
         self.queries.len()
     }
 
+    /// `keep(qid)` 가 참인 질의만 남긴다(다 읽은 뒤 거르므로 BOM·형식 검사는 파일 전체에 [`Qrels::parse`] 그대로다).
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.queries.retain(|qid, _| keep(qid));
+    }
+
     pub fn is_empty(&self) -> bool {
         self.queries.is_empty()
     }

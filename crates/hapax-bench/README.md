@@ -20,7 +20,7 @@ hapax-bench core-search --arm m-mixed --layout first-line --split dev --k1 0.9 -
 hapax-bench core-oracle-check --arm m-mixed --layout first-line --split train --split dev --queries 0 \
             --k1 0.9 --field-b 0.5,0.4 --field-w 2,1 [--delta 1]   # BM25F(+) 엔진 = oracle
 hapax-bench core-tune --arm g [--split train] [--k1 … --b …]   # 격자 점마다 지표, 고른 (k1, b)
-hapax-bench core-stage-tune --arm m --tune bm25f|bm25-plus|bm25 [--split train] [--threads 4]   # W4 단계 조정(아래)
+hapax-bench core-stage-tune --arm m --tune bm25f|bm25-plus|bm25 [--threads 4]   # W4 단계 조정(train 만, 아래)
 hapax-bench core-index  --arm m --text no-title     # A1: 제목 줄을 뺀 색인 core-m-notitle.idx(본문만)
 hapax-bench core-search --arm m --text no-title --split dev --k1 0.9 --b 0.4   # run variant core-m-notitle-…
 hapax-bench core-search --arm g --split dev --k1 0.9 --b 0.4 --latencies g.lat.tsv   # 질의별 지연도 쓴다
@@ -58,10 +58,12 @@ hapax-bench field-stats --arm m-mixed --arm m --layout first-line [--every 10] [
   - 목적은 nDCG@10(판정 없는 문서는 0)이다. 그 단계 최댓값 M 에서 `M − x ≤ 0.005` 인 점은 동점이다(경계 포함, f64 끝자리 오차를 덮으려고 1e-12 를 더해 견준다). 동점이면 (1) 그 단계 출발점에 가까운 점(축마다 격자 칸 수 차이의 제곱합), (2) 그래도 같으면 좌표 순서대로 사전식으로 작은 값이다. 좌표 순서는 S1·S4 `w_title`, `w_heading` / S2 `b_title`, `b_heading` / S3 `k1`, `b_body`(BM25(+)는 `k1`, `b`)다.
   - 격자는 넓히지 않는다. 고른 점이 축의 첫 칸·끝 칸이면 단계의 `edge` 에 `low`·`high` 로 적는다(S4 는 S1 의 전체 격자 기준).
   - 출력 JSON: 단계마다 `axes`(좌표·격자), `start`, `points`(격자점마다 nDCG@10·Recall@20·Recall@100·MRR@10·judged@10), `max_ndcg10`, `ties`, `chosen`, `moved`, `edge`, 그 단계 뒤의 `theta`. 끝에 고른 θ(`chosen`)와 그 θ 의 run 을 만드는 인자(`search_args`)가 있다.
+  - 조정 입력은 고정이다. MIRACL 은 train 만 받는다(`--split dev` 는 거부한다). 노트(`notes-core-tune`)는 나눔 파일의 `dev` 만 받는다(인자로 열지 않는다). 질의 파일에 나눔 파일에 없는 qid 나 `dev` 가 아닌 qid(잠금 등)가 하나라도 있으면 사본·색인을 읽기 전에 멈춘다. qrels 는 `hapax-eval` 과 같게 다 읽은 뒤 질의 파일의 qid 로 거른다.
+  - 출력의 `inputs` 칸에 입력 지문이 있다: `topics_sha256`·`qrels_sha256`(노트는 `split_sha256` 도), 조정에 쓴(거른) 판정의 `qrels_fingerprint`(`Qrels::fingerprint`, 16진수), 색인 파일 이름 `index` 와 헤더 체크섬 `index_checksum`. θ 를 얼릴 때 이 칸을 그대로 옮긴다.
   - 격자 점을 스레드로 나눠 돌린다. 점마다 검색기가 따로라 결과는 스레드 수와 상관없다(`secs` 만 다르다).
 - `--text no-title`(`core-index`·`core-search`·`notes-core-index`·`notes-core-search`)은 A1(제목 줄을 뺀 색인, layout `single` 만)이다. MIRACL 은 `text` 만, 노트는 색인 글의 첫 줄(파일 이름, `file_text` 가 떼는 줄)을 뺀다.
   - 색인 파일은 `core-<팔>-notitle.idx`, run variant·tag 는 `core-<팔>-notitle-<채점>` 이다. 출력·조건 파일에 `"text": "no-title"` 이 든다. 빼면(`full`) 이름·바이트·출력이 그 전과 같다.
-  - 헤더 지문: MIRACL 은 본문만의 입력 열 sha256(`MIRACL_INPUT_NO_TITLE` 에 고정), 노트는 sha256(`hapax-notes-text-no-title\0` ‖ 사본 sha256)이다. 그래서 A1 색인을 A0 자리에 두거나 그 반대면 검색이 멈춘다. 노트 조건 파일의 `condition.corpus` 는 같은 사본(`notes:<sha256>`)이라 `pool`·`notes-fuse` 에 A0 run 과 함께 넣을 수 있고, variant 로 갈린다.
+  - 헤더 지문: MIRACL 은 본문만의 입력 열 sha256(`MIRACL_INPUT_NO_TITLE` 에 고정), 노트는 sha256(`hapax-notes-text-no-title\0` ‖ `file_text` 탐침 셋(첫 줄이 이름, 이름만, 이름이 아닌 첫 줄)의 출력마다 `\0` 을 붙인 것 ‖ 사본 sha256)이다. 그래서 A1 색인을 A0 자리에 두거나 그 반대면 검색이 멈춘다. 노트 조건 파일의 `condition.corpus` 는 같은 사본(`notes:<sha256>`)이라 `pool`·`notes-fuse` 에 A0 run 과 함께 넣을 수 있고, variant 로 갈린다.
 - `core-fuse` 는 run 들을 RRF(`hapax_core::fusion`, k 60, 팔별 상위 100)로 합친다. 동점은 docid 오름차순이다. run 들의 질의(qid) 집합이 다르면 멈춘다. 결과가 없는 질의는 run 에 줄이 없으므로(MIRACL ws: dev 1·train 7 질의) 그런 run 을 합칠 때만 `--allow-ragged` 를 준다. `--latencies` 를 run 과 같은 순서로 하나씩 주면 질의마다 (구성 팔 지연의 합 + 합치는 시간)의 p50·p95 를 낸다. 팔을 한 스레드에서 차례로 돈 지연이다. 합치는 시간은 한 바퀴 데운 뒤 잰다.
 - `field-stats`·`notes-field-stats` 는 필드 규칙([hapax-core 필드](../hapax-core/README.md#필드))으로 나눈 말뭉치의 집계를 JSON 한 줄로 낸다. 분석기(`--arm`)·layout(`--layout`)을 여러 번 줄 수 있다. 색인은 만들지 않는다.
   - 분석기마다: 문서 길이(Σdl, avgdl, p50·p90·p99·최대), 5.07×avgdl·12.73×avgdl 을 넘는 문서 수와 토큰 비중, I-9 불일치 문서 수(필드 토큰 열을 위치 순으로 합친 열 ≠ 글 전체 분석 열), I-1 위반 문서 수(필드 길이 합 ≠ dl).
@@ -118,7 +120,7 @@ hapax-bench notes-core-search --corpus corpus.json --arm m-mixed --layout note -
                               --topics topics.tsv --out f.run
 hapax-bench notes-fuse --corpus corpus.json --run g.run --run m.run [--allow-ragged] --out rrf-g-m.run   # RRF run
 hapax-bench notes-core-tune --corpus corpus.json --arm m-mixed --tune bm25f --topics dev.tsv --qrels all.qrels \
-                            --split split.tsv --part dev     # 단계 조정(집계만). --part 밖의 qid 가 있으면 멈춘다
+                            --split split.tsv                # 단계 조정(집계만). 나눔 dev 밖의 qid 가 있으면 멈춘다
 hapax-bench notes-core-index --corpus corpus.json --arm m-mixed --text no-title   # A1 색인
 hapax-bench notes-field-stats --corpus corpus.json --arm m-mixed --layout note --layout first-line   # 필드 통계(집계만 표준 출력)
 hapax-bench pool  --corpus corpus.json --topics topics.tsv --run ws.run --run m.run \

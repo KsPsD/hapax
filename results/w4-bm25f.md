@@ -16,7 +16,7 @@
   | FP (F + δ 1) | ✗ nDCG@10 하한 −0.020002, Recall@20 하한 −0.0615 | ✗ Recall@20 하한 −0.0485 |
 
 - **F 는 두 분석기 모두 nDCG@10 을 올린다.** dev Δ 는 M +0.0115 [+0.0029, +0.0206], M-mixed +0.0136 [+0.0063, +0.0217]이다. M-mixed 에서는 MIRACL 승격 규칙도 넘는다(Holm p 0.0008). M 에서는 Recall@20 CI 하한이 −0.020102 라 비열등 한계 −0.02 를 0.0001 차이로 넘지 못한다. 기본 시드 밖의 시드 1·2·3 으로 다시 재도 −0.0201 … −0.0203 이었다(규칙에 쓰지 않는 참고값).
-- **F 의 θ 는 두 분석기 모두 k1 0.9, b_title 0.75, b_body 0.4, w_title 1 이다.** 고정 θ(F1)와 다른 곳은 b_title 0.4 → 0.75 하나다. w_title 은 2·3 이 train 에서 조금 높았지만(최대 +0.0027) 동점 폭 0.005 안이라 출발점 1 에 남았다. b_title 0.75 와 w_title 1 은 격자 모서리다.
+- **F 의 θ 는 두 분석기 모두 k1 0.9, b_title 0.75, b_body 0.4, w_title 1 이다.** 고정 θ(F1)와 다른 곳은 b_title 0.4 → 0.75 하나다. w_title 은 2(M 은 3 도)가 train 에서 조금 높았지만(최대 +0.0027) 동점 폭 0.005 안이라 출발점 1 에 남았다. b_title 0.75 와 w_title 1 은 격자 모서리다.
 - **δ = 1 은 MIRACL 에서 Recall@20 을 깎는다.** Recall@20 의 Pfix − A0 는 M −0.0329 [−0.0554, −0.0136], M-mixed −0.0142 [−0.0361, +0.0054]이고, FP − A0 는 M −0.0364, M-mixed −0.0226 이다. MIRACL 문단은 짧아(12.73×avdl 을 넘는 문단 0.03%) δ 가 고치려는 긴 문서가 거의 없다.
 - **A0t 는 다시 골라도 (0.9, 0.4)다.** 새 동점 규칙(폭 0.005, 출발점에 가까운 점)으로 두 분석기 모두 출발점이 최댓값이다. 그래서 A0t run 은 A0 run 과 같다.
 - **제목 줄을 빼면(A1) 두 분석기 모두 나빠진다.** A1 − A0 의 nDCG@10 은 M −0.0294, M-mixed −0.0223 이다.
@@ -51,7 +51,7 @@
 - 목적은 nDCG@10(판정 없는 문서는 0)이다.
 - **동점 폭 0.005**: 그 단계 최댓값에서 0.005 안(경계 포함)의 점이 동점이다. 동점이면 그 단계 출발점에 가까운 점(격자 칸 수 유클리드 거리), 그래도 같으면 좌표 순서(`k1`, `b`·`b_body`)대로 작은 값이다.
 - 격자는 넓히지 않았다. 고른 점이 모서리면 아래 표에 적었다.
-- 걸린 시간(4 스레드): A0t·P 57–62 s, F 135–141 s(31점).
+- 걸린 시간(4 스레드): A0t·P 57–62 s, F 135–141 s(30점: S1 5 + S2 3 + S3 20 + S4 2. S4 는 w_title 1 이 모서리라 이웃이 둘이다).
 
 **고른 θ**
 
@@ -360,7 +360,7 @@ for arm in m m-mixed; do
   $B/hapax-bench core-index --arm $arm --text no-title                  # A1 색인(본문만)
   # first-line 색인은 PR 3 의 것(core-index --arm $arm --layout first-line)
   for t in bm25 bm25-plus bm25f; do
-    $B/hapax-bench core-stage-tune --arm $arm --tune $t > tune-$arm-$t.json   # train 868, 출력의 search_args
+    $B/hapax-bench core-stage-tune --arm $arm --tune $t > tune-$arm-$t.json   # train 868 만 받는다, 출력의 search_args·inputs
   done
   s() { n=$1; shift; $B/hapax-bench core-search --arm $arm --split dev "$@" --out $D/dev-$arm-$n.run; }
   s A0   --k1 0.9 --b 0.4
@@ -380,6 +380,7 @@ for arm in m m-mixed; do
 done
 ```
 
+- 조정 출력의 `inputs` 칸은 입력 지문이다. M F 의 예: train 질의 sha256 `552c5fe3c6d71fa3`, qrels sha256 `7719e296a61f599a`, `Qrels::fingerprint` `a6386c2c48bc72cc`, 색인 `core-m-first-line.idx` 체크섬 `265258ae2f9cc54e`. 이 칸을 더한 판으로 M F 를 다시 돌려 다른 칸(격자 값·고른 θ)이 위 결과와 같은 것을 확인했다.
 - 결정성: `core-stage-tune` 은 격자 점을 스레드로 나눠 돌린다. M-mixed F 를 `--threads 1`, M-mixed P 를 `--threads 7` 로 다시 돌려 4 스레드와 격자 값·고른 θ 가 모두 같았다(`secs` 만 다르다).
 - 색인(sha256 체크섬 앞 16자리): A1 M `505bcc06e6f37346`(187,275,913 B), A1 M-mixed `f4b0f4f7d21c60e5`(210,516,574 B). A1 입력 열 `6030d6a809954f81`, 말뭉치 fingerprint(`no-title`) `2dffbba924ae6def`.
 - dev run fingerprint(sha256 앞 16자리, `--k 100`):

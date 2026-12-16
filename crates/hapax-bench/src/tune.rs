@@ -4,9 +4,9 @@
 //! hapax-bench core-stage-tune --arm m --tune bm25f          # MIRACL train, first-line: S1 → S2 → S3 → S4
 //! hapax-bench core-stage-tune --arm m --tune bm25-plus      # S3 격자만, δ = 1
 //! hapax-bench core-stage-tune --arm m --tune bm25           # S3 격자만(A0t)
-//! # 노트 개발(출력은 집계만). 질의 파일에 --part 가 아닌 qid 가 있으면 아무것도 돌리기 전에 멈춘다
+//! # 노트 개발(출력은 집계만). 질의 파일에 나눔 dev 가 아닌 qid 가 있으면 아무것도 돌리기 전에 멈춘다
 //! hapax-bench notes-core-tune --corpus corpus.json --arm m-mixed --tune bm25f \
-//!   --topics topics.tsv --qrels all.qrels --split split.tsv --part dev
+//!   --topics topics.tsv --qrels all.qrels --split split.tsv
 //! ```
 //!
 //! # 단계
@@ -602,15 +602,27 @@ pub struct StageTuneArgs {
 }
 
 /// `core-stage-tune`: MIRACL 에서 단계 조정을 돈다(BM25F 는 `first-line` 색인, BM25(+) 는 판 1 색인).
+/// MIRACL 조정은 train 에서만 한다(dev 는 비교용, 결정 028).
+pub const MIRACL_TUNE_SPLIT: Split = Split::Train;
+
 pub fn core_stage_tune(data: &Path, args: &StageTuneArgs) -> Result<Value> {
+    ensure!(
+        args.split == MIRACL_TUNE_SPLIT,
+        "MIRACL 조정은 {} 에서만 한다 — --split {} 는 비교용이라 받지 않는다. 아무것도 돌리지 않았다",
+        MIRACL_TUNE_SPLIT.name(),
+        args.split.name()
+    );
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
     let layout = tune_layout(args.family, Layout::FirstLine);
     // 단계표·고정 θ 의 채점이 만들어지는지 색인을 열기 전에 본다.
     plan(args.family, layout)?;
     let analyzer = Analyzer::new(args.arm)?;
-    let index = Index::open(&engine::index_path(data, args.arm, layout))?;
+    let index_path = engine::index_path(data, args.arm, layout);
+    let index = Index::open(&index_path)?;
     engine::check_index(&index, &analyzer, layout)?;
-    let qrels = Qrels::from_path(&miracl::qrels_path(data, args.split))?;
+    let topics_path = miracl::topics_path(data, args.split);
+    let qrels_path = miracl::qrels_path(data, args.split);
+    let qrels = Qrels::from_path(&qrels_path)?;
     let queries: Vec<(String, Vec<String>)> = miracl::read_topics(data, args.split)?
         .into_iter()
         .map(|(qid, text)| Ok((qid, analyzer.terms(&text)?)))
@@ -627,9 +639,67 @@ pub fn core_stage_tune(data: &Path, args: &StageTuneArgs) -> Result<Value> {
     out["arm"] = json!(args.arm.name());
     out["split"] = json!(args.split.name());
     out["queries"] = json!(queries.len());
+    out["judged_queries"] = json!(qrels.len());
     out["k"] = json!(args.k);
+    add_inputs(
+        &mut out,
+        &Inputs {
+            topics: &topics_path,
+            qrels: &qrels_path,
+            split: None,
+            qrels_used: &qrels,
+            index: &index,
+            index_path: &index_path,
+        },
+    )?;
     out["secs"] = json!(start.elapsed().as_secs_f64());
     Ok(out)
+}
+
+/// 조정 입력의 지문(얼린 값에 그대로 옮긴다).
+struct Inputs<'a> {
+    topics: &'a Path,
+    qrels: &'a Path,
+    split: Option<&'a Path>,
+    /// 조정에 쓴 판정(노트는 질의 파일의 qid 로 거른 것)
+    qrels_used: &'a Qrels,
+    index: &'a Index,
+    index_path: &'a Path,
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    use sha2::Digest as _;
+    let bytes = fs::read(path).with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
+    Ok(format!("{:x}", sha2::Sha256::digest(&bytes)))
+}
+
+/// `inputs` 칸: 질의·qrels(·나눔) 파일의 sha256, 쓴 판정의 [`Qrels::fingerprint`], 색인 파일 이름·헤더 체크섬.
+fn add_inputs(out: &mut Value, inputs: &Inputs<'_>) -> Result<()> {
+    let mut map = serde_json::Map::new();
+    map.insert("topics_sha256".into(), json!(sha256_file(inputs.topics)?));
+    map.insert("qrels_sha256".into(), json!(sha256_file(inputs.qrels)?));
+    if let Some(split) = inputs.split {
+        map.insert("split_sha256".into(), json!(sha256_file(split)?));
+    }
+    map.insert(
+        "qrels_fingerprint".into(),
+        json!(format!("{:016x}", inputs.qrels_used.fingerprint())),
+    );
+    map.insert(
+        "index".into(),
+        json!(
+            inputs
+                .index_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        ),
+    );
+    map.insert(
+        "index_checksum".into(),
+        json!(hapax_core::analysis::hex(&inputs.index.header().checksum)),
+    );
+    out["inputs"] = Value::Object(map);
+    Ok(())
 }
 
 /// 나눔 파일(`qid<탭>나눔[<탭>…]`)을 읽는다. 빈 줄은 건너뛴다. 같은 qid 가 두 번 나오면 오류다.
@@ -661,14 +731,13 @@ pub fn read_split(path: &Path) -> Result<BTreeMap<String, String>> {
     Ok(out)
 }
 
-/// 조정 질의가 모두 나눔 `part` 의 것인지 본다. 나눔 파일에 없는 qid, 다른 나눔(잠금 등)의 qid 가 하나라도 있으면
-/// 오류다(앞의 몇 개만 보인다). 나눔 파일에 `part` 가 아예 없어도 오류다.
-pub fn ensure_part(
-    qids: &[&str],
-    split: &BTreeMap<String, String>,
-    part: &str,
-    split_name: &str,
-) -> Result<()> {
+/// 노트 조정의 나눔. 028 의 조정 입력은 개발 40 하나뿐이라 인자로 열지 않는다.
+pub const NOTES_TUNE_PART: &str = "dev";
+
+/// 조정 질의가 모두 나눔 [`NOTES_TUNE_PART`] 의 것인지 본다. 나눔 파일에 없는 qid, 다른 나눔(잠금 등)의 qid 가
+/// 하나라도 있으면 오류다(앞의 몇 개만 보인다). 나눔 파일에 그 나눔이 아예 없어도 오류다.
+pub fn ensure_dev(qids: &[&str], split: &BTreeMap<String, String>, split_name: &str) -> Result<()> {
+    let part = NOTES_TUNE_PART;
     ensure!(
         split.values().any(|p| p == part),
         "{split_name} 에 나눔 {part:?} 가 없다"
@@ -703,20 +772,12 @@ pub fn ensure_part(
     Ok(())
 }
 
-/// qrels 파일에서 `keep` 의 질의 줄만 남겨 읽는다(조정 질의 밖의 판정이 평균에 들어가지 않게).
+/// qrels 파일을 다 읽은 뒤([`Qrels::from_path`], `hapax-eval` 과 같은 읽기) `keep` 의 질의만 남긴다(조정 질의 밖의
+/// 판정이 평균에 들어가지 않게).
 fn qrels_for(path: &Path, keep: &BTreeSet<&str>) -> Result<Qrels> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
-    let kept: String = text
-        .lines()
-        .filter(|line| {
-            line.split_whitespace()
-                .next()
-                .is_some_and(|qid| keep.contains(qid))
-        })
-        .flat_map(|line| [line, "\n"])
-        .collect();
-    Qrels::parse(kept.as_bytes()).with_context(|| path.display().to_string())
+    let mut qrels = Qrels::from_path(path)?;
+    qrels.retain(|qid| keep.contains(qid));
+    Ok(qrels)
 }
 
 pub struct NotesTuneArgs<'a> {
@@ -725,13 +786,12 @@ pub struct NotesTuneArgs<'a> {
     pub topics: &'a Path,
     pub qrels: &'a Path,
     pub split: &'a Path,
-    pub part: &'a str,
     pub k: usize,
     pub threads: usize,
 }
 
 /// `notes-core-tune`: 노트 사본의 hapax 엔진 색인(BM25F 는 `note`, BM25(+) 는 판 1)으로 단계 조정을 돈다. 질의는
-/// 나눔 `part` 의 것만 받는다([`ensure_part`] — 사본·색인을 읽기 전에 본다). 출력은 집계(격자 점의 평균 지표)뿐이다.
+/// 나눔 `dev` 의 것만 받는다([`ensure_dev`] — 사본·색인을 읽기 전에 본다). 출력은 집계(격자 점의 평균 지표)뿐이다.
 pub fn notes_core_tune(base: &Path, args: &NotesTuneArgs<'_>) -> Result<Value> {
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
     let layout = tune_layout(args.family, Layout::Note);
@@ -745,8 +805,8 @@ pub fn notes_core_tune(base: &Path, args: &NotesTuneArgs<'_>) -> Result<Value> {
         args.topics.display()
     );
     let qids: Vec<&str> = topics.iter().map(|(q, _)| q.as_str()).collect();
-    ensure_part(&qids, &split, args.part, &args.split.display().to_string())?;
-    let in_part = split.values().filter(|p| *p == args.part).count();
+    ensure_dev(&qids, &split, &args.split.display().to_string())?;
+    let in_part = split.values().filter(|p| *p == NOTES_TUNE_PART).count();
 
     let snapshot = crate::notes::fingerprint(&base.join(crate::notes::SNAPSHOT_FILE))?;
     let analyzer = Analyzer::new(args.arm)?;
@@ -776,12 +836,23 @@ pub fn notes_core_tune(base: &Path, args: &NotesTuneArgs<'_>) -> Result<Value> {
     let start = Instant::now();
     let mut out = run_stages(args.family, layout, &|scorers| problem.evaluate(scorers))?;
     out["arm"] = json!(args.arm.name());
-    out["part"] = json!(args.part);
+    out["part"] = json!(NOTES_TUNE_PART);
     out["queries"] = json!(queries.len());
     out["part_queries"] = json!(in_part);
     out["judged_queries"] = json!(qrels.len());
     out["snapshot"] = json!(snapshot);
     out["k"] = json!(args.k);
+    add_inputs(
+        &mut out,
+        &Inputs {
+            topics: args.topics,
+            qrels: args.qrels,
+            split: Some(args.split),
+            qrels_used: &qrels,
+            index: &index,
+            index_path: &path,
+        },
+    )?;
     out["secs"] = json!(start.elapsed().as_secs_f64());
     Ok(out)
 }
@@ -1019,26 +1090,78 @@ mod tests {
 
     #[test]
     fn locked_and_unknown_qids_are_refused() {
-        let split: BTreeMap<String, String> = [("q1", "dev"), ("q2", "dev"), ("q3", "lock")]
-            .into_iter()
-            .map(|(q, p)| (q.to_owned(), p.to_owned()))
-            .collect();
-        ensure_part(&["q1", "q2"], &split, "dev", "split.tsv").unwrap();
-        let error = ensure_part(&["q1", "q3"], &split, "dev", "split.tsv")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("잠금") && error.contains("q3"), "{error}");
-        let error = ensure_part(&["q1", "q9"], &split, "dev", "split.tsv")
+        let split = |rows: &[(&str, &str)]| -> BTreeMap<String, String> {
+            rows.iter()
+                .map(|(q, p)| ((*q).to_owned(), (*p).to_owned()))
+                .collect()
+        };
+        let main = split(&[("q1", "dev"), ("q2", "dev"), ("q3", "lock"), ("q4", "lock")]);
+        ensure_dev(&["q1", "q2"], &main, "split.tsv").unwrap();
+        // 잠금 질의가 하나라도 섞이면, 잠금 질의만이면.
+        for qids in [&["q1", "q3"][..], &["q3", "q4"][..]] {
+            let error = ensure_dev(qids, &main, "split.tsv")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("잠금") && error.contains("\"lock\""),
+                "{error}"
+            );
+        }
+        // 나눔 파일에 없는 qid.
+        let error = ensure_dev(&["q1", "q9"], &main, "split.tsv")
             .unwrap_err()
             .to_string();
         assert!(
             error.contains("나눔 파일") && error.contains("q9"),
             "{error}"
         );
-        let error = ensure_part(&["q1"], &split, "tune", "split.tsv")
+        // dev 가 아닌 다른 나눔 이름은 모두 거부한다(조정 나눔은 dev 상수다).
+        let other = split(&[("q1", "dev"), ("t1", "test"), ("t2", "Dev"), ("t3", "dev2")]);
+        for qid in ["t1", "t2", "t3"] {
+            let error = ensure_dev(&[qid], &other, "split.tsv")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("가 아니다"), "{qid}: {error}");
+        }
+        // 나눔 파일에 dev 가 아예 없다.
+        let no_dev = split(&[("t1", "tune"), ("l1", "lock")]);
+        let error = ensure_dev(&["t1"], &no_dev, "split.tsv")
             .unwrap_err()
             .to_string();
-        assert!(error.contains("\"tune\" 가 없다"), "{error}");
+        assert!(error.contains("\"dev\" 가 없다"), "{error}");
+        assert_eq!(NOTES_TUNE_PART, "dev");
+    }
+
+    /// MIRACL 조정은 train 만 받는다: `--split dev` 는 색인을 열기 전에 멈춘다.
+    #[test]
+    fn core_stage_tune_refuses_dev() {
+        let nowhere =
+            std::env::temp_dir().join(format!("hapax-tune-nowhere-{}", std::process::id()));
+        assert!(!nowhere.exists());
+        for family in [Family::Bm25, Family::Bm25Plus, Family::Bm25f] {
+            let args = StageTuneArgs {
+                arm: Arm::M,
+                family,
+                split: Split::Dev,
+                k: 100,
+                threads: 1,
+            };
+            let error = format!("{:#}", core_stage_tune(&nowhere, &args).unwrap_err());
+            assert!(
+                error.contains("train 에서만") && error.contains("아무것도"),
+                "{error}"
+            );
+        }
+        // train 이면 그다음에야 색인을 찾는다.
+        let args = StageTuneArgs {
+            arm: Arm::M,
+            family: Family::Bm25,
+            split: Split::Train,
+            k: 100,
+            threads: 1,
+        };
+        let error = format!("{:#}", core_stage_tune(&nowhere, &args).unwrap_err());
+        assert!(error.contains("core-m.idx"), "{error}");
     }
 
     /// 합성 노트 말뭉치: 질의 파일에 잠금 qid·나눔 밖 qid 가 있으면 색인·사본을 읽기 전에 멈추고, dev 질의만이면 돈다.
@@ -1096,7 +1219,6 @@ mod tests {
             topics,
             qrels: &qrels,
             split: &split,
-            part: "dev",
             k: 100,
             threads,
         };
@@ -1118,6 +1240,14 @@ mod tests {
             notes_core_tune(&base, &args(&outside, 1, Family::Bm25)).unwrap_err()
         );
         assert!(error.contains("나눔 파일"), "{error}");
+        // 잠금 질의만 담은 질의 파일도 거부한다(조정 나눔을 고를 인자가 없다).
+        let lock_only = tmp.join("topics-lock-only.tsv");
+        fs::write(&lock_only, "l1\t정원\n").unwrap();
+        let error = format!(
+            "{:#}",
+            notes_core_tune(&base, &args(&lock_only, 1, Family::Bm25)).unwrap_err()
+        );
+        assert!(error.contains("\"lock\""), "{error}");
 
         crate::notes::write_snapshot(&base, &crate::notes::read(&config).unwrap()).unwrap();
         for layout in [Layout::Single, Layout::Note] {
@@ -1134,6 +1264,32 @@ mod tests {
             assert_eq!(one, many, "{}", family.name());
             assert_eq!(one["queries"], 3);
             assert_eq!(one["judged_queries"], 3, "잠금 질의의 판정은 뺀다");
+            // 입력 지문.
+            let inputs = &one["inputs"];
+            assert_eq!(inputs["topics_sha256"], sha256_file(&topics).unwrap());
+            assert_eq!(inputs["qrels_sha256"], sha256_file(&qrels).unwrap());
+            assert_eq!(inputs["split_sha256"], sha256_file(&split).unwrap());
+            let mut used = Qrels::from_path(&qrels).unwrap();
+            used.retain(|q| q != "l1");
+            assert_eq!(
+                inputs["qrels_fingerprint"],
+                format!("{:016x}", used.fingerprint())
+            );
+            let layout = if family == Family::Bm25f {
+                Layout::Note
+            } else {
+                Layout::Single
+            };
+            let index =
+                Index::open(&crate::arms::notes_index_path(&base, Arm::Ws, layout)).unwrap();
+            assert_eq!(
+                inputs["index_checksum"],
+                hapax_core::analysis::hex(&index.header().checksum)
+            );
+            assert_eq!(
+                inputs["index"],
+                engine::index_file(Arm::Ws, layout).as_str()
+            );
             let stages = one["stages"].as_array().unwrap();
             let expected = if family == Family::Bm25f { 4 } else { 1 };
             assert_eq!(stages.len(), expected);
@@ -1144,6 +1300,24 @@ mod tests {
                 }
             }
         }
+        // BOM 이 붙은 qrels: hapax-eval 처럼 읽어 판정 수·지문이 BOM 없는 파일과 같다(LOW-2).
+        let bom = tmp.join("all-bom.qrels");
+        let mut bytes = "\u{feff}".as_bytes().to_vec();
+        bytes.extend(fs::read(&qrels).unwrap());
+        fs::write(&bom, bytes).unwrap();
+        let with_bom = NotesTuneArgs {
+            qrels: &bom,
+            ..args(&topics, 1, Family::Bm25)
+        };
+        let a = notes_core_tune(&base, &with_bom).unwrap();
+        let b = notes_core_tune(&base, &args(&topics, 1, Family::Bm25)).unwrap();
+        assert_eq!(a["judged_queries"], 3);
+        assert_eq!(
+            a["inputs"]["qrels_fingerprint"],
+            b["inputs"]["qrels_fingerprint"]
+        );
+        assert_ne!(a["inputs"]["qrels_sha256"], b["inputs"]["qrels_sha256"]);
+        assert_eq!(a["stages"], b["stages"]);
         fs::remove_dir_all(&tmp).unwrap();
     }
 

@@ -396,8 +396,13 @@ pub fn notes_index_path_with(base: &Path, arm: Arm, layout: Layout, text: Text) 
     base.join(crate::engine::index_file_with(arm, layout, text))
 }
 
+/// 노트 A1 지문에 넣는 [`notes::file_text`] 탐침: (상대 경로, 사본 글). 첫 줄이 이름, 이름만, 이름이 아닌 첫 줄.
+const FILE_TEXT_PROBES: [(&str, &str); 3] =
+    [("a/T.md", "T\nX"), ("a/T.md", "T"), ("a/T.md", "Y\nX")];
+
 /// 노트 색인 헤더의 말뭉치 fingerprint. `full` 은 사본 sha256 그대로다. `no-title`(A1)은
-/// sha256(`hapax-notes-text-no-title\0` ‖ 사본 sha256 32바이트)라 `full` 색인과 겹치지 않는다.
+/// sha256(`hapax-notes-text-no-title\0` ‖ 탐침마다 `file_text` 출력 ‖ `\0` ‖ 사본 sha256 32바이트)다. `full`
+/// 색인과 겹치지 않고, `file_text` 규칙이 탐침에서 달라지면 지문도 달라진다.
 fn notes_corpus_bytes(fingerprint: &str, text: Text) -> Result<[u8; 32]> {
     let snapshot = snapshot_bytes(fingerprint)?;
     Ok(match text {
@@ -405,6 +410,10 @@ fn notes_corpus_bytes(fingerprint: &str, text: Text) -> Result<[u8; 32]> {
         Text::NoTitle => {
             let mut hasher = sha2::Sha256::new();
             hasher.update(format!("hapax-notes-text-{}\0", text.name()).as_bytes());
+            for (relative, body) in FILE_TEXT_PROBES {
+                hasher.update(notes::file_text(relative, body).as_bytes());
+                hasher.update([0]);
+            }
             hasher.update(snapshot);
             hasher.finalize().into()
         }
@@ -1537,6 +1546,11 @@ mod tests {
         assert_eq!(a1_index.num_docs(), full_index.num_docs());
         // 문서마다 줄어든 길이 = 파일 이름 줄의 토큰 수(무궁화 1, 장미 1).
         assert_eq!(full_index.total_tokens() - a1_index.total_tokens(), 2);
+        // A1 지문의 고정값(탐침 출력 "X", "", "Y\nX" 가 들어간다).
+        assert_eq!(
+            hex(&notes_corpus_bytes(&"00".repeat(32), Text::NoTitle).unwrap()),
+            "8a5cc895b6a0c669a91a64fa6e699846fc8d646e2bee30554ece46fe5d015955"
+        );
         // 헤더 지문: A1 은 사본 sha256 이 아니다.
         assert_eq!(
             full_index.header().corpus,
