@@ -168,7 +168,7 @@ flowchart LR
 | [`crates/hapax-bench`](crates/hapax-bench) | 벤치: MIRACL-ko 받기·검증, tantivy BM25 베이스라인(ws·M), hapax 엔진 색인·검색·oracle 대조, CLI 지연 측정 |
 | [`datasets/`](datasets) | 공개 데이터 매니페스트(URL·크기·sha256). 데이터 자체는 저장소에 넣지 않는다 |
 | [`results/`](results) | 측정 기록: 수치, 해석, 재현 절차 |
-| `proofs/` | Lean 4 + Mathlib 증명(3주 차부터) |
+| [`proofs/`](proofs) | Lean 4 + Mathlib 증명: BM25·BM25+·BM25F 의 성질(LB2 문턱, δ 조건(충분조건), 필드 바닥), nDCG ≤ 1, 가지치기 안전 조건. 정리와 코드·가설의 연결은 [proofs/README.md](proofs/README.md) |
 
 ## 로드맵
 
@@ -184,7 +184,7 @@ flowchart LR
 
 ### 증명
 
-순위 함수의 성질은 Lean 4 + Mathlib 로 증명해 `proofs/` 에 둔다(3주 차부터). 예를 들면 BM25 가 아주 긴 문서에서 공리 LB2 를 어기기 시작하는 길이 문턱, 그리고 BM25+ 가 이를 고치는 δ 의 하한이다. 증명이 말하는 것은 측정으로 다시 확인한다.
+순위 함수의 성질은 Lean 4 + Mathlib 로 증명해 [`proofs/`](proofs/README.md) 에 둔다. 예를 들면 BM25 가 아주 긴 문서에서 공리 LB2 를 어기기 시작하는 길이 문턱(`lb2_bm25_iff`), BM25+ 가 이를 고치는 δ 조건(충분조건, `lb2_bm25plus`), 그리고 D1 의 길이와 필드 가중치에 상관없는 δ 조건을 주는 포화 증분 상한(`sat_incr_le`)이다. 증명이 말하는 것은 측정으로 다시 확인한다.
 
 ## 개발
 
