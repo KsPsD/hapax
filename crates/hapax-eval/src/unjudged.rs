@@ -334,6 +334,38 @@ pub fn check_conditions(sources: &[RunSource<'_>], topics_sha256: &str) -> Resul
     Ok(corpus.map(|(c, _)| c.to_owned()))
 }
 
+/// `--corpus`(판정 묶음 `pool.json` 의 `snapshot`, 노트 사본 지문)를 조건 파일의 `condition.corpus` 꼴로 바꾼다.
+/// `hapax-bench` 는 `pool.json` 에 지문만 쓰고(`snapshot`), 조건 파일에는 `notes:<지문>` 을 쓴다. `notes:` 를 붙여
+/// 주면 두 번 붙어 맞을 수 없으므로 멈춘다.
+pub fn notes_corpus(snapshot: &str) -> Result<String> {
+    ensure!(
+        !snapshot.is_empty() && !snapshot.chars().any(char::is_whitespace),
+        "--corpus 가 비었거나 공백을 담고 있다"
+    );
+    ensure!(
+        !snapshot.starts_with("notes:"),
+        "--corpus 에는 `pool.json` 의 snapshot 값(지문)만 준다 — `notes:` 는 붙이지 않는다"
+    );
+    Ok(format!("notes:{snapshot}"))
+}
+
+/// 조건 파일이 있는 모든 run 의 `condition.corpus` 가 `expected` 와 같은지 본다. 조건 파일이 없는 run 은 견주지
+/// 못한다(`--allow-missing-conditions`).
+pub fn check_corpus(sources: &[RunSource<'_>], expected: &str) -> Result<()> {
+    for source in sources {
+        let Some(cond) = source.condition else {
+            continue;
+        };
+        let actual = cond["condition"]["corpus"].as_str().unwrap_or("");
+        ensure!(
+            actual == expected,
+            "[{}] 다른 사본({actual})에서 나온 run 이다. --corpus 는 {expected} — 지금 사본으로 run 을 다시 만들어라",
+            source.name
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +646,17 @@ mod tests {
             error.contains("구성 run a.run 은 다른 질의 파일"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn corpus_matches_the_pool_snapshot() {
+        assert_eq!(notes_corpus("abc").unwrap(), "notes:abc");
+        assert!(notes_corpus("notes:abc").is_err());
+        assert!(notes_corpus("").is_err());
+        let a = serde_json::json!({"condition": {"corpus": "notes:abc"}});
+        let sources = [source("a.run", "aa", Some(&a)), source("c.run", "cc", None)];
+        assert!(check_corpus(&sources, "notes:abc").is_ok());
+        let error = check_corpus(&sources, "notes:new").unwrap_err().to_string();
+        assert!(error.contains("[a.run] 다른 사본(notes:abc)"), "{error}");
     }
 }

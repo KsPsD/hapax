@@ -158,6 +158,14 @@ enum Command {
         /// 있으면 멈춘다(잠금 질의가 섞인 run 을 막는다)
         #[arg(long)]
         topics: PathBuf,
+        /// 조건 파일(`<run>.cond.json`)이 없는 run 도 받는다(MIRACL·옛 run). 없으면 멈춘다. 받으면 stderr 에 알리고
+        /// JSON `conditions_checked` 가 false 다
+        #[arg(long)]
+        allow_missing_conditions: bool,
+        /// 노트 사본 지문(판정 묶음 `pool.json` 의 `snapshot`, `notes:` 없이). 주면 조건 파일이 있는 모든 run 의
+        /// `condition.corpus` 가 `notes:<값>` 이어야 한다
+        #[arg(long)]
+        corpus: Option<String>,
         /// 판정 없는 쌍 TSV. 입력 파일과 같으면 멈춘다. 다 검사한 뒤 임시 파일에 써서 옮기고, 실패하면 옛 파일을 지운다
         #[arg(long)]
         out: PathBuf,
@@ -422,6 +430,8 @@ fn main() -> Result<()> {
             runs,
             depth,
             topics,
+            allow_missing_conditions,
+            corpus,
             out,
         } => {
             // 입력을 덮어쓰지 않는다. 이 검사에서 멈출 때는 `out`(= 입력)을 지우지 않는다.
@@ -434,16 +444,32 @@ fn main() -> Result<()> {
                 .map(PathBuf::as_path)
                 .collect();
             check_out_is_not_input(&out, &inputs)?;
-            if let Err(error) = run_unjudged(&qrels, &runs, depth, &topics, &out) {
-                // 실패했는데 옛 목록이 남아 있으면 그것이 `pool --extra` 로 넘어갈 수 있다.
-                if out.exists() {
-                    match std::fs::remove_file(&out) {
-                        Ok(()) => eprintln!("멈춰서 옛 {} 를 지웠다", out.display()),
-                        Err(e) => eprintln!("멈췄는데 옛 {} 를 지우지 못했다: {e}", out.display()),
+            let options = UnjudgedOptions {
+                depth,
+                allow_missing_conditions,
+                corpus: corpus.as_deref(),
+            };
+            // `run_unjudged` 는 목록을 `out` 으로 옮기는 것이 마지막 단계다. 그래서 여기서 오류면 `out` 은 아직 옛
+            // 파일(이 실행이 쓴 것이 아니다)이다.
+            let report = match run_unjudged(&qrels, &runs, &topics, &out, &options) {
+                Ok(report) => report,
+                Err(error) => {
+                    // 실패했는데 옛 목록이 남아 있으면 그것이 `pool --extra` 로 넘어갈 수 있다.
+                    if out.exists() {
+                        match std::fs::remove_file(&out) {
+                            Ok(()) => eprintln!("멈춰서 옛 {} 를 지웠다", out.display()),
+                            Err(e) => {
+                                eprintln!("멈췄는데 옛 {} 를 지우지 못했다: {e}", out.display())
+                            }
+                        }
                     }
+                    return Err(error);
                 }
-                return Err(error);
-            }
+            };
+            // 목록은 이미 제자리다. 표준 출력 오류(닫힌 파이프 등)는 목록을 지우지 않고 오류만 낸다.
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(report.as_bytes())?;
+            stdout.flush()?;
         }
     }
     Ok(())
@@ -482,13 +508,23 @@ fn check_out_is_not_input(out: &Path, inputs: &[&Path]) -> Result<()> {
     Ok(())
 }
 
+struct UnjudgedOptions<'a> {
+    depth: usize,
+    allow_missing_conditions: bool,
+    /// `--corpus`(`pool.json` 의 `snapshot`).
+    corpus: Option<&'a str>,
+}
+
+/// 검사·계산을 마치고 목록을 `out` 에 쓴 뒤(마지막 단계), 표준 출력에 낼 JSON 글을 돌려준다.
 fn run_unjudged(
     qrels_paths: &[PathBuf],
     run_paths: &[PathBuf],
-    depth: usize,
     topics_path: &Path,
     out: &Path,
-) -> Result<()> {
+    options: &UnjudgedOptions<'_>,
+) -> Result<String> {
+    let depth = options.depth;
+    let expected_corpus = options.corpus.map(unjudged::notes_corpus).transpose()?;
     let names: Vec<String> = run_paths.iter().map(|p| run_name(p)).collect();
     unjudged::check_unique_names(names.iter().map(String::as_str))?;
     let mut qrels_files = Vec::new();
@@ -534,8 +570,14 @@ fn run_unjudged(
                     .with_context(|| format!("{} 를 읽지 못했다", cond_path.display()))?,
             )
         } else {
+            ensure!(
+                options.allow_missing_conditions,
+                "[{name}] 조건 파일 {} 가 없다 — 사본·질의 파일·run 바이트를 견줄 수 없다. run 을 복사했으면 조건 파일도 \
+                 같이 옮겨라. 조건 파일이 없는 run(MIRACL·옛 run)이면 --allow-missing-conditions 를 준다",
+                cond_path.display()
+            );
             eprintln!(
-                "[{name}] 조건 파일 {} 가 없다 — 사본·질의 파일·run 바이트를 견주지 못했다",
+                "[{name}] 조건 파일 {} 가 없다 — --allow-missing-conditions 라 사본·질의 파일·run 바이트를 견주지 않고 넘어간다",
                 cond_path.display()
             );
             None
@@ -558,6 +600,10 @@ fn run_unjudged(
         })
         .collect();
     let corpus = unjudged::check_conditions(&sources, &topics_sha)?;
+    if let Some(expected) = &expected_corpus {
+        unjudged::check_corpus(&sources, expected)?;
+    }
+    let conditions_checked = sources.iter().all(|s| s.condition.is_some());
     let labelled: Vec<(String, &Qrels)> = qrels_files
         .iter()
         .map(|(path, _, q)| (path.display().to_string(), q))
@@ -577,18 +623,6 @@ fn run_unjudged(
             );
         }
     }
-    // 임시 파일에 다 쓴 뒤 옮긴다(쓰다 멈추면 반쪽 목록이 남지 않는다).
-    let mut tmp_name = out.as_os_str().to_owned();
-    tmp_name.push(format!(".tmp-{}", std::process::id()));
-    let tmp = PathBuf::from(tmp_name);
-    let written = write_file(&tmp, |file| merge::write_pairs(file, &found.list)).and_then(|()| {
-        std::fs::rename(&tmp, out)
-            .with_context(|| format!("{} 를 {} 로 옮기지 못했다", tmp.display(), out.display()))
-    });
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
     let report = json!({
         "depth": found.depth,
         "queries": found.queries,
@@ -596,7 +630,9 @@ fn run_unjudged(
         "judged": found.judged,
         "unjudged": found.unjudged,
         "queries_with_unjudged": found.queries_with_unjudged,
+        "conditions_checked": conditions_checked,
         "corpus": corpus,
+        "corpus_expected": expected_corpus,
         "runs": run_files
             .iter()
             .zip(&found.runs)
@@ -618,10 +654,20 @@ fn run_unjudged(
         "topics": {"path": topics_path.display().to_string(), "sha256": topics_sha},
         "out": out.display().to_string(),
     });
-    let mut stdout = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut stdout, &report)?;
-    writeln!(stdout)?;
-    Ok(())
+    let report = serde_json::to_string_pretty(&report)? + "\n";
+    // 임시 파일에 다 쓴 뒤 옮긴다(쓰다 멈추면 반쪽 목록이 남지 않는다).
+    let mut tmp_name = out.as_os_str().to_owned();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    let written = write_file(&tmp, |file| merge::write_pairs(file, &found.list)).and_then(|()| {
+        std::fs::rename(&tmp, out)
+            .with_context(|| format!("{} 를 {} 로 옮기지 못했다", tmp.display(), out.display()))
+    });
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(report)
 }
 
 /// 파일을 만들어 `write` 로 채운다.
