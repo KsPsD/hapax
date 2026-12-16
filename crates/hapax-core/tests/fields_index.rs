@@ -1034,7 +1034,8 @@ fn bm25f_rejects_non_finite_scores() {
 }
 
 /// 리뷰 r1 LOW-4: 극단 θ 의 I-8. 가장 작은 몫(w_f 하한, b_f 1, len_f / avglen_f ≈ 2^31, k1 상한, df = N)도 0 보다
-/// 크고, 가장 큰 몫(w 상한, tf u32::MAX 둘, δ 상한, 가장 큰 가중치)도 유한하다.
+/// 크고, 큰 몫도 유한하다: b_f 0(inv = w) 갈래와, x 가 가장 큰 갈래(w 상한, b_f 1, len_f 1, avglen 2^32 → inv =
+/// w · 2^32, tf u32::MAX 둘, k1·δ 상한, 가장 큰 가중치).
 #[test]
 fn extreme_theta_scores_stay_positive_and_finite() {
     let n = (1u32 << 31) - 1;
@@ -1066,5 +1067,22 @@ fn extreme_theta_scores_stay_positive_and_finite() {
     let inv = [high.inv(0, 1, avglen), high.inv(1, 1, avglen)];
     let weight = Bm25::weight(u32::MAX, n, 1);
     let score = high.term_score(weight, &[u32::MAX, u32::MAX], &inv);
+    assert!(score.is_finite() && score > 0.0, "{score}");
+    // x 가 가장 큰 경우: b_f 1, len_f 1, avglen 2^32.
+    let widest = Bm25F::new(
+        Layout::FirstLine,
+        Bm25::MAX_K1,
+        &[1.0, 1.0],
+        &[Bm25F::MAX_WEIGHT, Bm25F::MAX_WEIGHT],
+    )
+    .unwrap()
+    .with_delta(Bm25Plus::MAX_DELTA)
+    .unwrap();
+    let inv = [
+        widest.inv(0, 1, 4294967296.0),
+        widest.inv(1, 1, 4294967296.0),
+    ];
+    assert!(inv.iter().all(|v| v.is_finite()), "{inv:?}");
+    let score = widest.term_score(weight, &[u32::MAX, u32::MAX], &inv);
     assert!(score.is_finite() && score > 0.0, "{score}");
 }
