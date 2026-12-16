@@ -11,7 +11,7 @@ hapax-eval agree   --qrels a.qrels --qrels b.qrels [--json]
 hapax-eval disagree --judged judgments/a --judged judgments/b --out split.tsv
 hapax-eval median  --judged judgments/a --judged judgments/b [--judged judgments/c] --out merged.qrels
 hapax-eval paired  --a a.tsv --b b.tsv [--value-error 0] [--drop-top 5] [--json]
-hapax-eval unjudged --qrels dev.qrels [--qrels more.qrels] --run a.run [--run b.run] --depth 10 [--topics topics.tsv] --out unjudged.tsv
+hapax-eval unjudged --qrels dev.qrels [--qrels more.qrels] --run a.run [--run b.run] --depth 10 --topics topics.tsv --out unjudged.tsv
 ```
 
 | 명령 | 내는 것 |
@@ -21,7 +21,7 @@ hapax-eval unjudged --qrels dev.qrels [--qrels more.qrels] --run a.run [--run b.
 | `agree` | 두 판정 집합(판정자 간 또는 같은 판정자의 재판정)의 일치도. 둘 다 판정한 (qid, docid) 쌍만 세고 일치율, Cohen κ(단순·선형 가중·이차 가중), 혼동표를 낸다 |
 | `disagree` | 두 판정에서 등급이 다른 쌍을 `qid<TAB>docid` 줄(qid·docid 순)로 쓰고, 표준 출력에 쌍 수·갈린 쌍 수·비율을 낸다. 이 파일은 `hapax-bench pool --depth 0 --extra` 로 셋째 판정 묶음을 만드는 입력이다. 한쪽에만 있는 쌍이 있거나 쌍이 하나도 없으면 오류다 |
 | `paired` | 단위(과제·질의)마다 값 하나씩인 두 표(`단위<탭>값`, 단위 집합이 같아야 한다)의 Δ(B − A), paired bootstrap 95% CI, sign-flip p, σ_d, MDE. qrels·run 에서 나오지 않는 지표(`hapax-bench ab-score` 의 `<지표>.<조건>.tsv`)에 쓴다. `--json` 에는 꼬리 민감도도 붙는다: 단위별 차이 d 의 중앙값(`median_diff`, 부호와 같은 폭으로 |중앙값| ≤ 2·`--value-error` 면 0), d < 0·> 0·동점(|d| ≤ 2·`--value-error`) 수(`negative`·`positive`·`zero`), |d| 상위 `--drop-top`(기본 5)개를 뺀 평균(`trimmed_mean`, 뺀 수 `dropped`·그 d 의 합 `dropped_sum`). 평균 Δ 가 몇 단위의 큰 차이로 움직였는지 본다. 사람이 읽는 한 줄은 그대로다 |
-| `unjudged` | run 들의 상위 `--depth` 합집합에서 판정이 없는 쌍을 `qid<TAB>docid` 줄(qid·docid 순, 머리 줄 없음)로 쓴다. `disagree` 의 출력과 같은 꼴이라 `hapax-bench pool --depth 0 --extra` 로 판정 묶음을 만드는 입력이다. 표준 출력에는 JSON 한 덩어리를 낸다: 본 질의 수(`queries`), 합집합 쌍 수(`pairs`), 그 가운데 판정한 쌍(`judged`)·판정 없는 쌍(`unjudged`), 판정 없는 쌍이 있는 질의 수(`queries_with_unjudged`), run 마다 상위에 든 쌍(`top_pairs`)·판정 없는 쌍(`unjudged`)·그 run 만 올린 판정 없는 쌍(`unjudged_only`)·결과 없는 질의 수(`missing_queries`), 입력 파일(qrels·run·질의 파일)의 sha256, `depth`. 규칙은 아래 [unjudged 의 규칙](#unjudged-의-규칙) |
+| `unjudged` | run 들의 상위 `--depth` 합집합에서 판정이 없는 쌍을 `qid<TAB>docid` 줄(qid·docid 순, 머리 줄 없음)로 쓴다. `disagree` 의 출력과 같은 꼴이라 `hapax-bench pool --depth 0 --extra` 로 판정 묶음을 만드는 입력이다. 표준 출력에는 JSON 한 덩어리를 낸다: 본 질의 수(`queries`), 합집합 쌍 수(`pairs`), 그 가운데 판정한 쌍(`judged`)·판정 없는 쌍(`unjudged`), 판정 없는 쌍이 있는 질의 수(`queries_with_unjudged`), run 마다 상위에 든 쌍(`top_pairs`)·판정 없는 쌍(`unjudged`)·그 run 만 올린 판정 없는 쌍(`unjudged_only`)·결과 없는 질의 수(`missing_queries`)·조건 파일의 `condition`(없으면 null), run 들의 사본(`corpus`, 조건 파일이 하나도 없으면 null), 입력 파일(qrels·run·질의 파일)의 sha256, `depth`. 규칙은 아래 [unjudged 의 규칙](#unjudged-의-규칙) |
 | `median` | 두 판정 A·B 를 합친 qrels. A·B 가 같으면 그 등급, 다르면 셋째 판정 C 와 세 등급의 중앙값이다. A·B 의 쌍이 다르거나 하나도 없거나, 갈린 쌍이 C 에 없거나(C 를 주지 않은 경우 포함), C 에 A·B 에 없는 쌍이 있으면 오류다. C 에 A·B 가 같은 쌍이 있으면 쓰지 않고 그 수를 알린다. 합친 qrels 옆에 `<out>.meta.json`(입력 qrels 의 sha256, 판정 폴더의 조건·실제 모델, 같음·중앙값 쌍 수)을 쓴다 |
 
 지표는 `-m` 으로 고른다(`ndcg@10`, `recall@20`, `mrr@10`, `success@20`, `judged@10` …). run 이름은 파일 이름에서 확장자를 뗀 것이다.
@@ -40,9 +40,21 @@ hapax-eval unjudged --qrels dev.qrels [--qrels more.qrels] --run a.run [--run b.
 ## unjudged 의 규칙
 
 - **상위 N.** `eval` 이 지표 `@N` 에서 보는 문서와 같은 함수(`metrics::top_k`)로 고른다. rank 순서 그대로이고 같은 rank 는 파일 순서, score 로 다시 정렬하지 않는다. 그래서 "상위 10"이 nDCG@10 이 보는 10개와 같다. rank 가 겹치거나 score 가 같거나 어긋나는 질의는 `eval` 처럼 stderr 에 개수를 알린다.
-- **판정.** 등급이 있으면(0·음수 포함) 판정한 쌍이다(`judged@k` 와 같다). `--qrels` 를 여러 번 주면 합집합이다. 같은 쌍이 여러 파일에 같은 등급으로 있으면 하나로 보고, 등급이 다르면 두 파일 이름과 함께 멈춘다. 한 파일 안의 중복 규칙(같은 등급은 허용, 다른 등급은 오류)과 같다. 갈린 판정은 `median` 으로 먼저 합친다.
-- **질의.** `--topics` 를 주면 그 파일의 질의만 본다. 꼴은 `hapax-bench pool --topics` 와 같다(`qid<TAB>질의`, 빈 줄·`#` 줄은 건너뛴다, qid 가 겹치면 오류). run 에 그 밖의 질의가 하나라도 있으면 멈춘다(잠금 질의가 섞인 run 을 막는다). 주지 않으면 run 들에 나온 질의의 합집합을 본다.
-- **멈추는 경우.** `--depth 0`, 줄이 없는 run(그 팔의 쌍이 조용히 빠진다), 이름이 겹치는 run. 질의 파일의 질의가 어떤 run 에 없으면 멈추지 않고 그 run 의 `missing_queries` 로 세어 stderr 에 알린다. 판정 없는 쌍이 0개인 것은 오류가 아니다(빈 파일을 쓴다).
+- **판정.** 등급이 있으면(0·음수 포함) 판정한 쌍이다(`judged@k` 와 같다). `--qrels` 를 여러 번 주면 합집합이다.
+  - 같은 쌍이 여러 파일에 같은 등급으로 있으면 하나로 본다. 등급이 다르면 두 파일 이름과 함께 멈춘다. 한 파일 안의 중복 규칙(같은 등급은 허용, 다른 등급은 오류)과 같다. 갈린 판정은 `median` 으로 먼저 합친다.
+  - `hapax-bench ab-score --qrels` 는 같은 등급이어도 겹침 자체를 오류로 본다. 그쪽은 쌍마다 등급을 지표에 쓰므로 어느 판정 파일에서 왔는지가 하나로 정해져야 한다. 여기서는 판정했는지만 보므로 같은 등급은 합친다. 등급이 다르면 멈추므로 느슨하게 받아도 판정 여부가 틀리지 않는다.
+- **질의.** `--topics` 는 꼭 준다. 꼴은 `hapax-bench pool --topics` 와 같다(`qid<TAB>질의`, 빈 줄·`#` 줄은 건너뛴다, qid 가 겹치면 오류). 그 파일의 질의만 보고, **질의 파일 밖 qid 가 섞인 run 은 멈춘다**(잠금 질의가 섞인 run 을 막는다). `pool --depth 0 --extra` 는 자기 `--topics` 에 없는 qid 만 거부하므로, 그 `--topics` 가 개발·잠금 질의를 다 담고 있으면 뒤에서 막아 주지 못한다.
+  - 질의 파일이 UTF-8 BOM 으로 시작하면 "BOM" 이라고 알리고 멈춘다. `pool --topics` 는 BOM 을 벗기지 않으므로, 여기서만 벗기면 두 도구의 첫 qid 가 갈린다.
+  - `#` 으로 시작하는 qid 가 run 에 있으면 멈춘다. `pool --extra` 가 그 줄을 주석으로 버린다.
+  - 질의 파일의 질의가 어떤 run 에 없으면 멈추지 않고 그 run 의 `missing_queries` 로 세어 stderr 에 알린다(그 run 은 `eval` 에서도 그 질의가 0점이다).
+- **run 출처.** run 마다 옆에 조건 파일 `<run>.cond.json`(`hapax-bench notes-core-search`·`notes-fuse`·`notes-search` 가 쓴다)이 있으면 `hapax-bench pool` 이 `--run` 에 하는 대조(`arms::pool_run_records`)와 같은 뜻으로 견준다. `pool --depth 0 --extra` 는 이 run 들을 보지 않으므로 여기서 견준다.
+  - `topics_sha256` 이 문자열이면 `--topics` 바이트의 sha256 과 같아야 한다. RRF run 은 `components[].topics_sha256`(문자열인 것)마다도 견준다. 질의 글만 고친 질의 파일은 qid 가 같아 qid 검사로는 잡히지 않는다.
+  - `run_sha256` 이 있으면 run 바이트의 sha256 과 같아야 한다(조건 파일을 쓴 뒤 run 이 바뀌지 않았다).
+  - `condition.corpus` 는 있어야 하고 조건 파일이 있는 모든 run 에서 같아야 한다. `pool` 은 지금 사본과 견주지만 여기서는 사본을 모르므로 run 끼리 견주고, 그 값을 JSON `corpus` 에 싣는다.
+  - RRF run 의 구성 run 과 같은 파일 이름이나 같은 조건의 run 을 같이 줬으면, 그 가운데 하나는 구성 run 의 sha256 과 같아야 한다.
+  - 조건 파일이 없는 run(MIRACL·옛 run)은 stderr 에 알리고 JSON 에 `"condition": null` 을 남긴다. 멈추지는 않는다.
+- **`--out`.** 입력(`--qrels`·`--run`·`--topics`·조건 파일)과 같은 파일이면(canonicalize) 멈추고 아무것도 지우지 않는다. 검사를 다 마친 뒤 임시 파일(`<out>.tmp-<pid>`)에 써서 `--out` 으로 옮긴다. 그 밖의 이유로 멈추면 옛 `--out` 을 지우고 지웠다고 stderr 에 알린다(옛 목록이 `pool --extra` 로 넘어가지 않게). 인자 자체가 틀려 clap 이 멈출 때는 건드리지 않는다.
+- **그 밖에 멈추는 경우.** `--depth 0`, 줄이 없는 run(그 팔의 쌍이 조용히 빠진다), 이름이 겹치는 run. 판정 없는 쌍이 0개인 것은 오류가 아니다(빈 파일을 쓴다).
 
 ## 입력 형식
 

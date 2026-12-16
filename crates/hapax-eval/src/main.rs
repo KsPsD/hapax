@@ -154,11 +154,11 @@ enum Command {
         /// 질의마다 run 하나에서 볼 상위 수. `eval` 의 지표 `@N` 이 보는 문서와 같다(rank 순서, 같은 rank 는 파일 순서)
         #[arg(long)]
         depth: usize,
-        /// 질의 파일(`qid<TAB>질의`, `hapax-bench pool --topics` 와 같은 꼴). 주면 그 질의만 보고, run 에 그 밖의
-        /// 질의가 있으면 오류다
+        /// 질의 파일(`qid<TAB>질의`, `hapax-bench pool --topics` 와 같은 꼴). 그 질의만 보고, run 에 그 밖의 질의가
+        /// 있으면 멈춘다(잠금 질의가 섞인 run 을 막는다)
         #[arg(long)]
-        topics: Option<PathBuf>,
-        /// 판정 없는 쌍 TSV
+        topics: PathBuf,
+        /// 판정 없는 쌍 TSV. 입력 파일과 같으면 멈춘다. 다 검사한 뒤 임시 파일에 써서 옮기고, 실패하면 옛 파일을 지운다
         #[arg(long)]
         out: PathBuf,
     },
@@ -423,7 +423,28 @@ fn main() -> Result<()> {
             depth,
             topics,
             out,
-        } => run_unjudged(&qrels, &runs, depth, topics.as_deref(), &out)?,
+        } => {
+            // 입력을 덮어쓰지 않는다. 이 검사에서 멈출 때는 `out`(= 입력)을 지우지 않는다.
+            let conds: Vec<PathBuf> = runs.iter().map(|run| condition_path(run)).collect();
+            let inputs: Vec<&Path> = qrels
+                .iter()
+                .chain(&runs)
+                .chain(&conds)
+                .chain(std::iter::once(&topics))
+                .map(PathBuf::as_path)
+                .collect();
+            check_out_is_not_input(&out, &inputs)?;
+            if let Err(error) = run_unjudged(&qrels, &runs, depth, &topics, &out) {
+                // 실패했는데 옛 목록이 남아 있으면 그것이 `pool --extra` 로 넘어갈 수 있다.
+                if out.exists() {
+                    match std::fs::remove_file(&out) {
+                        Ok(()) => eprintln!("멈춰서 옛 {} 를 지웠다", out.display()),
+                        Err(e) => eprintln!("멈췄는데 옛 {} 를 지우지 못했다: {e}", out.display()),
+                    }
+                }
+                return Err(error);
+            }
+        }
     }
     Ok(())
 }
@@ -437,11 +458,35 @@ fn read_with_sha256(path: &Path) -> Result<(Vec<u8>, String)> {
     Ok((bytes, sha))
 }
 
+/// run 옆의 조건 파일 경로(`<run>.cond.json`, `hapax-bench` 가 쓰는 이름).
+fn condition_path(run: &Path) -> PathBuf {
+    let mut name = run.as_os_str().to_owned();
+    name.push(".cond.json");
+    PathBuf::from(name)
+}
+
+/// `out` 이 이미 있고 입력 가운데 하나와 같은 파일이면(canonicalize) 멈춘다.
+fn check_out_is_not_input(out: &Path, inputs: &[&Path]) -> Result<()> {
+    let Ok(target) = std::fs::canonicalize(out) else {
+        return Ok(());
+    };
+    for input in inputs {
+        if std::fs::canonicalize(input).is_ok_and(|path| path == target) {
+            anyhow::bail!(
+                "--out {} 가 입력 {} 와 같은 파일이다 — 입력을 덮어쓰지 않는다",
+                out.display(),
+                input.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run_unjudged(
     qrels_paths: &[PathBuf],
     run_paths: &[PathBuf],
     depth: usize,
-    topics_path: Option<&Path>,
+    topics_path: &Path,
     out: &Path,
 ) -> Result<()> {
     let names: Vec<String> = run_paths.iter().map(|p| run_name(p)).collect();
@@ -453,6 +498,10 @@ fn run_unjudged(
             Qrels::parse(&bytes[..]).with_context(|| format!("qrels {}", path.display()))?;
         qrels_files.push((path, sha, parsed));
     }
+    let (topics_bytes, topics_sha) = read_with_sha256(topics_path)?;
+    let topics_text = unjudged::utf8(&topics_bytes, &topics_path.display().to_string())?;
+    let topics = unjudged::read_topics(topics_text)
+        .with_context(|| format!("질의 파일 {}", topics_path.display()))?;
     let mut run_files = Vec::new();
     for (path, name) in run_paths.iter().zip(&names) {
         let (bytes, sha) = read_with_sha256(path)?;
@@ -476,18 +525,39 @@ fn run_unjudged(
                 eprintln!("[{name}] {count}개 — {what}");
             }
         }
-        run_files.push((path, sha, run));
+        let cond_path = condition_path(path);
+        let condition: Option<serde_json::Value> = if cond_path.exists() {
+            let text = std::fs::read_to_string(&cond_path)
+                .with_context(|| format!("{} 를 읽지 못했다", cond_path.display()))?;
+            Some(
+                serde_json::from_str(&text)
+                    .with_context(|| format!("{} 를 읽지 못했다", cond_path.display()))?,
+            )
+        } else {
+            eprintln!(
+                "[{name}] 조건 파일 {} 가 없다 — 사본·질의 파일·run 바이트를 견주지 못했다",
+                cond_path.display()
+            );
+            None
+        };
+        run_files.push((path, sha, run, condition));
     }
-    let topics = match topics_path {
-        Some(path) => {
-            let (bytes, sha) = read_with_sha256(path)?;
-            let text = unjudged::utf8(&bytes, &path.display().to_string())?;
-            let qids = unjudged::read_topics(text)
-                .with_context(|| format!("질의 파일 {}", path.display()))?;
-            Some((path, sha, qids))
-        }
-        None => None,
-    };
+    let file_names: Vec<Option<String>> = run_paths
+        .iter()
+        .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    let sources: Vec<unjudged::RunSource<'_>> = run_files
+        .iter()
+        .zip(&names)
+        .zip(&file_names)
+        .map(|(((_, sha, _, cond), name), file)| unjudged::RunSource {
+            name,
+            file: file.as_deref(),
+            sha256: sha,
+            condition: cond.as_ref(),
+        })
+        .collect();
+    let corpus = unjudged::check_conditions(&sources, &topics_sha)?;
     let labelled: Vec<(String, &Qrels)> = qrels_files
         .iter()
         .map(|(path, _, q)| (path.display().to_string(), q))
@@ -496,14 +566,9 @@ fn run_unjudged(
     let runs: Vec<(String, &Run)> = names
         .iter()
         .cloned()
-        .zip(run_files.iter().map(|(_, _, run)| run))
+        .zip(run_files.iter().map(|(_, _, run, _)| run))
         .collect();
-    let found = unjudged::unjudged(
-        &judged,
-        &runs,
-        topics.as_ref().map(|(_, _, qids)| qids.as_slice()),
-        depth,
-    )?;
+    let found = unjudged::unjudged(&judged, &runs, &topics, depth)?;
     for count in &found.runs {
         if count.missing_queries > 0 {
             eprintln!(
@@ -512,7 +577,18 @@ fn run_unjudged(
             );
         }
     }
-    write_file(out, |file| merge::write_pairs(file, &found.list))?;
+    // 임시 파일에 다 쓴 뒤 옮긴다(쓰다 멈추면 반쪽 목록이 남지 않는다).
+    let mut tmp_name = out.as_os_str().to_owned();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    let written = write_file(&tmp, |file| merge::write_pairs(file, &found.list)).and_then(|()| {
+        std::fs::rename(&tmp, out)
+            .with_context(|| format!("{} 를 {} 로 옮기지 못했다", tmp.display(), out.display()))
+    });
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
     let report = json!({
         "depth": found.depth,
         "queries": found.queries,
@@ -520,13 +596,15 @@ fn run_unjudged(
         "judged": found.judged,
         "unjudged": found.unjudged,
         "queries_with_unjudged": found.queries_with_unjudged,
+        "corpus": corpus,
         "runs": run_files
             .iter()
             .zip(&found.runs)
-            .map(|((path, sha, _), count)| json!({
+            .map(|((path, sha, _, cond), count)| json!({
                 "run": count.run,
                 "path": path.display().to_string(),
                 "sha256": sha,
+                "condition": cond.as_ref().map(|c| &c["condition"]),
                 "top_pairs": count.top_pairs,
                 "unjudged": count.unjudged,
                 "unjudged_only": count.unjudged_only,
@@ -537,9 +615,7 @@ fn run_unjudged(
             .iter()
             .map(|(path, sha, _)| json!({"path": path.display().to_string(), "sha256": sha}))
             .collect::<Vec<_>>(),
-        "topics": topics
-            .as_ref()
-            .map(|(path, sha, _)| json!({"path": path.display().to_string(), "sha256": sha})),
+        "topics": {"path": topics_path.display().to_string(), "sha256": topics_sha},
         "out": out.display().to_string(),
     });
     let mut stdout = io::stdout().lock();

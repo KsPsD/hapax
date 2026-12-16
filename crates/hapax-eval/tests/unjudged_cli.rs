@@ -1,8 +1,10 @@
-//! `unjudged` 를 실행 파일로 확인한다(합성 qrels·run·질의 파일).
+//! `unjudged` 를 실행 파일로 확인한다(합성 qrels·run·질의 파일·조건 파일).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use sha2::Digest as _;
 
 fn eval(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hapax-eval"))
@@ -21,11 +23,31 @@ fn write(root: &Path, name: &str, body: &str) -> String {
     path.to_str().unwrap().to_owned()
 }
 
-#[test]
-fn unjudged_writes_pairs_and_reports_counts() {
-    let root = std::env::temp_dir().join(format!("hapax-eval-unjudged-cli-{}", std::process::id()));
+fn sha256(path: &str) -> String {
+    format!("{:x}", sha2::Sha256::digest(fs::read(path).unwrap()))
+}
+
+fn fresh(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("hapax-eval-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
+    root
+}
+
+/// 멈췄고, 원인 글이 stderr 에 있고, `out` 이 없다.
+fn assert_stopped(output: &Output, needle: &str, out: &Path) {
+    assert!(!output.status.success(), "{}", text(&output.stdout));
+    assert!(
+        text(&output.stderr).contains(needle),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!out.exists(), "멈추면 --out 이 없어야 한다: {needle}");
+}
+
+#[test]
+fn unjudged_writes_pairs_and_reports_counts() {
+    let root = fresh("unjudged-cli");
     // arm-a 상위 2: q1 a·b, q2 e. arm-b 상위 2: q1 b·c, q2 f·e. (q1, d) 는 3위라 depth 2 밖이다.
     let a = write(
         &root,
@@ -61,8 +83,10 @@ fn unjudged_writes_pairs_and_reports_counts() {
     assert_eq!(report["judged"], 2);
     assert_eq!(report["unjudged"], 3);
     assert_eq!(report["queries_with_unjudged"], 2);
+    assert_eq!(report["corpus"], serde_json::Value::Null);
     let runs = report["runs"].as_array().unwrap();
     assert_eq!(runs[0]["run"], "arm-a");
+    assert_eq!(runs[0]["condition"], serde_json::Value::Null);
     assert_eq!(
         (
             &runs[0]["unjudged"],
@@ -79,94 +103,214 @@ fn unjudged_writes_pairs_and_reports_counts() {
         ),
         (&4.into(), &2.into(), &1.into())
     );
-    // 입력 sha256 은 파일 바이트의 sha256 이다(빈 바이트열이 아님을 보려고 길이와 서로 다름만 본다).
-    let sha = |v: &serde_json::Value| v["sha256"].as_str().unwrap().to_owned();
-    assert_eq!(sha(&runs[0]).len(), 64);
-    assert_ne!(sha(&runs[0]), sha(&runs[1]));
-    assert_eq!(report["qrels"].as_array().unwrap().len(), 2);
-    assert_eq!(sha(&report["topics"]).len(), 64);
-    // run 에 없는 질의(q3)는 stderr 로 알린다.
+    assert_eq!(runs[0]["sha256"], sha256(&a));
+    assert_eq!(runs[1]["sha256"], sha256(&b));
+    assert_eq!(report["qrels"][1]["sha256"], sha256(&j2));
+    assert_eq!(report["topics"]["sha256"], sha256(&topics));
+    let stderr = text(&ok.stderr);
+    // run 에 없는 질의(q3)와 조건 파일 없음은 stderr 로 알린다.
     assert!(
-        text(&ok.stderr).contains("[arm-a] 1개 — run 에 없는 질의"),
-        "{}",
-        text(&ok.stderr)
+        stderr.contains("[arm-a] 1개 — run 에 없는 질의"),
+        "{stderr}"
     );
+    assert!(stderr.contains("[arm-a] 조건 파일"), "{stderr}");
 
-    // 질의 파일 밖 qid 가 있는 run 은 멈춘다.
+    // 여기부터 멈추는 경우. 성공한 뒤 멈추면 옛 목록을 지운다(첫 경우가 그것을 본다).
     let narrow = write(&root, "narrow.tsv", "q1\t첫 질의\n");
-    fs::remove_file(&out).unwrap();
     let outside = eval(&[
         "unjudged", "--qrels", &j1, "--run", &a, "--depth", "2", "--topics", &narrow, "--out",
         out_s,
     ]);
-    assert!(!outside.status.success());
+    assert_stopped(&outside, "질의 파일 밖 질의가 1개", &out);
     assert!(
-        text(&outside.stderr).contains("질의 파일 밖 질의가 1개"),
+        text(&outside.stderr).contains("옛"),
         "{}",
         text(&outside.stderr)
     );
-    assert!(!out.exists(), "멈추면 쓰지 않는다");
 
-    // 등급이 다른 판정은 멈춘다.
+    // 등급이 다른 판정.
     let clash = write(&root, "clash.qrels", "q1 0 d 1\n");
     let conflict = eval(&[
-        "unjudged", "--qrels", &j1, "--qrels", &clash, "--run", &a, "--depth", "2", "--out", out_s,
+        "unjudged", "--qrels", &j1, "--qrels", &clash, "--run", &a, "--depth", "2", "--topics",
+        &topics, "--out", out_s,
     ]);
-    assert!(!conflict.status.success());
-    assert!(
-        text(&conflict.stderr).contains("(q1, d) 의 등급이"),
-        "{}",
-        text(&conflict.stderr)
-    );
+    assert_stopped(&conflict, "(q1, d) 의 등급이", &out);
 
-    // 빈 run 은 멈춘다.
+    // 빈 run.
     let empty = write(&root, "empty.run", "");
     let stopped = eval(&[
-        "unjudged", "--qrels", &j1, "--run", &a, "--run", &empty, "--depth", "2", "--out", out_s,
+        "unjudged", "--qrels", &j1, "--run", &a, "--run", &empty, "--depth", "2", "--topics",
+        &topics, "--out", out_s,
     ]);
-    assert!(!stopped.status.success());
-    assert!(text(&stopped.stderr).contains("[empty] run 에 줄이 없다"));
+    assert_stopped(&stopped, "[empty] run 에 줄이 없다", &out);
 
-    // --depth 0 과 이름이 겹치는 run 도 멈춘다.
+    // --depth 0.
     let zero = eval(&[
-        "unjudged", "--qrels", &j1, "--run", &a, "--depth", "0", "--out", out_s,
+        "unjudged", "--qrels", &j1, "--run", &a, "--depth", "0", "--topics", &topics, "--out",
+        out_s,
     ]);
-    assert!(!zero.status.success());
+    assert_stopped(&zero, "--depth 는 1 이상", &out);
+
+    // 이름이 겹치는 run.
     let other = root.join("other");
     fs::create_dir_all(&other).unwrap();
     let twin = write(&other, "arm-a.run", "q1 Q0 z 1 1 z\n");
     let twins = eval(&[
-        "unjudged", "--qrels", &j1, "--run", &a, "--run", &twin, "--depth", "2", "--out", out_s,
+        "unjudged", "--qrels", &j1, "--run", &a, "--run", &twin, "--depth", "2", "--topics",
+        &topics, "--out", out_s,
     ]);
-    assert!(!twins.status.success());
-    assert!(text(&twins.stderr).contains("겹친다"));
+    assert_stopped(&twins, "겹친다", &out);
+
+    // --topics 는 꼭 준다.
+    let missing = eval(&[
+        "unjudged", "--qrels", &j1, "--run", &a, "--depth", "2", "--out", out_s,
+    ]);
+    assert_stopped(&missing, "--topics", &out);
+
+    // BOM 으로 시작하는 질의 파일.
+    let bom = write(&root, "bom.tsv", "\u{FEFF}q1\t첫 질의\nq2\t둘째\n");
+    let bommed = eval(&[
+        "unjudged", "--qrels", &j1, "--run", &a, "--depth", "2", "--topics", &bom, "--out", out_s,
+    ]);
+    assert_stopped(&bommed, "BOM", &out);
+
+    // `#` 으로 시작하는 qid(`pool --extra` 가 주석으로 버린다).
+    let hashed = write(&root, "hashed.run", "#q1 Q0 a 1 1 h\n");
+    let hash = eval(&[
+        "unjudged", "--qrels", &j1, "--run", &hashed, "--depth", "2", "--topics", &topics, "--out",
+        out_s,
+    ]);
+    assert_stopped(&hash, "`#` 으로 시작한다", &out);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn out_must_not_be_an_input() {
+    let root = fresh("unjudged-same");
+    let r = write(&root, "r.run", "q1 Q0 a 1 1 r\n");
+    let topics = write(&root, "topics.tsv", "q1\tx\n");
+    let qrels = write(&root, "j.qrels", "q9 0 z 0\n");
+    for input in [&qrels, &r, &topics] {
+        let before = fs::read(input).unwrap();
+        let same = eval(&[
+            "unjudged", "--qrels", &qrels, "--run", &r, "--depth", "1", "--topics", &topics,
+            "--out", input,
+        ]);
+        assert!(!same.status.success());
+        assert!(
+            text(&same.stderr).contains("같은 파일이다"),
+            "{}",
+            text(&same.stderr)
+        );
+        // 입력은 그대로다(지우지도 덮어쓰지도 않는다).
+        assert_eq!(fs::read(input).unwrap(), before);
+    }
+    // 다른 경로 표기(`dir/./name`)로 가리켜도 같은 파일이다.
+    let dotted = format!("{}/./j.qrels", root.display());
+    let same = eval(&[
+        "unjudged", "--qrels", &qrels, "--run", &r, "--depth", "1", "--topics", &topics, "--out",
+        &dotted,
+    ]);
+    assert!(!same.status.success());
+    assert!(fs::read_to_string(&qrels).unwrap().contains("q9 0 z 0"));
+    // 임시 파일이 남지 않는다.
+    let out = root.join("u.tsv");
+    let ok = eval(&[
+        "unjudged",
+        "--qrels",
+        &qrels,
+        "--run",
+        &r,
+        "--depth",
+        "1",
+        "--topics",
+        &topics,
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    let left: Vec<String> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn run_conditions_are_checked() {
+    let root = fresh("unjudged-cond");
+    let topics = write(&root, "topics.tsv", "q1\tx\nq2\ty\n");
+    let topics_sha = sha256(&topics);
+    let qrels = write(&root, "j.qrels", "q1 0 a 1\n");
+    let a = write(&root, "a.run", "q1 Q0 a 1 2 a\nq1 Q0 b 2 1 a\n");
+    let b = write(&root, "b.run", "q2 Q0 c 1 1 b\n");
+    let cond = |run: &str, corpus: &str, topics: &str, run_sha: &str| {
+        let body = serde_json::json!({
+            "condition": {"corpus": corpus, "variant": run},
+            "topics_sha256": topics,
+            "run_sha256": run_sha,
+        });
+        fs::write(format!("{run}.cond.json"), body.to_string()).unwrap();
+    };
+    let out = root.join("u.tsv");
+    let out_s = out.to_str().unwrap();
+    let go = || {
+        eval(&[
+            "unjudged", "--qrels", &qrels, "--run", &a, "--run", &b, "--depth", "2", "--topics",
+            &topics, "--out", out_s,
+        ])
+    };
+    cond(&a, "notes:s1", &topics_sha, &sha256(&a));
+    cond(&b, "notes:s1", &topics_sha, &sha256(&b));
+    let ok = go();
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(report["corpus"], "notes:s1");
+    assert_eq!(report["runs"][0]["condition"]["corpus"], "notes:s1");
+    assert!(
+        !text(&ok.stderr).contains("조건 파일"),
+        "{}",
+        text(&ok.stderr)
+    );
+
+    // 질의 파일 sha 가 다르다(글만 고친 질의 파일). 앞서 성공한 목록은 지운다.
+    cond(&b, "notes:s1", &"0".repeat(64), &sha256(&b));
+    assert_stopped(&go(), "[b] 다른 질의 파일", &out);
+    // run 바이트가 조건 파일과 다르다.
+    cond(&b, "notes:s1", &topics_sha, &"0".repeat(64));
+    assert_stopped(&go(), "[b] run 바이트", &out);
+    // 사본이 다르다.
+    cond(&b, "notes:s2", &topics_sha, &sha256(&b));
+    assert_stopped(&go(), "사본이 다르다", &out);
+    // 조건 파일이 없는 run 은 알리고 견주지 않는다(멈추지 않는다).
+    fs::remove_file(format!("{b}.cond.json")).unwrap();
+    let partial = go();
+    assert!(partial.status.success(), "{}", text(&partial.stderr));
+    assert!(text(&partial.stderr).contains("[b] 조건 파일"));
+    let report: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(report["runs"][1]["condition"], serde_json::Value::Null);
+    assert_eq!(report["corpus"], "notes:s1");
     fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
 fn unjudged_top_is_what_eval_scores() {
     // 같은 rank 는 파일 순서, score 는 보지 않는다: 순서 c·a·b 라 상위 2 는 c·a.
-    let root =
-        std::env::temp_dir().join(format!("hapax-eval-unjudged-ties-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
+    let root = fresh("unjudged-ties");
     let r = write(
         &root,
         "tied.run",
         "q1 Q0 a 2 5 t\nq1 Q0 c 1 1 t\nq1 Q0 b 2 5 t\n",
     );
+    let topics = write(&root, "topics.tsv", "q1\tx\n");
     let out = root.join("u.tsv");
+    let out_s = out.to_str().unwrap();
     let none = write(&root, "none.qrels", "q9 0 z 0\n");
     let listed = eval(&[
-        "unjudged",
-        "--qrels",
-        &none,
-        "--run",
-        &r,
-        "--depth",
-        "2",
-        "--out",
-        out.to_str().unwrap(),
+        "unjudged", "--qrels", &none, "--run", &r, "--depth", "2", "--topics", &topics, "--out",
+        out_s,
     ]);
     assert!(listed.status.success(), "{}", text(&listed.stderr));
     assert_eq!(fs::read_to_string(&out).unwrap(), "q1\ta\nq1\tc\n");
@@ -180,15 +324,8 @@ fn unjudged_top_is_what_eval_scores() {
     assert_eq!(report[0]["means"]["nDCG@2"], 1.0);
     // 그 판정을 주면 판정 없는 쌍이 없다.
     let done = eval(&[
-        "unjudged",
-        "--qrels",
-        &graded,
-        "--run",
-        &r,
-        "--depth",
-        "2",
-        "--out",
-        out.to_str().unwrap(),
+        "unjudged", "--qrels", &graded, "--run", &r, "--depth", "2", "--topics", &topics, "--out",
+        out_s,
     ]);
     assert!(done.status.success());
     assert_eq!(fs::read_to_string(&out).unwrap(), "");

@@ -6,12 +6,14 @@
 //! - 상위 N 은 `eval` 이 지표 `@N` 에서 보는 문서와 같다([`top_k`]: rank 순서, 같은 rank 는 파일 순서).
 //! - 판정은 여러 qrels 의 합집합이다. 등급(0 포함)이 있으면 판정한 쌍이다. 같은 쌍이 여러 파일에 같은 등급으로
 //!   있으면 하나로 보고, 등급이 다르면 오류다(한 파일 안의 중복과 같은 규칙, [`Qrels::parse`]).
-//! - 질의 목록(`--topics`)을 주면 그 질의만 보고, run 에 목록 밖 질의가 있으면 오류다.
+//! - 질의 목록(`--topics`, 꼭 준다)의 질의만 보고, run 에 목록 밖 질의가 있으면 오류다(잠금 질의가 섞인 run 을 막는다).
+//! - run 옆 조건 파일(`<run>.cond.json`)이 있으면 `hapax-bench pool` 과 같은 뜻으로 출처를 견준다([`check_conditions`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::metrics::top_k;
 use crate::trec::{Qrels, Run};
@@ -51,7 +53,14 @@ pub fn judged_union(inputs: &[(String, &Qrels)]) -> Result<HashMap<Pair, i32>> {
 
 /// 질의 파일(`qid<TAB>질의`)의 qid 를 파일 순서로 읽는다. `hapax-bench pool --topics` 와 같은 꼴이다: 빈 줄과 `#` 로
 /// 시작하는 줄은 건너뛰고, 탭이 없거나 qid 가 비었거나 공백을 담거나 두 번 나오면 오류다.
+///
+/// 첫 줄의 UTF-8 BOM 은 오류다. `pool --topics` 는 BOM 을 벗기지 않아 첫 qid 가 `\u{FEFF}q1` 이 되므로, 여기서 벗기면
+/// 두 도구의 질의가 갈린다.
 pub fn read_topics(text: &str) -> Result<Vec<String>> {
+    ensure!(
+        !text.starts_with('\u{FEFF}'),
+        "질의 파일이 UTF-8 BOM 으로 시작한다 — `hapax-bench pool --topics` 는 BOM 을 벗기지 않아 첫 qid 가 달라진다. BOM 을 지워라"
+    );
     let mut qids = Vec::new();
     let mut seen = BTreeSet::new();
     for (index, line) in text.lines().enumerate() {
@@ -95,7 +104,7 @@ pub struct RunCount {
 #[derive(Debug, Clone, Serialize)]
 pub struct Unjudged {
     pub depth: usize,
-    /// 본 질의 수(`--topics` 의 질의, 없으면 run 들에 나온 질의의 합집합).
+    /// 본 질의 수(`--topics` 의 질의).
     pub queries: usize,
     /// 상위 N 합집합의 쌍 수.
     pub pairs: usize,
@@ -114,11 +123,11 @@ pub struct Unjudged {
 /// `runs` 의 상위 `depth` 합집합에서 `judged` 에 없는 쌍을 고른다. `runs` 는 (이름, run) 이다.
 ///
 /// 오류: `depth` 가 0, run 이 없음, 줄이 없는 run(경로를 잘못 줬거나 검색이 돌지 않았다 — 그 팔의 쌍이 조용히
-/// 빠진다), `topics` 를 줬는데 run 에 그 밖의 질의가 있음.
+/// 빠진다), `#` 으로 시작하는 qid(`pool --extra` 가 그 줄을 주석으로 버린다), run 에 `topics` 밖의 질의가 있음.
 pub fn unjudged(
     judged: &HashMap<Pair, i32>,
     runs: &[(String, &Run)],
-    topics: Option<&[String]>,
+    topics: &[String],
     depth: usize,
 ) -> Result<Unjudged> {
     ensure!(depth > 0, "--depth 는 1 이상이다");
@@ -129,25 +138,24 @@ pub fn unjudged(
             "[{name}] run 에 줄이 없다 — 경로가 틀렸거나 검색이 돌지 않았다"
         );
     }
-    let qids: BTreeSet<String> = match topics {
-        Some(topics) => {
-            let allowed: BTreeSet<&str> = topics.iter().map(String::as_str).collect();
-            for (name, run) in runs {
-                let outside: Vec<&str> = run.qids().filter(|q| !allowed.contains(q)).collect();
-                if let Some(first) = outside.first() {
-                    bail!(
-                        "[{name}] run 에 질의 파일 밖 질의가 {}개 있다(예: {first}) — 다른 질의 파일(잠금 질의 등)로 만든 run 이다",
-                        outside.len()
-                    );
-                }
-            }
-            topics.iter().cloned().collect()
+    for (name, run) in runs {
+        if let Some(qid) = run.qids().find(|q| q.starts_with('#')) {
+            bail!(
+                "[{name}] run 의 qid {qid} 가 `#` 으로 시작한다 — `pool --extra` 가 그 줄을 주석으로 버린다"
+            );
         }
-        None => runs
-            .iter()
-            .flat_map(|(_, run)| run.qids().map(str::to_owned))
-            .collect(),
-    };
+    }
+    let allowed: BTreeSet<&str> = topics.iter().map(String::as_str).collect();
+    for (name, run) in runs {
+        let outside: Vec<&str> = run.qids().filter(|q| !allowed.contains(q)).collect();
+        if let Some(first) = outside.first() {
+            bail!(
+                "[{name}] run 에 질의 파일 밖 질의가 {}개 있다(예: {first}) — 다른 질의 파일(잠금 질의 등)로 만든 run 이다",
+                outside.len()
+            );
+        }
+    }
+    let qids: BTreeSet<String> = topics.iter().cloned().collect();
     let mut counts: Vec<RunCount> = runs
         .iter()
         .map(|(name, _)| RunCount {
@@ -223,6 +231,109 @@ pub fn utf8<'a>(bytes: &'a [u8], what: &str) -> Result<&'a str> {
     std::str::from_utf8(bytes).with_context(|| format!("{what} 가 UTF-8 이 아니다"))
 }
 
+/// run 하나의 출처 대조 입력: 이름, 파일 이름(RRF 조건 파일의 `components[].file` 과 견준다), run 바이트의 sha256,
+/// 조건 파일(`<run>.cond.json`, 없으면 `None`).
+pub struct RunSource<'a> {
+    pub name: &'a str,
+    pub file: Option<&'a str>,
+    pub sha256: &'a str,
+    pub condition: Option<&'a Value>,
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..16).unwrap_or(sha)
+}
+
+/// run 들의 조건 파일을 `hapax-bench pool`(`arms::pool_run_records`)과 같은 뜻으로 견주고, 조건 파일이 있는 run 들의
+/// 사본(`condition.corpus`)을 돌려준다(조건 파일이 하나도 없으면 `None`). 조건 파일이 없는 run 은 견주지 않는다.
+///
+/// - `topics_sha256` 이 문자열이면 `--topics` 바이트의 sha256 과 같아야 한다. RRF run 은 `components[].topics_sha256`
+///   (문자열인 것)마다도 견준다. 질의 글만 고친 질의 파일은 qid 가 같아서 qid 검사로는 잡지 못한다.
+/// - `run_sha256` 이 있으면 run 바이트의 sha256 과 같아야 한다(조건 파일을 쓴 뒤 run 이 바뀌지 않았다).
+/// - `condition.corpus` 는 문자열이어야 하고 모든 run 에서 같아야 한다. `pool` 은 지금 사본과 견주지만 여기서는 사본을
+///   모르므로 run 끼리 견주고 그 값을 낸다.
+/// - RRF run 의 구성 run(`components[]`)과 같은 이름(`file`)이나 같은 조건(`condition`)의 run 을 같이 줬으면, 그 가운데
+///   하나는 구성 run 의 `sha256` 과 같아야 한다(구성 run 을 다시 만들고 RRF run 은 옛것인 경우).
+pub fn check_conditions(sources: &[RunSource<'_>], topics_sha256: &str) -> Result<Option<String>> {
+    let mut corpus: Option<(&str, &str)> = None;
+    for source in sources {
+        let Some(cond) = source.condition else {
+            continue;
+        };
+        let name = source.name;
+        if let Some(run_topics) = cond["topics_sha256"].as_str() {
+            ensure!(
+                run_topics == topics_sha256,
+                "[{name}] 다른 질의 파일(topics sha256 {})로 만든 run 이다. --topics 는 {} — 이 질의 파일로 run 을 다시 만들어라",
+                short(run_topics),
+                short(topics_sha256)
+            );
+        }
+        for component in cond["components"].as_array().into_iter().flatten() {
+            let Some(component_topics) = component["topics_sha256"].as_str() else {
+                continue;
+            };
+            ensure!(
+                component_topics == topics_sha256,
+                "[{name}] 구성 run {} 은 다른 질의 파일(topics sha256 {})로 만들었다. --topics 는 {} — 구성 run 과 RRF run 을 다시 만들어라",
+                component["file"].as_str().unwrap_or("?"),
+                short(component_topics),
+                short(topics_sha256)
+            );
+        }
+        if let Some(expected) = cond.get("run_sha256") {
+            ensure!(
+                expected.as_str() == Some(source.sha256),
+                "[{name}] run 바이트(sha256 {})가 조건 파일이 적은 run({expected})과 다르다 — 조건 파일을 쓴 뒤 run 이 바뀌었다",
+                source.sha256
+            );
+        }
+        let Some(this) = cond["condition"]["corpus"].as_str() else {
+            bail!(
+                "[{name}] 조건 파일에 condition.corpus 가 없다 — 어느 사본에서 나온 run 인지 모른다"
+            );
+        };
+        match corpus {
+            None => corpus = Some((this, name)),
+            Some((first, first_name)) => ensure!(
+                first == this,
+                "run 들의 사본이 다르다: [{first_name}] {first} · [{name}] {this} — 같은 사본에서 만든 run 을 줘라"
+            ),
+        }
+    }
+    for source in sources {
+        let Some(components) = source.condition.and_then(|c| c["components"].as_array()) else {
+            continue;
+        };
+        for component in components {
+            let same: Vec<&RunSource<'_>> = sources
+                .iter()
+                .filter(|other| {
+                    let by_file = other.file.is_some() && component["file"].as_str() == other.file;
+                    let by_condition = other
+                        .condition
+                        .is_some_and(|c| c["condition"] == component["condition"]);
+                    by_file || by_condition
+                })
+                .collect();
+            if !same.is_empty()
+                && !same
+                    .iter()
+                    .any(|other| component["sha256"].as_str() == Some(other.sha256))
+            {
+                bail!(
+                    "[{}] 구성 run {}(sha256 {})로 합친 run 인데, 같이 준 같은 이름·조건의 run 은 sha256 이 다르다({}) — 구성 run 을 다시 만들었으면 RRF run 도 다시 만들어라",
+                    source.name,
+                    component["file"],
+                    component["sha256"],
+                    same.iter().map(|o| o.sha256).collect::<Vec<_>>().join(", ")
+                );
+            }
+        }
+    }
+    Ok(corpus.map(|(c, _)| c.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +345,10 @@ mod tests {
 
     fn run(text: &str) -> Run {
         Run::parse(text.as_bytes()).unwrap()
+    }
+
+    fn topics(qids: &[&str]) -> Vec<String> {
+        qids.iter().map(|q| (*q).to_owned()).collect()
     }
 
     fn pairs(list: &[Pair]) -> Vec<(&str, &str)> {
@@ -250,7 +365,7 @@ mod tests {
         let j2 = qrels("q2 0 f 1\n");
         let judged = judged_union(&[("j1".into(), &j1), ("j2".into(), &j2)]).unwrap();
         let runs = [("a".to_owned(), &a), ("b".to_owned(), &b)];
-        let found = unjudged(&judged, &runs, None, 2).unwrap();
+        let found = unjudged(&judged, &runs, &topics(&["q1", "q2"]), 2).unwrap();
         assert_eq!(pairs(&found.list), [("q1", "a"), ("q1", "c"), ("q2", "e")]);
         assert_eq!(
             (found.queries, found.pairs, found.judged, found.unjudged),
@@ -265,11 +380,11 @@ mod tests {
         // a: 상위 a·b·e, 판정 없음 a·e, 혼자 a. b: 상위 b·c·f·e, 판정 없음 c·e, 혼자 c.
         assert_eq!(summary, [(3, 2, 1, 0), (4, 2, 1, 0)]);
         // depth 3 이면 (q1, d) 가 들어오지만 판정이 있어 목록은 같다.
-        let deeper = unjudged(&judged, &runs, None, 3).unwrap();
+        let deeper = unjudged(&judged, &runs, &topics(&["q1", "q2"]), 3).unwrap();
         assert_eq!(pairs(&deeper.list), pairs(&found.list));
         assert_eq!((deeper.pairs, deeper.judged), (6, 3));
         // depth 1 이면 a·b·e·f 만 본다.
-        let shallow = unjudged(&judged, &runs, None, 1).unwrap();
+        let shallow = unjudged(&judged, &runs, &topics(&["q1", "q2"]), 1).unwrap();
         assert_eq!(pairs(&shallow.list), [("q1", "a"), ("q2", "e")]);
     }
 
@@ -279,7 +394,7 @@ mod tests {
         // 상위 2 는 c·a 다(score 로 다시 정렬하면 a·b).
         let r = run("q1 Q0 a 2 5 x\nq1 Q0 c 1 1 x\nq1 Q0 b 2 5 x\n");
         let none = HashMap::new();
-        let found = unjudged(&none, &[("r".to_owned(), &r)], None, 2).unwrap();
+        let found = unjudged(&none, &[("r".to_owned(), &r)], &topics(&["q1", "q2"]), 2).unwrap();
         assert_eq!(pairs(&found.list), [("q1", "a"), ("q1", "c")]);
         // 그 두 문서에만 등급을 주면 nDCG@2 가 1 이고(eval 이 본 상위 2 와 같다), 다른 하나에 주면 0 이다.
         let ranking = r.ranking("q1");
@@ -312,12 +427,12 @@ mod tests {
         let runs = [("r".to_owned(), &r)];
         let topics = read_topics("# 주석\nq1\t첫 질의\n\nq2\t둘\nq3\t셋\n").unwrap();
         assert_eq!(topics, ["q1", "q2", "q3"]);
-        let found = unjudged(&none, &runs, Some(&topics), 10).unwrap();
+        let found = unjudged(&none, &runs, &topics, 10).unwrap();
         // q3 은 run 에 없다: 질의로는 세고, 쌍은 없고, run 의 빠진 질의로 센다.
         assert_eq!((found.queries, found.unjudged), (3, 2));
         assert_eq!(found.runs[0].missing_queries, 1);
         let only_q1 = read_topics("q1\tx\n").unwrap();
-        let error = unjudged(&none, &runs, Some(&only_q1), 10)
+        let error = unjudged(&none, &runs, &only_q1, 10)
             .unwrap_err()
             .to_string();
         assert!(error.contains("질의 파일 밖 질의가 1개"), "{error}");
@@ -331,18 +446,23 @@ mod tests {
     fn empty_run_and_zero_depth_are_errors_and_missing_queries_are_counted() {
         let empty = run("");
         let none = HashMap::new();
-        let error = unjudged(&none, &[("e".to_owned(), &empty)], None, 10)
-            .unwrap_err()
-            .to_string();
+        let error = unjudged(
+            &none,
+            &[("e".to_owned(), &empty)],
+            &topics(&["q1", "q2"]),
+            10,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("[e] run 에 줄이 없다"), "{error}");
         let a = run("q1 Q0 a 1 1 x\n");
         let b = run("q2 Q0 b 1 1 x\n");
-        assert!(unjudged(&none, &[("a".to_owned(), &a)], None, 0).is_err());
-        // --topics 없이: 질의는 run 들의 합집합, 한쪽에 없는 질의는 그 run 의 빠진 질의다.
+        assert!(unjudged(&none, &[("a".to_owned(), &a)], &topics(&["q1", "q2"]), 0).is_err());
+        // 한쪽 run 에 없는 질의는 그 run 의 빠진 질의다.
         let found = unjudged(
             &none,
             &[("a".to_owned(), &a), ("b".to_owned(), &b)],
-            None,
+            &topics(&["q1", "q2"]),
             10,
         )
         .unwrap();
@@ -360,7 +480,7 @@ mod tests {
         let none_left = unjudged(
             &all,
             &[("a".to_owned(), &a), ("b".to_owned(), &b)],
-            None,
+            &topics(&["q1", "q2"]),
             10,
         )
         .unwrap();
@@ -375,5 +495,124 @@ mod tests {
     fn duplicate_run_names_are_errors() {
         assert!(check_unique_names(["a", "b"]).is_ok());
         assert!(check_unique_names(["a", "a"]).is_err());
+    }
+
+    #[test]
+    fn bom_topics_and_hash_qids_are_errors() {
+        let error = read_topics("\u{FEFF}q1\tx\n").unwrap_err().to_string();
+        assert!(error.contains("BOM"), "{error}");
+        let r = run("#q1 Q0 a 1 1 x\n");
+        let error = unjudged(
+            &HashMap::new(),
+            &[("h".to_owned(), &r)],
+            &topics(&["#q1"]),
+            10,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("`#` 으로 시작한다"), "{error}");
+    }
+
+    fn source<'a>(name: &'a str, sha: &'a str, cond: Option<&'a Value>) -> RunSource<'a> {
+        RunSource {
+            name,
+            file: Some(name),
+            sha256: sha,
+            condition: cond,
+        }
+    }
+
+    #[test]
+    fn conditions_are_checked_like_pool() {
+        let t = "t".repeat(64);
+        let cond = |corpus: &str, topics: &str, run: &str| {
+            serde_json::json!({
+                "condition": {"corpus": corpus, "variant": corpus.len()},
+                "topics_sha256": topics,
+                "run_sha256": run,
+            })
+        };
+        let a = cond("notes:s1", &t, "aa");
+        let b = cond("notes:s1", &t, "bb");
+        let ok = check_conditions(
+            &[
+                source("a.run", "aa", Some(&a)),
+                source("b.run", "bb", Some(&b)),
+                source("c.run", "cc", None),
+            ],
+            &t,
+        )
+        .unwrap();
+        assert_eq!(ok.as_deref(), Some("notes:s1"));
+        // 조건 파일이 하나도 없으면 사본을 모른다.
+        assert_eq!(
+            check_conditions(&[source("c.run", "cc", None)], &t).unwrap(),
+            None
+        );
+        // 질의 파일이 다르다.
+        let other = "u".repeat(64);
+        let error = check_conditions(&[source("a.run", "aa", Some(&a))], &other)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("다른 질의 파일"), "{error}");
+        // run 바이트가 조건 파일과 다르다.
+        let error = check_conditions(&[source("a.run", "zz", Some(&a))], &t)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("조건 파일이 적은 run"), "{error}");
+        // 사본이 다르다.
+        let c = cond("notes:s2", &t, "cc");
+        let error = check_conditions(
+            &[
+                source("a.run", "aa", Some(&a)),
+                source("c.run", "cc", Some(&c)),
+            ],
+            &t,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("사본이 다르다"), "{error}");
+        // 사본 칸이 없다.
+        let bare = serde_json::json!({"condition": {}});
+        assert!(check_conditions(&[source("a.run", "aa", Some(&bare))], &t).is_err());
+        // RRF: 구성 run 의 질의 파일, 같이 준 구성 run 의 sha256.
+        let rrf = |component_topics: &str, component_sha: &str| {
+            serde_json::json!({
+                "condition": {"corpus": "notes:s1"},
+                "topics_sha256": t,
+                "components": [{"file": "a.run", "sha256": component_sha, "topics_sha256": component_topics,
+                                "condition": a["condition"]}],
+            })
+        };
+        let good = rrf(&t, "aa");
+        assert!(
+            check_conditions(
+                &[
+                    source("a.run", "aa", Some(&a)),
+                    source("f.run", "ff", Some(&good))
+                ],
+                &t
+            )
+            .is_ok()
+        );
+        let stale = rrf(&t, "old");
+        let error = check_conditions(
+            &[
+                source("a.run", "aa", Some(&a)),
+                source("f.run", "ff", Some(&stale)),
+            ],
+            &t,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("sha256 이 다르다"), "{error}");
+        let ragged = rrf(&other, "aa");
+        let error = check_conditions(&[source("f.run", "ff", Some(&ragged))], &t)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("구성 run a.run 은 다른 질의 파일"),
+            "{error}"
+        );
     }
 }

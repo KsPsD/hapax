@@ -739,7 +739,7 @@ mod tests {
 
         let a = run("q1 Q0 a 1 2 t\nq1 Q0 b 2 1 t\nq2 Q0 c 1 1 t\n");
         let judged = HashMap::from([(("q1".to_owned(), "b".to_owned()), 0)]);
-        let found = unjudged::unjudged(&judged, &[("a".to_owned(), &a)], Some(&topics), 2).unwrap();
+        let found = unjudged::unjudged(&judged, &[("a".to_owned(), &a)], &topics, 2).unwrap();
         let mut bytes = Vec::new();
         hapax_eval::merge::write_pairs(&mut bytes, &found.list).unwrap();
         let extra_path = dir.join("unjudged.tsv");
