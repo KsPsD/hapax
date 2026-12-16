@@ -210,7 +210,59 @@ impl FieldTokens {
     pub fn lengths(&self) -> Vec<u32> {
         self.fields.iter().map(|f| f.len() as u32).collect()
     }
+
+    /// 필드 열을 위치 순으로 합친 문서 전체 토큰 열. 위치가 같으면 필드 번호가 작은 쪽이 먼저다. 같은 위치의 토큰
+    /// (M-mixed 원형과 첫 조각)은 한 줄 안이라 한 필드에 있고, 필드 안에서는 줄 순서 그대로 둔다.
+    ///
+    /// I-9 가 성립하면 이 열은 글 전체를 한 번에 분석한 열(단어·위치)과 같다. 판 2 색인은 이 열로 문서 블록·위치
+    /// 블록을 만든다(분석은 문서마다 한 번, 필드 열이 정본이다).
+    pub fn merged(&self) -> Vec<Token> {
+        self.order()
+            .into_iter()
+            .map(|(f, i)| self.fields[f as usize][i].clone())
+            .collect()
+    }
+
+    /// [`FieldTokens::merged`] 와 같은 열을 토큰을 옮겨 만들고, 토큰마다 필드 번호를 함께 낸다.
+    pub fn into_merged(self) -> (Vec<Token>, Vec<u8>) {
+        let order = self.order();
+        let mut fields: Vec<std::vec::IntoIter<Token>> =
+            self.fields.into_iter().map(Vec::into_iter).collect();
+        let mut tokens = Vec::with_capacity(order.len());
+        let mut numbers = Vec::with_capacity(order.len());
+        for (f, _) in order {
+            tokens.push(
+                fields[f as usize]
+                    .next()
+                    .expect("순서는 필드마다 앞에서부터"),
+            );
+            numbers.push(f);
+        }
+        (tokens, numbers)
+    }
+
+    /// 합친 열의 차례: (필드 번호, 필드 안 순번).
+    fn order(&self) -> Vec<(u8, usize)> {
+        let total: usize = self.fields.iter().map(Vec::len).sum();
+        let mut cursors = vec![0usize; self.fields.len()];
+        let mut out = Vec::with_capacity(total);
+        while out.len() < total {
+            let (f, _) = self
+                .fields
+                .iter()
+                .enumerate()
+                .filter_map(|(f, tokens)| tokens.get(cursors[f]).map(|t| (f, t.position)))
+                .min_by_key(|&(f, position)| (position, f))
+                .expect("남은 토큰이 있다");
+            out.push((f as u8, cursors[f]));
+            cursors[f] += 1;
+        }
+        out
+    }
 }
+
+/// 색인 형식(판 2)이 받는 필드 수의 상한.
+pub const MAX_FIELDS: usize = 4;
 
 /// `note` 의 줄 → 필드. `lines` 는 줄 끝(`\n`, 그 앞의 `\r`)을 뗀 줄이고 하나 이상이다.
 fn note_fields(lines: &[&str]) -> Vec<u8> {

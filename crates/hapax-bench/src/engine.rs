@@ -1,7 +1,7 @@
 //! hapax 엔진(`hapax-core`)으로 MIRACL-ko 를 색인·검색하고, oracle 과 대조한다.
 //!
 //! 문서 글과 순서는 tantivy 베이스라인과 같다([`miracl::read_corpus`] — `제목\n본문`, 매니페스트 순서).
-//! 색인은 `$CACHE/miracl-ko/core-<arm>.idx` 하나다.
+//! 색인은 `$CACHE/miracl-ko/core-<arm>.idx`(layout `single`, 판 1)와 필드 색인 `core-<arm>-<layout>.idx`(판 2)다.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -9,9 +9,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use hapax_core::analysis::{Analyzer, Arm, hex};
+use hapax_core::fields::{FieldTokens, Layout};
 use hapax_core::index::{self, Index};
 use hapax_core::oracle::Oracle;
-use hapax_core::search::{Bm25, Bm25Plus, Hit, Scorer, Searcher, group_terms};
+use hapax_core::search::{Bm25, Bm25F, Bm25Plus, Hit, Scorer, Searcher, group_terms};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 
@@ -33,8 +35,18 @@ const MIRACL_INPUT: (&str, &str) = (
 /// 한 번에 분석하는 문서 수(oracle).
 const BATCH: usize = 16_384;
 
-pub fn index_path(data: &Path, arm: Arm) -> PathBuf {
-    data.join(format!("core-{}.idx", arm.name()))
+/// 색인 경로. `single`(판 1)은 `core-<arm>.idx` 그대로이고, 필드 색인(판 2)은 `core-<arm>-<layout>.idx` 라 판 1 과
+/// 섞이지 않는다.
+pub fn index_path(data: &Path, arm: Arm, layout: Layout) -> PathBuf {
+    data.join(index_file(arm, layout))
+}
+
+/// 색인 파일 이름([`index_path`]).
+pub fn index_file(arm: Arm, layout: Layout) -> String {
+    match layout {
+        Layout::Single => format!("core-{}.idx", arm.name()),
+        _ => format!("core-{}-{}.idx", arm.name(), layout.name()),
+    }
 }
 
 fn expected_input() -> Result<&'static str> {
@@ -47,9 +59,10 @@ fn expected_input() -> Result<&'static str> {
     Ok(MIRACL_INPUT.1)
 }
 
-/// 색인이 지금 분석기·지금 말뭉치에서 나온 것인지 본다.
-pub(crate) fn check_index(index: &Index, analyzer: &Analyzer) -> Result<()> {
+/// 색인이 지금 분석기·지금 layout 규칙·지금 말뭉치에서 나온 것인지 본다.
+pub(crate) fn check_index(index: &Index, analyzer: &Analyzer, layout: Layout) -> Result<()> {
     index::ensure_header(index.header(), analyzer.arm(), &analyzer.fingerprint()?)?;
+    index::ensure_layout(index.header(), layout)?;
     let corpus = hex(&index.header().corpus);
     let expected = expected_input()?;
     ensure!(
@@ -59,8 +72,15 @@ pub(crate) fn check_index(index: &Index, analyzer: &Analyzer) -> Result<()> {
     Ok(())
 }
 
-/// `core-index`: 색인을 만들고, 다시 열어 불변조건을 확인한다.
-pub fn core_index(data: &Path, arm: Arm, threads: usize) -> Result<Value> {
+/// `core-index`: 색인을 만들고, 다시 열어 불변조건을 확인한다. `layout` 이 `single` 이 아니면 판 2(필드 색인)다.
+/// `compare_single` 이면 같은 분석기의 판 1 색인과 문서 블록·위치 블록·문서 길이·id 를 견준다(I-3).
+pub fn core_index(
+    data: &Path,
+    arm: Arm,
+    layout: Layout,
+    threads: usize,
+    compare_single: bool,
+) -> Result<Value> {
     miracl::verify(data)?;
     let start = Instant::now();
     let passages = miracl::read_corpus(data)?;
@@ -71,8 +91,8 @@ pub fn core_index(data: &Path, arm: Arm, threads: usize) -> Result<Value> {
         .iter()
         .map(|p| (p.docid.as_str(), p.text.as_str()))
         .collect();
-    let path = index_path(data, arm);
-    let mut builder = index::Builder::new(&analyzer, threads)?;
+    let path = index_path(data, arm, layout);
+    let mut builder = index::Builder::new(&analyzer, threads)?.with_layout(layout)?;
     builder.add(&docs)?;
     // 입력 열이 고정값과 다르면 쓰기 전에 멈춘다. 그래야 쓰던 색인이 남는다.
     let input = hex(&builder.corpus_fingerprint());
@@ -102,12 +122,87 @@ pub fn core_index(data: &Path, arm: Arm, threads: usize) -> Result<Value> {
     let start = Instant::now();
     let report = index.check_invariants()?;
     let check_secs = start.elapsed().as_secs_f64();
-    Ok(json!({
+    let mut out = json!({
         "build": stats,
         "load_secs": load_secs,
         "open_secs": open_secs,
         "invariants": report,
         "check_secs": check_secs,
+    });
+    add_field_sizes(&mut out, &report);
+    if compare_single {
+        let single = Index::open(&index_path(data, arm, Layout::Single))?;
+        check_index(&single, &analyzer, Layout::Single)?;
+        out["i3"] = compare_blocks(&single, &index)?;
+    }
+    Ok(out)
+}
+
+/// 판 2 색인이면 필드 블록 부호화의 크기 견줌을 더한다. F = 2(`first-line`)의 필드 블록은 본문 밖 필드가 하나라
+/// 있음 표지(mask 비트)가 늘 1 이다. 그 비트를 tf 1 표지로 쓰면(지금 부호화) tf_0 = 1 인 항목마다 tf 바이트 하나를
+/// 아낀다. `mask_and_tf` 는 설계안 그대로(mask 비트 + tf 를 늘 적는) 부호화의 크기다.
+pub(crate) fn add_field_sizes(out: &mut Value, report: &index::InvariantReport) {
+    let (Some(fields), Some(field_blocks)) = (&report.fields, report.bytes.field_blocks) else {
+        return;
+    };
+    if fields.tf_one.len() == 1 {
+        out["field_block_encodings"] = json!({
+            "tf_one_flag": field_blocks,
+            "mask_and_tf": field_blocks + fields.tf_one[0],
+            "entries": fields.entries,
+            "tf_one_entries": fields.tf_one[0],
+        });
+    }
+}
+
+/// I-3: 판 2 색인 `fields` 의 단어마다 문서 블록·위치 블록 바이트, df 가 판 1 색인 `single` 과 같고, 단어 집합·N·Σ dl·
+/// 문서 길이·외부 id 도 같은지 본다. 다르면 첫 어긋남으로 실패한다.
+pub(crate) fn compare_blocks(single: &Index, fields: &Index) -> Result<Value> {
+    ensure!(
+        single.num_terms() == fields.num_terms()
+            && single.num_docs() == fields.num_docs()
+            && single.total_tokens() == fields.total_tokens(),
+        "단어 수·N·Σ dl 이 다르다: 판 1 ({}, {}, {}), 판 2 ({}, {}, {})",
+        single.num_terms(),
+        single.num_docs(),
+        single.total_tokens(),
+        fields.num_terms(),
+        fields.num_docs(),
+        fields.total_tokens()
+    );
+    let mut terms = 0u64;
+    let mut doc_bytes = 0u64;
+    let mut position_bytes = 0u64;
+    fields.for_each_term(|term, postings| {
+        let text = String::from_utf8_lossy(term);
+        let other = single
+            .term(&text)?
+            .with_context(|| format!("판 1 색인에 단어 {text:?} 가 없다"))?;
+        ensure!(postings.df == other.df, "단어 {text:?} 의 df 가 다르다");
+        ensure!(
+            postings.doc_block() == other.doc_block(),
+            "단어 {text:?} 의 문서 블록이 다르다"
+        );
+        let (a, b) = (postings.position_block()?, other.position_block()?);
+        ensure!(a == b, "단어 {text:?} 의 위치 블록이 다르다");
+        terms += 1;
+        doc_bytes += postings.doc_block().len() as u64;
+        position_bytes += a.len() as u64;
+        Ok(())
+    })?;
+    for doc in 0..single.num_docs() {
+        ensure!(
+            single.doc_len(doc)? == fields.doc_len(doc)?
+                && single.external_id(doc)? == fields.external_id(doc)?,
+            "문서 {doc} 의 길이·id 가 다르다"
+        );
+    }
+    Ok(json!({
+        "terms": terms,
+        "docs": single.num_docs(),
+        "doc_block_bytes": doc_bytes,
+        "position_block_bytes": position_bytes,
+        "identical": true,
     }))
 }
 
@@ -126,22 +221,68 @@ pub(crate) fn scorer(k1: f64, b: f64, delta: Option<f64>) -> Result<Scorer> {
     })
 }
 
-/// 엔진 run 의 조건 이름 `core-<팔>-k1_<k1>-b_<b>`. BM25+ 면 `-delta_<δ>` 를 붙인다(δ 를 주지 않은 run 의 이름은
-/// 그 전과 같다). δ 는 [`Bm25Plus::new`] 가 정리한 값(−0 → 0)이다.
-pub(crate) fn variant(arm: Arm, scorer: Scorer) -> String {
-    let Bm25 { k1, b } = scorer.bm25();
-    let mut name = format!("core-{}-k1_{k1}-b_{b}", arm.name());
-    if let Some(delta) = scorer.delta() {
-        name.push_str(&format!("-delta_{delta}"));
+/// BM25F(+) 채점: 필드 번호 순 `b`·`w`(layout 의 필드 수만큼), `delta` 가 있으면 BM25F+.
+pub(crate) fn fields_scorer(
+    layout: Layout,
+    k1: f64,
+    b: &[f64],
+    w: &[f64],
+    delta: Option<f64>,
+) -> Result<Scorer> {
+    let params = Bm25F::new(layout, k1, b, w)?;
+    Ok(match delta {
+        None => params.into(),
+        Some(delta) => params.with_delta(delta)?.into(),
+    })
+}
+
+/// 명령행의 채점 인자로 채점을 고른다. `field_b`·`field_w` 를 주면 BM25F(+)(`b` 는 주지 않는다), 아니면 BM25(+)
+/// (`b` 가 있어야 한다).
+pub(crate) fn pick_scorer(
+    layout: Layout,
+    k1: f64,
+    b: Option<f64>,
+    field_b: &[f64],
+    field_w: &[f64],
+    delta: Option<f64>,
+) -> Result<Scorer> {
+    match (field_b.is_empty() && field_w.is_empty(), b) {
+        (true, Some(b)) => scorer(k1, b, delta),
+        (true, None) => bail!("--b 를 주거나(BM25) --field-b·--field-w 를 줘야 한다(BM25F)"),
+        (false, Some(_)) => bail!("BM25F(--field-b·--field-w)에는 --b 를 주지 않는다"),
+        (false, None) => fields_scorer(layout, k1, field_b, field_w, delta),
     }
-    name
+}
+
+/// 쉼표로 나눈 수 목록(`0.5,0.4`).
+pub fn parse_list(text: &str) -> Result<Vec<f64>> {
+    text.split(',')
+        .map(|part| {
+            part.trim()
+                .parse::<f64>()
+                .with_context(|| format!("{part:?} 는 수가 아니다({text:?})"))
+        })
+        .collect()
+}
+
+/// 엔진 run 의 조건 이름 `core-<팔>-<채점 이름 조각>`([`Scorer::label`]). BM25 는 `core-<팔>-k1_<k1>-b_<b>`, BM25+ 면
+/// `-delta_<δ>` 를 붙인다(δ 를 주지 않은 run 의 이름은 그 전과 같다). δ 는 [`Bm25Plus::new`] 가 정리한 값(−0 → 0)이다.
+/// BM25F 는 `core-<팔>-bm25f_<layout>-k1_<k1>-b_<b…>-w_<w…>[-delta_<δ>]` 다.
+pub(crate) fn variant(arm: Arm, scorer: Scorer) -> String {
+    format!("core-{}-{}", arm.name(), scorer.label())
 }
 
 pub struct SearchArgs {
     pub arm: Arm,
+    /// 색인의 layout(`single` 이면 판 1 색인)
+    pub layout: Layout,
     pub split: Split,
     pub k1: f64,
-    pub b: f64,
+    /// BM25(+) 의 b. BM25F 면 `None`
+    pub b: Option<f64>,
+    /// BM25F 의 필드별 b·w(필드 번호 순). 비었으면 BM25(+)
+    pub field_b: Vec<f64>,
+    pub field_w: Vec<f64>,
     /// BM25+ 의 δ(없으면 BM25)
     pub delta: Option<f64>,
     pub k: usize,
@@ -157,17 +298,28 @@ pub struct SearchArgs {
 pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value> {
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
     // 매개변수는 색인을 열기 전에 본다(잘못된 값이면 곧바로 멈춘다).
-    let scorer = scorer(args.k1, args.b, args.delta)?;
+    let scorer = pick_scorer(
+        args.layout,
+        args.k1,
+        args.b,
+        &args.field_b,
+        &args.field_w,
+        args.delta,
+    )?;
+    ensure!(
+        !(args.tantivy_lengths && scorer.fields().is_some()),
+        "--tantivy-lengths 는 BM25(+) 만 받는다"
+    );
     let analyzer = Analyzer::new(args.arm)?;
-    let path = index_path(data, args.arm);
+    let path = index_path(data, args.arm, args.layout);
     let start = Instant::now();
     let index = Index::open(&path)?;
     let open_secs = start.elapsed().as_secs_f64();
-    check_index(&index, &analyzer)?;
+    check_index(&index, &analyzer, args.layout)?;
     let mut searcher = if args.tantivy_lengths {
         Searcher::with_lengths(&index, scorer, tantivy_length)
     } else {
-        Searcher::new(&index, scorer)
+        Searcher::try_new(&index, scorer)?
     };
     let topics = miracl::read_topics(data, args.split)?;
 
@@ -217,10 +369,17 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
         variant(args.arm, scorer),
         if args.tantivy_lengths { "-tlen" } else { "" }
     );
+    // 판 2 색인에서 낸 BM25(+) run 은 tag 가 판 1 run 과 같다(I-4 로 바이트를 견준다). 기본 파일 이름에만 색인의
+    // layout 을 붙여 판 1 run 을 덮지 않게 한다.
+    let on_layout = match (args.layout, scorer.fields()) {
+        (Layout::Single, _) | (_, Some(_)) => String::new(),
+        (layout, None) => format!("-on_{}", layout.name()),
+    };
     let out = args.out.clone().unwrap_or_else(|| {
-        cache
-            .join("runs")
-            .join(format!("miracl-ko-{}-{variant}.run", args.split.name()))
+        cache.join("runs").join(format!(
+            "miracl-ko-{}-{variant}{on_layout}.run",
+            args.split.name()
+        ))
     });
     crate::write_run(&out, &format!("hapax-{variant}"), &results)?;
     let run_sha256 = format!("{:x}", sha2::Sha256::digest(std::fs::read(&out)?));
@@ -251,20 +410,49 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
         "run": out.display().to_string(),
         "run_sha256": run_sha256,
     });
+    add_layout(&mut stats, args.layout);
     add_scorer(&mut stats, scorer);
     Ok(stats)
 }
 
-/// BM25+ 면 JSON 객체에 `scorer`·`delta` 를 더한다. BM25 면 그대로 둔다(δ 를 주지 않은 출력은 그 전과 같다).
+/// 색인 layout 이 `single` 이 아니면 JSON 객체에 `layout` 을 더한다(판 1 색인의 출력은 그 전과 같다).
+pub(crate) fn add_layout(object: &mut Value, layout: Layout) {
+    if layout != Layout::Single
+        && let Some(map) = object.as_object_mut()
+    {
+        map.insert("layout".to_owned(), json!(layout.name()));
+    }
+}
+
+/// BM25+ 면 JSON 객체에 `scorer`·`delta` 를 더한다. BM25F(+) 면 `scorer`·`field_b`·`field_w`(·`delta`)를 더하고
+/// 쓰지 않는 `b` 칸을 뺀다. BM25 면 그대로 둔다(δ 를 주지 않은 출력은 그 전과 같다).
 pub(crate) fn add_scorer(object: &mut Value, scorer: Scorer) {
-    if let (Some(delta), Some(map)) = (scorer.delta(), object.as_object_mut()) {
+    let Some(map) = object.as_object_mut() else {
+        return;
+    };
+    if let Some(params) = scorer.fields() {
+        map.remove("b");
+        map.insert("scorer".to_owned(), json!(scorer.name()));
+        map.insert("field_b".to_owned(), json!(params.b()));
+        map.insert("field_w".to_owned(), json!(params.w()));
+        if let Some(delta) = scorer.delta() {
+            map.insert("delta".to_owned(), json!(delta));
+        }
+    } else if let Some(delta) = scorer.delta() {
         map.insert("scorer".to_owned(), json!(scorer.name()));
         map.insert("delta".to_owned(), json!(delta));
     }
 }
 
+/// BM25F 의 (k1, 필드별 b, 필드별 w).
+pub type FieldParams = (f64, Vec<f64>, Vec<f64>);
+
 pub struct OracleArgs {
     pub arm: Arm,
+    /// 색인의 layout. `single` 이 아니면 oracle 도 필드마다 센다
+    pub layout: Layout,
+    /// BM25F 의 (k1, 필드별 b, 필드별 w). 비었으면 `params` 의 BM25(+) 다
+    pub fields: Vec<FieldParams>,
     pub splits: Vec<Split>,
     /// 앞에서부터 이만큼(0 이면 전부)
     pub queries: usize,
@@ -280,14 +468,20 @@ pub struct OracleArgs {
 pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
     // 모든 (k1, b)·δ 를 색인을 열고 oracle 을 만들기(말뭉치 재분석, 1분 남짓) 전에 본다.
-    let scorers = args
-        .params
-        .iter()
-        .map(|&(k1, b)| scorer(k1, b, args.delta))
-        .collect::<Result<Vec<_>>>()?;
+    let scorers = if args.fields.is_empty() {
+        args.params
+            .iter()
+            .map(|&(k1, b)| scorer(k1, b, args.delta))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        args.fields
+            .iter()
+            .map(|(k1, b, w)| fields_scorer(args.layout, *k1, b, w, args.delta))
+            .collect::<Result<Vec<_>>>()?
+    };
     let analyzer = Analyzer::new(args.arm)?;
-    let index = Index::open(&index_path(data, args.arm))?;
-    check_index(&index, &analyzer)?;
+    let index = Index::open(&index_path(data, args.arm, args.layout))?;
+    check_index(&index, &analyzer, args.layout)?;
 
     let mut topics = Vec::new();
     let mut by_split = serde_json::Map::new();
@@ -318,10 +512,27 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
     let start = Instant::now();
     let passages = miracl::read_corpus(data)?;
     let mut oracle = Oracle::new(Some(keep.clone()));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(args.threads.max(1))
+        .build()
+        .context("분석 스레드를 만들지 못했다")?;
     for batch in passages.chunks(BATCH) {
         let texts: Vec<&str> = batch.iter().map(|p| p.text.as_str()).collect();
-        for tokens in analyzer.tokens_batch(&texts, args.threads)? {
-            oracle.add_doc(&tokens);
+        if args.layout == Layout::Single {
+            for tokens in analyzer.tokens_batch(&texts, args.threads)? {
+                oracle.add_doc(&tokens);
+            }
+        } else {
+            // 필드 색인: 필드마다 tf_f·len_f 를 토큰에서 바로 센다(엔진은 필드 블록·필드 길이 표를 읽는다).
+            let fields: Vec<FieldTokens> = pool.install(|| {
+                texts
+                    .par_iter()
+                    .map(|text| args.layout.tokens(&analyzer, text))
+                    .collect::<Result<_>>()
+            })?;
+            for doc in &fields {
+                oracle.add_doc(doc);
+            }
         }
     }
     drop(passages);
@@ -345,9 +556,8 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
 
     let mut checks = Vec::new();
     for &scorer in &scorers {
-        let Bm25 { k1, b } = scorer.bm25();
         let start = Instant::now();
-        let mut searcher = Searcher::new(&index, scorer);
+        let mut searcher = Searcher::try_new(&index, scorer)?;
         let engine: Vec<Vec<Hit>> = queries
             .iter()
             .map(|(_, terms)| searcher.search(terms, args.k))
@@ -379,9 +589,14 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
             hits += engine.len();
             full += usize::from(engine.len() == args.k);
         }
-        let mut check = json!({
-            "k1": k1,
-            "b": b,
+        let mut check = match scorer.fields() {
+            None => {
+                let Bm25 { k1, b } = scorer.bm25();
+                json!({ "k1": k1, "b": b })
+            }
+            Some(params) => json!({ "k1": params.k1() }),
+        };
+        let extra = json!({
             "queries": queries.len(),
             "identical": queries.len(),
             "hits": hits,
@@ -390,6 +605,9 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
             "engine_secs": engine_secs,
             "oracle_secs": oracle_secs,
         });
+        if let (Some(map), Value::Object(extra)) = (check.as_object_mut(), extra) {
+            map.extend(extra);
+        }
         add_scorer(&mut check, scorer);
         checks.push(check);
         eprintln!(
@@ -398,7 +616,7 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
             queries.len()
         );
     }
-    Ok(json!({
+    let mut report = json!({
         "arm": args.arm.name(),
         "k": args.k,
         "queries": by_split,
@@ -407,7 +625,33 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
         "query_terms": keep.len(),
         "oracle_build_secs": oracle_build_secs,
         "checks": checks,
-    }))
+    });
+    add_layout(&mut report, args.layout);
+    Ok(report)
+}
+
+/// `--k1` 과 `--field-b`·`--field-w`(쉼표 목록)를 순서대로 짝짓는다(BM25F). 셋 다 같은 수여야 한다. 셋 다 비면
+/// 빈 목록(BM25 다).
+pub fn field_params(
+    k1: &[f64],
+    field_b: &[String],
+    field_w: &[String],
+) -> Result<Vec<FieldParams>> {
+    if field_b.is_empty() && field_w.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        k1.len() == field_b.len() && k1.len() == field_w.len(),
+        "BM25F 는 --k1 {}개·--field-b {}개·--field-w {}개가 짝이 맞아야 한다",
+        k1.len(),
+        field_b.len(),
+        field_w.len()
+    );
+    k1.iter()
+        .zip(field_b)
+        .zip(field_w)
+        .map(|((&k1, b), w)| Ok((k1, parse_list(b)?, parse_list(w)?)))
+        .collect()
 }
 
 /// `--k1`·`--b` 를 짝짓는다. 둘 다 없으면 (1.2, 0.75) 하나다. 하나만 주거나 개수가 다르면 오류다
@@ -428,13 +672,9 @@ pub fn param_pairs(k1: &[f64], b: &[f64]) -> Result<Vec<(f64, f64)>> {
     }
 }
 
-/// 사람이 읽는 매개변수: `k1 0.9, b 0.4`(BM25), `k1 0.9, b 0.4, δ 1`(BM25+).
+/// 사람이 읽는 매개변수([`Scorer::describe`]): `k1 0.9, b 0.4`(BM25), `k1 0.9, b 0.4, δ 1`(BM25+).
 fn describe(scorer: Scorer) -> String {
-    let Bm25 { k1, b } = scorer.bm25();
-    match scorer.delta() {
-        None => format!("k1 {k1}, b {b}"),
-        Some(delta) => format!("k1 {k1}, b {b}, δ {delta}"),
-    }
+    scorer.describe()
 }
 
 fn oracle_search_all(
@@ -603,6 +843,8 @@ mod tests {
         let oracle = |params: Vec<(f64, f64)>, delta| {
             let args = OracleArgs {
                 arm: Arm::M,
+                layout: Layout::Single,
+                fields: Vec::new(),
                 splits: vec![Split::Dev],
                 queries: 0,
                 k: 100,
@@ -619,9 +861,12 @@ mod tests {
         assert!(error.contains("b 1.5"), "{error}");
         let args = SearchArgs {
             arm: Arm::M,
+            layout: Layout::Single,
             split: Split::Dev,
             k1: 0.9,
-            b: 0.4,
+            b: Some(0.4),
+            field_b: Vec::new(),
+            field_w: Vec::new(),
             delta: Some(f64::NAN),
             k: 100,
             out: None,
@@ -630,6 +875,87 @@ mod tests {
         };
         let error = format!("{:#}", core_search(&nowhere, &nowhere, &args).unwrap_err());
         assert!(error.contains("0 이상"), "{error}");
+    }
+
+    /// BM25F: 이름 조각·채점 인자·출력 칸. BM25·BM25+ 의 이름은 그대로다.
+    #[test]
+    fn bm25f_names_arguments_and_output() {
+        let f = |b: &[f64], w: &[f64], delta| {
+            pick_scorer(Layout::FirstLine, 0.9, None, b, w, delta).unwrap()
+        };
+        assert_eq!(
+            variant(Arm::MMixed, f(&[0.5, 0.4], &[2.0, 1.0], None)),
+            "core-m-mixed-bm25f_first-line-k1_0.9-b_0.5_0.4-w_2_1"
+        );
+        assert_eq!(
+            variant(Arm::M, f(&[1.0, 0.4], &[8.0, 1.0], Some(1.0))),
+            "core-m-bm25f_first-line-k1_0.9-b_1_0.4-w_8_1-delta_1"
+        );
+        // BM25(+)는 layout 과 상관없이 그 전 이름이다(판 2 색인에서 낸 run 의 tag 가 판 1 run 과 같다).
+        let bm25 = pick_scorer(Layout::FirstLine, 0.9, Some(0.4), &[], &[], None).unwrap();
+        assert_eq!(variant(Arm::M, bm25), "core-m-k1_0.9-b_0.4");
+        // 인자 짝.
+        assert!(pick_scorer(Layout::FirstLine, 0.9, None, &[], &[], None).is_err());
+        assert!(
+            pick_scorer(
+                Layout::FirstLine,
+                0.9,
+                Some(0.4),
+                &[0.4, 0.4],
+                &[1.0, 1.0],
+                None
+            )
+            .is_err()
+        );
+        assert!(pick_scorer(Layout::FirstLine, 0.9, None, &[0.4, 0.4], &[0.0, 1.0], None).is_err());
+        assert!(pick_scorer(Layout::Note, 0.9, None, &[0.4, 0.4], &[1.0, 1.0], None).is_err());
+        assert_eq!(parse_list("0.5, 0.4").unwrap(), [0.5, 0.4]);
+        assert!(parse_list("0.5,x").is_err());
+        let pairs = field_params(
+            &[0.9, 1.2],
+            &["0.5,0.4".into(), "1,0.75".into()],
+            &["2,1".into(), "8,1".into()],
+        )
+        .unwrap();
+        assert_eq!(pairs[1], (1.2, vec![1.0, 0.75], vec![8.0, 1.0]));
+        assert!(field_params(&[], &[], &[]).unwrap().is_empty());
+        assert!(field_params(&[0.9], &["0.5,0.4".into()], &[]).is_err());
+        // 출력 칸: BM25F 는 b 를 빼고 field_b·field_w 를 적는다.
+        let mut object = json!({ "k1": 0.9, "b": null });
+        add_scorer(&mut object, f(&[0.5, 0.4], &[2.0, 1.0], Some(1.0)));
+        assert_eq!(
+            object,
+            json!({ "k1": 0.9, "scorer": "bm25f+", "field_b": [0.5, 0.4], "field_w": [2.0, 1.0], "delta": 1.0 })
+        );
+        add_layout(&mut object, Layout::Single);
+        assert!(object.get("layout").is_none());
+        add_layout(&mut object, Layout::Note);
+        assert_eq!(object["layout"], "note");
+        // 파일 이름: single 은 그 전 이름, 필드 색인은 layout 을 붙인다.
+        assert_eq!(index_file(Arm::M, Layout::Single), "core-m.idx");
+        assert_eq!(
+            index_file(Arm::MMixed, Layout::FirstLine),
+            "core-m-mixed-first-line.idx"
+        );
+        // 잘못된 BM25F 매개변수는 색인을 열기 전에 멈춘다.
+        let nowhere =
+            std::env::temp_dir().join(format!("hapax-engine-nowhere-f-{}", std::process::id()));
+        let args = OracleArgs {
+            arm: Arm::M,
+            layout: Layout::FirstLine,
+            fields: vec![
+                (0.9, vec![0.5, 0.4], vec![2.0, 1.0]),
+                (0.9, vec![0.5, 0.4], vec![0.0, 1.0]),
+            ],
+            splits: vec![Split::Dev],
+            queries: 0,
+            k: 100,
+            params: vec![(1.2, 0.75)],
+            delta: None,
+            threads: 1,
+        };
+        let error = format!("{:#}", core_oracle_check(&nowhere, &args).unwrap_err());
+        assert!(error.contains("title 의 w 0"), "{error}");
     }
 
     #[test]

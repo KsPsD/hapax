@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use hapax_core::analysis::{Analyzer, Arm, hex};
+use hapax_core::fields::Layout;
 use hapax_core::fusion;
 use hapax_core::index::{self, Index};
 use hapax_core::search::{Bm25, Scorer, Searcher};
@@ -99,8 +100,8 @@ pub struct TuneArgs {
 pub fn core_tune(data: &Path, args: &TuneArgs) -> Result<Value> {
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
     let analyzer = Analyzer::new(args.arm)?;
-    let index = Index::open(&crate::engine::index_path(data, args.arm))?;
-    crate::engine::check_index(&index, &analyzer)?;
+    let index = Index::open(&crate::engine::index_path(data, args.arm, Layout::Single))?;
+    crate::engine::check_index(&index, &analyzer, Layout::Single)?;
     let qrels = Qrels::from_path(&miracl::qrels_path(data, args.split))?;
     let queries: Vec<(String, Vec<String>)> = miracl::read_topics(data, args.split)?
         .into_iter()
@@ -382,9 +383,10 @@ pub fn core_query_terms(data: &Path, arm: Arm, split: Split, out: &Path) -> Resu
 
 // ── 노트 사본 ──────────────────────────────────────────────────────────────────────────────────────
 
-/// 노트 사본의 hapax 엔진 색인 경로: `$CACHE/notes/<이름>/core-<팔>.idx`.
-pub fn notes_index_path(base: &Path, arm: Arm) -> PathBuf {
-    base.join(format!("core-{}.idx", arm.name()))
+/// 노트 사본의 hapax 엔진 색인 경로: `$CACHE/notes/<이름>/core-<팔>.idx`(판 1), 필드 색인은
+/// `core-<팔>-<layout>.idx`(판 2).
+pub fn notes_index_path(base: &Path, arm: Arm, layout: Layout) -> PathBuf {
+    base.join(crate::engine::index_file(arm, layout))
 }
 
 /// 사본 sha256(16진수 64자)을 색인 헤더의 말뭉치 fingerprint 32바이트로.
@@ -401,7 +403,15 @@ fn snapshot_bytes(fingerprint: &str) -> Result<[u8; 32]> {
 }
 
 /// `notes-core-index`: 얼린 노트 사본을 hapax 엔진으로 색인한다. 헤더의 말뭉치 fingerprint 는 사본 파일의 sha256 이다.
-pub fn notes_core_index(base: &Path, arm: Arm, threads: usize) -> Result<Value> {
+/// `layout` 이 `single` 이 아니면 판 2(필드 색인)다. 출력은 집계(크기·시간·불변조건)뿐이다. `compare_single` 이면 같은
+/// 분석기의 판 1 색인과 문서 블록·위치 블록을 견준다(I-3).
+pub fn notes_core_index(
+    base: &Path,
+    arm: Arm,
+    layout: Layout,
+    threads: usize,
+    compare_single: bool,
+) -> Result<Value> {
     let snapshot = notes::read_snapshot(base)?;
     let analyzer = Analyzer::new(arm)?;
     let docs: Vec<(&str, &str)> = snapshot
@@ -410,17 +420,37 @@ pub fn notes_core_index(base: &Path, arm: Arm, threads: usize) -> Result<Value> 
         .map(|p| (p.docid.as_str(), p.text.as_str()))
         .collect();
     let mut builder = index::Builder::new(&analyzer, threads)?
+        .with_layout(layout)?
         .with_corpus_fingerprint(snapshot_bytes(&snapshot.fingerprint)?);
     builder.add(&docs)?;
-    let path = notes_index_path(base, arm);
+    let path = notes_index_path(base, arm, layout);
     let stats = builder.write(&path)?;
-    Ok(json!({
+    let mut out = json!({
         "arm": arm.name(),
         "docs": docs.len(),
         "snapshot": snapshot.fingerprint,
         "index": path.display().to_string(),
         "build": stats,
-    }))
+    });
+    if layout != Layout::Single || compare_single {
+        let start = Instant::now();
+        let index = Index::open(&path)?;
+        let open_secs = start.elapsed().as_secs_f64();
+        let report = index.check_invariants()?;
+        crate::engine::add_field_sizes(&mut out, &report);
+        out["open_secs"] = json!(open_secs);
+        out["invariants"] = serde_json::to_value(&report)?;
+        if compare_single {
+            let single = Index::open(&notes_index_path(base, arm, Layout::Single))?;
+            index::ensure_header(single.header(), arm, &analyzer.fingerprint()?)?;
+            ensure!(
+                single.header().corpus == index.header().corpus,
+                "판 1 색인이 다른 사본에서 나왔다 — notes-core-index 를 다시 돌려라"
+            );
+            out["i3"] = crate::engine::compare_blocks(&single, &index)?;
+        }
+    }
+    Ok(out)
 }
 
 /// hapax 엔진 run 의 조건. `pool` 은 `condition.corpus` 가 지금 사본(`notes:<sha256>`)인지 본다.
@@ -434,8 +464,14 @@ fn engine_condition(arm: Arm, scorer: Scorer, analysis: &[u8; 32], snapshot: &st
 
 pub struct NotesSearchArgs<'a> {
     pub arm: Arm,
+    /// 색인의 layout(`single` 이면 판 1 색인)
+    pub layout: Layout,
     pub k1: f64,
-    pub b: f64,
+    /// BM25(+) 의 b. BM25F 면 `None`
+    pub b: Option<f64>,
+    /// BM25F 의 필드별 b·w(필드 번호 순). 비었으면 BM25(+)
+    pub field_b: Vec<f64>,
+    pub field_w: Vec<f64>,
     /// BM25+ 의 δ(없으면 BM25)
     pub delta: Option<f64>,
     pub topics: &'a Path,
@@ -448,19 +484,28 @@ pub struct NotesSearchArgs<'a> {
 pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Value> {
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
     // 매개변수는 사본·색인을 읽기 전에 본다(잘못된 값이면 곧바로 멈춘다).
-    let scorer = crate::engine::scorer(args.k1, args.b, args.delta)?;
+    let scorer = crate::engine::pick_scorer(
+        args.layout,
+        args.k1,
+        args.b,
+        &args.field_b,
+        &args.field_w,
+        args.delta,
+    )?;
     let snapshot = notes::fingerprint(&base.join(notes::SNAPSHOT_FILE))?;
     let analyzer = Analyzer::new(args.arm)?;
     let analysis = analyzer.fingerprint()?;
-    let path = notes_index_path(base, args.arm);
+    let path = notes_index_path(base, args.arm, args.layout);
     let index = Index::open(&path).with_context(|| {
         format!(
-            "{} — notes-core-index --arm {} 를 먼저 돌려라",
+            "{} — notes-core-index --arm {} --layout {} 를 먼저 돌려라",
             path.display(),
-            args.arm.name()
+            args.arm.name(),
+            args.layout.name()
         )
     })?;
     index::ensure_header(index.header(), args.arm, &analysis)?;
+    index::ensure_layout(index.header(), args.layout)?;
     ensure!(
         index.header().corpus == snapshot_bytes(&snapshot)?,
         "{} 는 다른 사본으로 만든 색인이다(지금 사본 {snapshot}) — notes-core-index 를 다시 돌려라",
@@ -468,7 +513,7 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
     );
     let topics_sha256 = sha256_file(args.topics)?;
     let topics = crate::pool::read_unique_pairs(args.topics)?;
-    let mut searcher = Searcher::new(&index, scorer);
+    let mut searcher = Searcher::try_new(&index, scorer)?;
     let mut results: Vec<(String, Hits)> = Vec::with_capacity(topics.len());
     let mut empty = 0usize;
     for (qid, query) in &topics {
@@ -495,6 +540,7 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
         "topics_sha256": topics_sha256,
         "queries": topics.len(),
     });
+    crate::engine::add_layout(&mut cond, args.layout);
     crate::engine::add_scorer(&mut cond, scorer);
     fs::write(
         crate::run_condition_path(args.out),
@@ -509,6 +555,7 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
         "snapshot": snapshot,
         "run_sha256": run_sha256,
     });
+    crate::engine::add_layout(&mut report, args.layout);
     crate::engine::add_scorer(&mut report, scorer);
     Ok(report)
 }
@@ -882,15 +929,18 @@ mod tests {
 
         let mut outs = Vec::new();
         for arm in [Arm::G, Arm::M] {
-            let index = notes_core_index(&base, arm, 2).unwrap();
+            let index = notes_core_index(&base, arm, Layout::Single, 2, false).unwrap();
             assert_eq!(index["docs"], 3);
             let out = tmp.join(format!("runs/{}.run", arm.name()));
             let report = notes_core_search(
                 &base,
                 &NotesSearchArgs {
                     arm,
+                    layout: Layout::Single,
                     k1: 0.9,
-                    b: 0.4,
+                    b: Some(0.4),
+                    field_b: Vec::new(),
+                    field_w: Vec::new(),
                     delta: None,
                     topics: &topics,
                     k: 100,
@@ -999,8 +1049,11 @@ mod tests {
             &base,
             &NotesSearchArgs {
                 arm: Arm::G,
+                layout: Layout::Single,
                 k1: 0.9,
-                b: 0.4,
+                b: Some(0.4),
+                field_b: Vec::new(),
+                field_w: Vec::new(),
                 delta: None,
                 topics: &topics,
                 k: 10,
@@ -1019,8 +1072,11 @@ mod tests {
             &base,
             &NotesSearchArgs {
                 arm: Arm::M,
+                layout: Layout::Single,
                 k1: 0.9,
-                b: 0.4,
+                b: Some(0.4),
+                field_b: Vec::new(),
+                field_w: Vec::new(),
                 delta: None,
                 topics: &topics2,
                 k: 100,
@@ -1062,8 +1118,11 @@ mod tests {
             &base,
             &NotesSearchArgs {
                 arm: Arm::G,
+                layout: Layout::Single,
                 k1: 0.9,
-                b: 0.4,
+                b: Some(0.4),
+                field_b: Vec::new(),
+                field_w: Vec::new(),
                 delta: None,
                 topics: &edited,
                 k: 100,
@@ -1085,8 +1144,11 @@ mod tests {
             &base,
             &NotesSearchArgs {
                 arm: Arm::M,
+                layout: Layout::Single,
                 k1: 0.9,
-                b: 0.4,
+                b: Some(0.4),
+                field_b: Vec::new(),
+                field_w: Vec::new(),
                 delta: None,
                 topics: &edited,
                 k: 100,
@@ -1121,8 +1183,11 @@ mod tests {
             &base,
             &NotesSearchArgs {
                 arm: Arm::G,
+                layout: Layout::Single,
                 k1: 1.2,
-                b: 0.75,
+                b: Some(0.75),
+                field_b: Vec::new(),
+                field_w: Vec::new(),
                 delta: None,
                 topics: &topics,
                 k: 100,
@@ -1157,8 +1222,11 @@ mod tests {
             &base,
             &NotesSearchArgs {
                 arm: Arm::G,
+                layout: Layout::Single,
                 k1: 0.9,
-                b: 0.4,
+                b: Some(0.4),
+                field_b: Vec::new(),
+                field_w: Vec::new(),
                 delta: None,
                 topics: &topics,
                 k: 10,
@@ -1196,14 +1264,17 @@ mod tests {
         notes::write_snapshot(&base, &notes::read(&config).unwrap()).unwrap();
         let topics = tmp.join("topics.tsv");
         fs::write(&topics, "q1\t검색 엔진\nq2\t낱말\n").unwrap();
-        notes_core_index(&base, Arm::M, 1).unwrap();
+        notes_core_index(&base, Arm::M, Layout::Single, 1, false).unwrap();
         let search = |delta: Option<f64>, out: &Path| {
             notes_core_search(
                 &base,
                 &NotesSearchArgs {
                     arm: Arm::M,
+                    layout: Layout::Single,
                     k1: 0.9,
-                    b: 0.4,
+                    b: Some(0.4),
+                    field_b: Vec::new(),
+                    field_w: Vec::new(),
                     delta,
                     topics: &topics,
                     k: 100,
@@ -1300,8 +1371,11 @@ mod tests {
             &tmp.join("nowhere"),
             &NotesSearchArgs {
                 arm: Arm::M,
+                layout: Layout::Single,
                 k1: 0.9,
-                b: 0.4,
+                b: Some(0.4),
+                field_b: Vec::new(),
+                field_w: Vec::new(),
                 delta: Some(f64::INFINITY),
                 topics: &topics,
                 k: 100,

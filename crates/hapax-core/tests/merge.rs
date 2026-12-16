@@ -1,8 +1,10 @@
-//! 병합 빌드의 불변조건 I1: 이전 색인 + 바뀐 문서만 분석해 병합한 바이트 = 같은 최종 문서 열을 전체 빌드한 바이트.
+//! 병합 빌드의 불변조건 I1(설계안 I-5): 이전 색인 + 바뀐 문서만 분석해 병합한 바이트 = 같은 최종 문서 열을 전체 빌드한
+//! 바이트. layout `single`(판 1)·`first-line`·`note`(판 2) 모두.
 
 use std::sync::OnceLock;
 
 use hapax_core::analysis::{Analyzer, Arm};
+use hapax_core::fields::Layout;
 use hapax_core::index::{self, BATCH_BYTES, Builder, Doc, Index};
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
@@ -28,7 +30,19 @@ fn fingerprint(step: usize) -> [u8; 32] {
 
 /// 최종 문서 열 전체를 새로 분석한 바이트.
 fn full(arm: Arm, docs: &[(String, String)], threads: usize, fp: [u8; 32]) -> Vec<u8> {
+    full_with(arm, Layout::Single, docs, threads, fp)
+}
+
+fn full_with(
+    arm: Arm,
+    layout: Layout,
+    docs: &[(String, String)],
+    threads: usize,
+    fp: [u8; 32],
+) -> Vec<u8> {
     let mut builder = Builder::new(analyzer(arm), threads)
+        .unwrap()
+        .with_layout(layout)
         .unwrap()
         .with_corpus_fingerprint(fp);
     builder.add(docs).unwrap();
@@ -44,9 +58,22 @@ fn merged(
     batch: usize,
     fp: [u8; 32],
 ) -> anyhow::Result<Vec<u8>> {
+    merged_with(arm, Layout::Single, base, plan, threads, batch, fp)
+}
+
+fn merged_with(
+    arm: Arm,
+    layout: Layout,
+    base: &[u8],
+    plan: &[Doc<&str, &str>],
+    threads: usize,
+    batch: usize,
+    fp: [u8; 32],
+) -> anyhow::Result<Vec<u8>> {
     let base = Index::from_bytes(base.to_vec())?;
     let mut builder = Builder::new(analyzer(arm), threads)?
         .with_batch_bytes(batch)
+        .with_layout(layout)?
         .with_base(&base, fp)?;
     builder.add_docs(plan)?;
     Ok(builder.to_bytes()?.0)
@@ -121,7 +148,8 @@ enum Op {
     Delete(usize),
 }
 
-/// 작은 낱말 집합 + 드문 낱말. 드문 낱말(`u0`–`u29`)은 수정·추가로 새로 생기고 삭제·수정으로 사라진다.
+/// 작은 낱말 집합 + 드문 낱말. 드문 낱말(`u0`–`u29`)은 수정·추가로 새로 생기고 삭제·수정으로 사라진다. 줄바꿈과
+/// `#`(ATX 헤딩 표지)이 섞여 layout `first-line`·`note` 의 필드가 갈린다.
 fn text_strategy() -> impl Strategy<Value = String> {
     let common = prop::sample::select(vec![
         "가",
@@ -137,6 +165,8 @@ fn text_strategy() -> impl Strategy<Value = String> {
         "x_y",
         "...",
         "형태소",
+        "\n",
+        "\n#",
     ])
     .prop_map(str::to_owned);
     let rare = (0..30u32).prop_map(|n| format!("u{n}"));
@@ -155,24 +185,25 @@ fn op_strategy() -> impl Strategy<Value = Op> {
 /// 편집 열을 단계마다 적용하고, 단계마다 병합 바이트 == 전체 빌드 바이트를 본다. 다음 단계는 병합 결과 위에 쌓는다.
 fn check_steps(
     arm: Arm,
+    layout: Layout,
     texts: Vec<String>,
     steps: &[Vec<Op>],
     threads: usize,
     batch: usize,
 ) -> Result<(), TestCaseError> {
     let mut state = State::new(texts);
-    let mut base = full(arm, &state.docs, threads, fingerprint(0));
+    let mut base = full_with(arm, layout, &state.docs, threads, fingerprint(0));
     state.commit();
     for (step, ops) in steps.iter().enumerate() {
         for op in ops {
             state.apply(op);
         }
         let fp = fingerprint(step + 1);
-        let expected = full(arm, &state.docs, threads, fp);
-        let got = merged(arm, &base, &state.plan(), threads, batch, fp).unwrap();
+        let expected = full_with(arm, layout, &state.docs, threads, fp);
+        let got = merged_with(arm, layout, &base, &state.plan(), threads, batch, fp).unwrap();
         prop_assert!(
             got == expected,
-            "{arm:?} 스레드 {threads} 배치 {batch} 단계 {step}: 병합 {} B ≠ 전체 {} B",
+            "{arm:?} {layout:?} 스레드 {threads} 배치 {batch} 단계 {step}: 병합 {} B ≠ 전체 {} B",
             got.len(),
             expected.len()
         );
@@ -196,8 +227,10 @@ proptest! {
         batch in prop::sample::select(vec![1usize, 24, BATCH_BYTES]),
     ) {
         for arm in Arm::ALL {
-            for threads in [1, 3] {
-                check_steps(arm, texts.clone(), &steps, threads, batch)?;
+            for layout in Layout::ALL {
+                for threads in [1, 3] {
+                    check_steps(arm, layout, texts.clone(), &steps, threads, batch)?;
+                }
             }
         }
     }
@@ -213,18 +246,21 @@ fn docs(texts: &[&str]) -> Vec<(String, String)> {
 
 const TEXTS: [&str; 6] = [
     "형태소 분석기는 검색을 돕는다. 검색 검색 검색!",
-    "BM25 는 단어 빈도와 문서 길이로 점수를 낸다",
+    "BM25 는 단어 빈도와\n# 문서 길이로 점수를 낸다",
     "",
-    "Rust 로 만든 검색 엔진 hapax, rust RUST",
-    "긴 문서: 검색 엔진 색인 사전 포스팅 위치 간격 VByte 체크섬 원자 교체 검색",
+    "Rust 로 만든 검색\n엔진 hapax, rust RUST",
+    "긴 문서: 검색 엔진\n# 색인 사전\n## 포스팅 위치 간격 VByte 체크섬 원자 교체 검색",
     "!!! ... ???",
 ];
 
 /// 정해진 최종 열(`plan` 의 New 는 `docs` 에서 글을 가져온다)로 병합과 전체 빌드를 모든 arm·스레드 1·3 으로 견준다.
 fn assert_merge(base_docs: &[(String, String)], docs: &[(String, String)], origin: &[Option<u32>]) {
-    for arm in Arm::ALL {
+    for (arm, layout) in Arm::ALL
+        .into_iter()
+        .flat_map(|arm| Layout::ALL.map(|layout| (arm, layout)))
+    {
         for threads in [1, 3] {
-            let base = full(arm, base_docs, threads, fingerprint(0));
+            let base = full_with(arm, layout, base_docs, threads, fingerprint(0));
             let plan: Vec<Doc<&str, &str>> = docs
                 .iter()
                 .zip(origin)
@@ -234,10 +270,10 @@ fn assert_merge(base_docs: &[(String, String)], docs: &[(String, String)], origi
                 })
                 .collect();
             let fp = fingerprint(1);
-            let got = merged(arm, &base, &plan, threads, BATCH_BYTES, fp).unwrap();
+            let got = merged_with(arm, layout, &base, &plan, threads, BATCH_BYTES, fp).unwrap();
             assert!(
-                got == full(arm, docs, threads, fp),
-                "{arm:?} 스레드 {threads}"
+                got == full_with(arm, layout, docs, threads, fp),
+                "{arm:?} {layout:?} 스레드 {threads}"
             );
             Index::from_bytes(got).unwrap().check_invariants().unwrap();
         }
@@ -427,12 +463,14 @@ impl Lcg {
 const PERIODS: [usize; 5] = [63, 64, 65, 97, 300];
 
 fn sparse_text(i: usize, r: &mut Lcg) -> String {
-    let mut words = vec![format!("w{}", r.below(5)), "공통".to_owned()];
+    // 첫 줄(layout `first-line`·`note` 의 title)에 띄엄띄엄 나오는 낱말이 들어 필드 블록 간격도 넓어진다.
+    let mut words = Vec::new();
     for p in PERIODS {
         if i.is_multiple_of(p) {
             words.push(format!("p{p}"));
         }
     }
+    words.push(format!("w{}\n공통", r.below(5)));
     words.join(" ")
 }
 
@@ -456,12 +494,18 @@ fn long_text(far: usize, extra: &str) -> String {
 /// 무관하고 M 은 분석이 느려서다).
 #[test]
 fn wide_gaps_and_large_positions() {
-    for (arm, threads) in [(Arm::Ws, 1), (Arm::Ws, 3), (Arm::M, 3)] {
+    for (arm, threads, layout) in [
+        (Arm::Ws, 1, Layout::Single),
+        (Arm::Ws, 3, Layout::Single),
+        (Arm::M, 3, Layout::Single),
+        (Arm::Ws, 1, Layout::FirstLine),
+        (Arm::Ws, 3, Layout::Note),
+    ] {
         let mut r = Lcg(0x5EED ^ threads as u64);
         let mut texts: Vec<String> = (0..330).map(|i| sparse_text(i, &mut r)).collect();
         texts[7] = long_text(16_500, "긴글");
         let mut state = State::new(texts);
-        let mut base = full(arm, &state.docs, threads, fingerprint(0));
+        let mut base = full_with(arm, layout, &state.docs, threads, fingerprint(0));
         state.commit();
         for round in 0..3 {
             for _ in 0..1 + r.below(12) {
@@ -491,11 +535,12 @@ fn wide_gaps_and_large_positions() {
                 state.apply(&Op::Modify(at, long_text(17_000, "고친 긴글")));
             }
             let fp = fingerprint(round + 1);
-            let expected = full(arm, &state.docs, threads, fp);
-            let got = merged(arm, &base, &state.plan(), threads, BATCH_BYTES, fp).unwrap();
+            let expected = full_with(arm, layout, &state.docs, threads, fp);
+            let got =
+                merged_with(arm, layout, &base, &state.plan(), threads, BATCH_BYTES, fp).unwrap();
             assert!(
                 got == expected,
-                "{arm:?} 스레드 {threads} 라운드 {round}: 병합 {} B ≠ 전체 {} B",
+                "{arm:?} {layout:?} 스레드 {threads} 라운드 {round}: 병합 {} B ≠ 전체 {} B",
                 got.len(),
                 expected.len()
             );

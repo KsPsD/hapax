@@ -35,6 +35,37 @@
 //!
 //! - 채점은 문서 블록만 읽는다. 블록 길이가 항목 머리에 있어서, 위치를 읽는 쪽은 문서 블록을 디코딩하지 않고도
 //!   위치 블록의 시작을 안다. 위치 블록은 다음 항목 바로 앞에서 끝난다.
+//!
+//! # 판 2 — 필드 색인
+//!
+//! 필드가 둘 이상인 layout([`crate::fields::Layout`] 의 `first-line`·`note`)으로 만든 색인([`Builder::with_layout`])만
+//! 판 2 로 쓴다. 필드가 하나(`single`)면 판 1 그대로다. 이 코드는 두 판을 모두 읽는다.
+//!
+//! ```text
+//! 헤더 256 바이트
+//!   0   [8]  magic · 8 [32] checksum(판 1 과 같다) · 40 u32 형식 판(2)
+//!   44  u8   arm · 45 u8 필드 수 F(2..=4) · 46 u8 layout 코드(1 first-line, 2 note) · 47 u8 0
+//!   48  [32] 분석 fingerprint · 80 [32] 말뭉치 fingerprint
+//!   112 u32  N · u32 단어 수 · u64 총 토큰 수
+//!   128 [32] layout fingerprint(`Layout::fingerprint`)
+//!   160 구역 6개의 (u64 오프셋, u64 길이): 사전, 포스팅, 문서 길이, 필드 길이, id 오프셋, id
+//! 포스팅     단어마다 항목 하나(사전 순서):
+//!              VByte df · VByte 문서 블록 바이트 수 · VByte 필드 블록 바이트 수
+//!              문서 블록(판 1 과 같은 바이트) · 필드 블록 · 위치 블록(판 1 과 같은 바이트)
+//!            필드 블록: 본문 밖 필드(번호 0..F−1)에 이 단어가 있는 문서만, docid 오름차순.
+//!              F = 2: 문서마다 VByte(간격 << 1 | tf_0==1), tf_0 ≠ 1 이면 VByte tf_0 을 잇는다
+//!                     (본문 밖 필드가 하나라 있음 표지가 늘 1 이다. 그 비트를 문서 블록처럼 tf 1 표지로 쓴다)
+//!              F ≥ 3: 문서마다 VByte(간격 << (F−1) | mask), mask 는 본문 밖 필드의 있음 비트(필드 f 가 비트 f,
+//!                     0 이 아니다). 이어서 있는 필드마다(번호 오름차순) VByte tf_f(≥ 1)
+//!              간격은 필드 블록 안 앞 문서와의 차(첫 문서는 docid)
+//!            본문 tf = 문서 블록의 tf − Σ 본문 밖 tf_f
+//! 필드 길이  (F−1) × N × u32 — 필드 번호 순(필드 0 의 N 개, 필드 1 의 N 개, …). 본문 길이 = dl − Σ
+//! ```
+//!
+//! - 문서 블록·위치 블록은 필드 열을 위치로 합친 전체 토큰 열([`crate::fields::FieldTokens::merged`])로 만든다.
+//!   I-9(줄마다 분석해 이은 열 = 글 전체 분석 열)가 성립하면 같은 입력의 판 1 색인과 바이트가 같다(I-3). 그래서
+//!   BM25·BM25+ 는 필드 블록을 건너뛰고 판 1 과 같은 점수를 낸다(I-4).
+//! - 한계: N < 2^(33−F)(F = 2 면 판 1 과 같은 2^31, F = 3 이면 2^30). 간격을 F−1 비트 밀어 넣기 때문이다.
 //! - `간격 << 1 | tf==1` 은 Lucene 3 `.frq` 의 방식이다. 대부분의 포스팅이 tf 1 이라 tf 바이트를 아낀다.
 //! - 체크섬은 열 때 확인한다. 한 바이트라도 바뀌면 열지 않는다.
 //! - 한계: N < 2^31(간격을 한 비트 밀어 넣으므로), 문서 블록·id 구역 < 4 GiB, 문서 하나의 토큰 < 2^32.
@@ -65,17 +96,49 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::analysis::{Analyzer, Arm, Token, hex};
+use crate::fields::{Layout, MAX_FIELDS};
 use crate::vbyte;
 
 mod merge;
 
 pub const MAGIC: [u8; 8] = *b"HAPAXIDX";
+/// 판 1: 필드가 하나인 색인.
 pub const FORMAT_VERSION: u32 = 1;
+/// 판 2: 필드가 둘 이상인 색인(모듈 문서 "판 2").
+pub const FORMAT_VERSION_FIELDS: u32 = 2;
+/// 판 1 헤더 길이.
 pub const HEADER_LEN: usize = 208;
+/// 판 2 헤더 길이.
+pub const HEADER_LEN_FIELDS: usize = 256;
 const CHECKSUM: std::ops::Range<usize> = 8..40;
 /// 간격을 한 비트 밀어 넣으므로 docid 는 2^31 미만이어야 한다.
 pub const MAX_DOCS: u32 = 1 << 31;
 const SECTIONS: usize = 5;
+
+/// 판 2 헤더의 layout 코드. 필드가 하나인 `single` 은 판 1 이라 코드가 없다.
+pub fn layout_code(layout: Layout) -> Option<u8> {
+    match layout {
+        Layout::Single => None,
+        Layout::FirstLine => Some(1),
+        Layout::Note => Some(2),
+    }
+}
+
+/// [`layout_code`] 의 역. 0 과 모르는 값은 `None`.
+pub fn layout_from_code(code: u8) -> Option<Layout> {
+    Layout::ALL
+        .into_iter()
+        .find(|&layout| layout_code(layout) == Some(code))
+}
+
+/// 필드가 `fields` 개인 색인의 docid 상한(제외). 필드 블록이 간격을 F−1 비트 밀어 넣는다.
+pub fn max_docs(fields: usize) -> u32 {
+    if fields <= 2 {
+        MAX_DOCS
+    } else {
+        1 << (33 - fields.min(MAX_FIELDS))
+    }
+}
 /// 한 번에 분석하는 글 바이트 예산(분석과 누적이 이 단위로 겹친다). 배치는 문서를 이 예산이 찰 때까지 모으고
 /// 적어도 한 문서를 담는다. 토큰 열은 배치마다 만들고 버리므로, 살아 있는 토큰은 배치 셋(분석 중·채널 한 칸·누적 중)
 /// 몫으로 묶인다. 배치 경계는 문서 순서를 바꾸지 않으므로 색인 바이트와 무관하다.
@@ -101,14 +164,51 @@ pub struct Header {
     pub docs: u32,
     pub terms: u32,
     pub total_tokens: u64,
-    /// 구역마다 (파일 안 오프셋, 길이).
+    /// 구역마다 (파일 안 오프셋, 길이). 순서는 [`Section`] 이다(판 2 의 필드 길이 구역은 [`FieldsHeader::lens`]).
     pub sections: [(u64, u64); SECTIONS],
+    /// 판 2 의 필드 칸. 판 1 이면 `None`.
+    pub fields: Option<FieldsHeader>,
     pub checksum: [u8; 32],
 }
 
+/// 판 2 헤더의 필드 칸.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldsHeader {
+    pub layout: Layout,
+    /// layout fingerprint([`Layout::fingerprint`])
+    pub fingerprint: [u8; 32],
+    /// 필드 길이 구역의 (파일 안 오프셋, 길이)
+    pub lens: (u64, u64),
+}
+
 impl Header {
-    fn to_bytes(&self) -> [u8; HEADER_LEN] {
-        let mut out = [0u8; HEADER_LEN];
+    /// 헤더 바이트 수(판마다 다르다).
+    pub fn byte_len(&self) -> usize {
+        if self.fields.is_some() {
+            HEADER_LEN_FIELDS
+        } else {
+            HEADER_LEN
+        }
+    }
+
+    /// 필드 수(판 1 은 1).
+    pub fn num_fields(&self) -> usize {
+        self.fields
+            .as_ref()
+            .map_or(1, |fields| fields.layout.fields().len())
+    }
+
+    /// 구역의 파일 순서: 판 1 은 [`Section`] 순서, 판 2 는 문서 길이 뒤에 필드 길이가 든다.
+    fn file_order(&self) -> Vec<(u64, u64)> {
+        let mut order = self.sections.to_vec();
+        if let Some(fields) = &self.fields {
+            order.insert(3, fields.lens);
+        }
+        order
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.byte_len()];
         out[0..8].copy_from_slice(&MAGIC);
         out[CHECKSUM].copy_from_slice(&self.checksum);
         out[40..44].copy_from_slice(&self.version.to_le_bytes());
@@ -118,8 +218,17 @@ impl Header {
         out[112..116].copy_from_slice(&self.docs.to_le_bytes());
         out[116..120].copy_from_slice(&self.terms.to_le_bytes());
         out[120..128].copy_from_slice(&self.total_tokens.to_le_bytes());
-        for (i, (offset, len)) in self.sections.iter().enumerate() {
-            let at = 128 + i * 16;
+        let table = match &self.fields {
+            None => 128,
+            Some(fields) => {
+                out[45] = fields.layout.fields().len() as u8;
+                out[46] = layout_code(fields.layout).expect("판 2 는 필드가 둘 이상인 layout");
+                out[128..160].copy_from_slice(&fields.fingerprint);
+                160
+            }
+        };
+        for (i, (offset, len)) in self.file_order().iter().enumerate() {
+            let at = table + i * 16;
             out[at..at + 8].copy_from_slice(&offset.to_le_bytes());
             out[at + 8..at + 16].copy_from_slice(&len.to_le_bytes());
         }
@@ -135,19 +244,54 @@ impl Header {
         let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         let version = u32_at(40);
         ensure!(
-            version == FORMAT_VERSION,
-            "색인 형식 판 {version} 은 읽을 수 없다(이 코드는 {FORMAT_VERSION})"
+            version == FORMAT_VERSION || version == FORMAT_VERSION_FIELDS,
+            "색인 형식 판 {version} 은 읽을 수 없다(이 코드는 {FORMAT_VERSION}·{FORMAT_VERSION_FIELDS})"
         );
         let arm = Arm::from_code(bytes[44]).context("헤더의 arm 번호를 모른다")?;
-        ensure!(
-            bytes[45..48] == [0, 0, 0],
-            "헤더의 예약 바이트가 0 이 아니다"
-        );
-        let mut sections = [(0u64, 0u64); SECTIONS];
-        for (i, section) in sections.iter_mut().enumerate() {
-            let at = 128 + i * 16;
-            *section = (u64_at(at), u64_at(at + 8));
+        let (fields, table, count) = if version == FORMAT_VERSION {
+            ensure!(
+                bytes[45..48] == [0, 0, 0],
+                "헤더의 예약 바이트가 0 이 아니다"
+            );
+            (None, 128, SECTIONS)
+        } else {
+            ensure!(
+                bytes.len() >= HEADER_LEN_FIELDS,
+                "판 2 헤더가 {HEADER_LEN_FIELDS} 바이트보다 짧다"
+            );
+            let count = bytes[45] as usize;
+            ensure!(
+                (2..=MAX_FIELDS).contains(&count),
+                "헤더의 필드 수 {count} 가 2..={MAX_FIELDS} 밖이다"
+            );
+            let code = bytes[46];
+            let layout = layout_from_code(code)
+                .with_context(|| format!("헤더의 layout 코드 {code} 를 모른다"))?;
+            ensure!(
+                layout.fields().len() == count,
+                "헤더의 필드 수 {count} 가 layout {} 의 필드 수 {} 와 다르다",
+                layout.name(),
+                layout.fields().len()
+            );
+            ensure!(bytes[47] == 0, "헤더의 예약 바이트가 0 이 아니다");
+            let fields = FieldsHeader {
+                layout,
+                fingerprint: bytes[128..160].try_into().unwrap(),
+                lens: (0, 0),
+            };
+            (Some(fields), 160, SECTIONS + 1)
+        };
+        let mut order = Vec::with_capacity(count);
+        for i in 0..count {
+            let at = table + i * 16;
+            order.push((u64_at(at), u64_at(at + 8)));
         }
+        let mut fields = fields;
+        if let Some(fields) = &mut fields {
+            fields.lens = order.remove(3);
+        }
+        let mut sections = [(0u64, 0u64); SECTIONS];
+        sections.copy_from_slice(&order);
         Ok(Self {
             version,
             arm,
@@ -157,18 +301,47 @@ impl Header {
             terms: u32_at(116),
             total_tokens: u64_at(120),
             sections,
+            fields,
             checksum: bytes[CHECKSUM].try_into().unwrap(),
         })
     }
 }
 
-/// 단어 하나의 누적 상태. 문서 블록·위치 블록을 곧바로 VByte 로 쌓는다.
+/// 단어 하나의 누적 상태. 문서 블록·필드 블록·위치 블록을 곧바로 VByte 로 쌓는다.
 #[derive(Default)]
 struct TermAcc {
     df: u32,
     last_doc: u32,
     docs: Vec<u8>,
+    /// 필드 블록(판 2). 판 1 이면 늘 비었다.
+    fields: Vec<u8>,
+    /// 필드 블록의 마지막 docid
+    field_last: Option<u32>,
     positions: Vec<u8>,
+}
+
+/// 필드 블록 항목 하나를 쓴다. `outside` 는 본문 밖 필드(번호 0..F−1)의 tf 이고 하나 이상이 0 보다 크다.
+/// 부호화는 모듈 문서 "판 2" 에 있다.
+pub(crate) fn encode_field_entry(gap: u32, outside: &[u32], out: &mut Vec<u8>) {
+    debug_assert!(outside.iter().any(|&tf| tf > 0));
+    if let [tf] = outside {
+        vbyte::encode((gap << 1) | u32::from(*tf == 1), out);
+        if *tf != 1 {
+            vbyte::encode(*tf, out);
+        }
+    } else {
+        let shift = outside.len() as u32;
+        let mask = outside
+            .iter()
+            .enumerate()
+            .fold(0u32, |mask, (f, &tf)| mask | (u32::from(tf > 0) << f));
+        vbyte::encode((gap << shift) | mask, out);
+        for &tf in outside {
+            if tf > 0 {
+                vbyte::encode(tf, out);
+            }
+        }
+    }
 }
 
 /// 빌드 시간.
@@ -197,9 +370,15 @@ pub struct SectionBytes {
     pub postings_heads: u64,
     /// 포스팅 가운데 문서 블록(docid 간격·tf)
     pub doc_blocks: u64,
+    /// 포스팅 가운데 필드 블록(판 2). 판 1 이면 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_blocks: Option<u64>,
     /// 포스팅 가운데 위치 블록
     pub position_blocks: u64,
     pub doc_lens: u64,
+    /// 필드 길이 구역(판 2). 판 1 이면 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_lens: Option<u64>,
     pub id_offsets: u64,
     pub ids: u64,
     pub total: u64,
@@ -209,6 +388,9 @@ pub struct SectionBytes {
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildStats {
     pub arm: &'static str,
+    /// layout(판 2). 판 1 이면 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<&'static str>,
     pub docs: u32,
     pub terms: u32,
     pub postings: u64,
@@ -261,6 +443,10 @@ pub struct Builder<'a> {
     analysis: [u8; 32],
     corpus: CorpusFingerprint,
     base: Option<Base<'a>>,
+    /// 필드 규칙. `single` 이면 판 1, 아니면 판 2 로 쓴다([`Builder::with_layout`]).
+    layout: Layout,
+    /// 본문 밖 필드(번호 0..F−1)마다 문서 길이. 판 1 이면 비었다.
+    field_lens: Vec<Vec<u32>>,
     /// 단어 → `accs` 번호(처음 나온 순서)
     term_ids: HashMap<String, u32>,
     accs: Vec<TermAcc>,
@@ -287,6 +473,8 @@ impl<'a> Builder<'a> {
             analysis: analyzer.fingerprint()?,
             corpus: CorpusFingerprint::Input(Sha256::new()),
             base: None,
+            layout: Layout::Single,
+            field_lens: Vec::new(),
             term_ids: HashMap::new(),
             accs: Vec::new(),
             postings: 0,
@@ -300,6 +488,26 @@ impl<'a> Builder<'a> {
             poisoned: false,
             batch_bytes: BATCH_BYTES,
         })
+    }
+
+    /// 필드 규칙을 정한다(기본 `single`). 필드가 둘 이상인 layout 이면 판 2 로 쓴다: 문서마다 [`Layout::tokens`] 로
+    /// 한 번 분석해 필드 열을 얻고, 그것을 위치로 합친 열([`crate::fields::FieldTokens::into_merged`])로 문서 블록·위치
+    /// 블록을, 필드 열로 필드 블록·필드 길이를 만든다. `single` 이면 아무것도 바꾸지 않는다(판 1, 글 전체를 분석).
+    ///
+    /// 문서를 더하기 전, [`Builder::with_base`] 보다 먼저 불러야 한다.
+    pub fn with_layout(mut self, layout: Layout) -> Result<Self> {
+        ensure!(
+            self.doc_lens.is_empty() && self.base.is_none(),
+            "layout 은 문서를 더하기 전, with_base 보다 먼저 정한다"
+        );
+        ensure!(
+            layout.fields().len() <= MAX_FIELDS,
+            "layout {} 의 필드가 {MAX_FIELDS} 개를 넘는다",
+            layout.name()
+        );
+        self.layout = layout;
+        self.field_lens = vec![Vec::new(); layout.fields().len() - 1];
+        Ok(self)
     }
 
     /// 분석 배치의 글 바이트 예산을 바꾼다(기본 [`BATCH_BYTES`], 0 이면 1). 색인 바이트에는 영향이 없고
@@ -338,6 +546,32 @@ impl<'a> Builder<'a> {
             hex(&base.header().analysis),
             hex(&self.analysis)
         );
+        ensure!(
+            base.layout() == self.layout,
+            "이전 색인의 layout 이 {} 다(지금 빌더는 {}) — 병합할 수 없다",
+            base.layout().name(),
+            self.layout.name()
+        );
+        let expected = if self.layout == Layout::Single {
+            FORMAT_VERSION
+        } else {
+            FORMAT_VERSION_FIELDS
+        };
+        ensure!(
+            base.header().version == expected,
+            "이전 색인의 형식 판 {} 이 layout {} 의 판 {expected} 와 다르다 — 병합할 수 없다",
+            base.header().version,
+            self.layout.name()
+        );
+        if let Some(fields) = &base.header().fields {
+            let now = self.layout.fingerprint();
+            ensure!(
+                fields.fingerprint == now,
+                "이전 색인의 layout fingerprint {} 가 지금 규칙 {} 와 다르다 — 병합할 수 없다",
+                hex(&fields.fingerprint),
+                hex(&now)
+            );
+        }
         self.base = Some(Base {
             index: base,
             remap: vec![DROPPED; base.num_docs() as usize],
@@ -419,6 +653,7 @@ impl<'a> Builder<'a> {
     ) -> Result<()> {
         let start = Instant::now();
         let analyzer = self.analyzer;
+        let layout = self.layout;
         let threads = self.threads;
         let item = &item;
         let text = |i: usize| match item(i) {
@@ -430,14 +665,14 @@ impl<'a> Builder<'a> {
             .collect();
         let batches = batches(news.iter().map(|&i| text(i).len()), self.batch_bytes);
         let result = thread::scope(|scope| -> Result<f64> {
-            let (sender, receiver) = mpsc::sync_channel::<Result<Vec<Vec<Token>>>>(1);
+            let (sender, receiver) = mpsc::sync_channel::<Result<Vec<Analyzed>>>(1);
             let (ranges, news) = (&batches, &news);
             let producer = scope.spawn(move || {
                 let mut busy = 0.0;
                 for range in ranges {
                     let texts: Vec<&str> = news[range.clone()].iter().map(|&i| text(i)).collect();
                     let started = Instant::now();
-                    let analyzed = analyzer.tokens_batch(&texts, threads);
+                    let analyzed = analyze(analyzer, layout, &texts, threads);
                     busy += started.elapsed().as_secs_f64();
                     let failed = analyzed.is_err();
                     if sender.send(analyzed).is_err() || failed {
@@ -453,11 +688,11 @@ impl<'a> Builder<'a> {
                 match item(i) {
                     Item::Base(doc) => self.keep(doc)?,
                     Item::New(id, text) => {
-                        let tokens = match pending.next() {
-                            Some(tokens) => tokens,
+                        let analyzed = match pending.next() {
+                            Some(analyzed) => analyzed,
                             None => {
                                 let wait = Instant::now();
-                                let batch: Vec<Vec<Token>> = receiver
+                                let batch: Vec<Analyzed> = receiver
                                     .recv()
                                     .map_err(|_| anyhow!("분석 스레드가 일찍 끝났다"))??;
                                 waited += wait.elapsed().as_secs_f64();
@@ -465,7 +700,7 @@ impl<'a> Builder<'a> {
                                 pending.next().context("분석 배치가 비었다")?
                             }
                         };
-                        self.add_tokens(id, text, &tokens)?;
+                        self.add_analyzed(id, text, &analyzed.tokens, &analyzed.fields)?;
                     }
                 }
             }
@@ -508,6 +743,9 @@ impl<'a> Builder<'a> {
             u32::try_from(self.ids.len() + id.len()).context("id 구역이 4 GiB 를 넘는다")?;
         base.remap[old as usize] = doc;
         base.last = Some(old);
+        for (f, lens) in self.field_lens.iter_mut().enumerate() {
+            lens.push(index.flen(old, f));
+        }
         self.ids.extend_from_slice(id.as_bytes());
         self.id_offsets.push(offset);
         self.doc_lens.push(dl);
@@ -517,20 +755,51 @@ impl<'a> Builder<'a> {
 
     /// 다음 문서의 docid(지금까지 더한 문서 수).
     fn next_doc(&self) -> Result<u32> {
+        let limit = max_docs(self.layout.fields().len());
         u32::try_from(self.doc_lens.len())
             .ok()
-            .filter(|&d| d < MAX_DOCS)
-            .context("문서가 2^31 개를 넘는다")
+            .filter(|&d| d < limit)
+            .with_context(|| format!("문서가 {limit} 개를 넘는다"))
     }
 
     /// 문서 하나를 더한다. 도중에 실패하면(앞 단어의 포스팅은 이미 들어갔다) 빌더가 오염으로 남는다.
+    #[cfg(test)]
     fn add_tokens(&mut self, id: &str, text: &str, tokens: &[Token]) -> Result<()> {
-        self.guarded(|builder| builder.add_tokens_unguarded(id, text, tokens))
+        self.add_analyzed(id, text, tokens, &[])
     }
 
-    fn add_tokens_unguarded(&mut self, id: &str, text: &str, tokens: &[Token]) -> Result<()> {
+    /// 분석한 문서 하나를 더한다. `fields` 는 판 2 에서 토큰마다 필드 번호다(판 1 이면 비었다).
+    fn add_analyzed(
+        &mut self,
+        id: &str,
+        text: &str,
+        tokens: &[Token],
+        fields: &[u8],
+    ) -> Result<()> {
+        self.guarded(|builder| builder.add_tokens_unguarded(id, text, tokens, fields))
+    }
+
+    fn add_tokens_unguarded(
+        &mut self,
+        id: &str,
+        text: &str,
+        tokens: &[Token],
+        fields: &[u8],
+    ) -> Result<()> {
         let doc = self.next_doc()?;
         let dl = u32::try_from(tokens.len()).context("문서 하나의 토큰이 2^32 개를 넘는다")?;
+        let outside = self.field_lens.len();
+        ensure!(
+            fields.len() == if outside == 0 { 0 } else { tokens.len() },
+            "토큰 {}개에 필드 번호가 {}개다",
+            tokens.len(),
+            fields.len()
+        );
+        let mut lens = [0u32; MAX_FIELDS];
+        for &f in fields {
+            ensure!((f as usize) <= outside, "필드 번호 {f} 가 layout 밖이다");
+            lens[f as usize] += 1;
+        }
         if let CorpusFingerprint::Input(corpus) = &mut self.corpus {
             corpus.update((id.len() as u64).to_le_bytes());
             corpus.update(id.as_bytes());
@@ -542,6 +811,9 @@ impl<'a> Builder<'a> {
             .push(u32::try_from(self.ids.len()).context("id 구역이 4 GiB 를 넘는다")?);
         self.doc_lens.push(dl);
         self.total_tokens += u64::from(dl);
+        for (f, field_lens) in self.field_lens.iter_mut().enumerate() {
+            field_lens.push(lens[f]);
+        }
 
         // (단어, 위치) 순으로 정렬해 단어마다 묶는다.
         self.order.clear();
@@ -589,6 +861,22 @@ impl<'a> Builder<'a> {
                     &mut acc.positions,
                 );
                 previous = position;
+            }
+            if outside > 0 {
+                let mut tfs = [0u32; MAX_FIELDS];
+                for &index in &self.order[i..j] {
+                    tfs[fields[index as usize] as usize] += 1;
+                }
+                let tfs = &tfs[..outside];
+                if tfs.iter().any(|&tf| tf > 0) {
+                    let gap = acc.field_last.map_or(doc, |last| doc - last);
+                    encode_field_entry(gap, tfs, &mut acc.fields);
+                    acc.field_last = Some(doc);
+                    ensure!(
+                        acc.fields.len() <= u32::MAX as usize,
+                        "단어 {term:?} 의 필드 블록이 4 GiB 를 넘는다"
+                    );
+                }
             }
             ensure!(
                 acc.docs.len() <= u32::MAX as usize,
@@ -682,19 +970,23 @@ impl<'a> Builder<'a> {
         drop(accs);
         terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
+        let layout = self.layout;
+        let split = layout != Layout::Single;
         let (dictionary, body) = match self.base.take() {
             None => (
-                Dictionary::of_terms(&terms, self.postings)?,
+                Dictionary::of_terms(&terms, self.postings, split)?,
                 Body::Terms(terms),
             ),
             Some(base) => {
                 let merge_start = Instant::now();
-                let (dictionary, postings) = merge::merge(&base, terms, &self.doc_lens)?;
+                let (dictionary, postings) =
+                    merge::merge(&base, terms, &self.doc_lens, &self.field_lens)?;
                 self.times.merge_secs = merge_start.elapsed().as_secs_f64();
                 (dictionary, Body::Bytes(postings))
             }
         };
 
+        let field_lens_len = 4 * u64::from(docs) * self.field_lens.len() as u64;
         let lens = [
             dictionary.fst.len() as u64,
             dictionary.bytes.postings,
@@ -702,14 +994,24 @@ impl<'a> Builder<'a> {
             4 * (u64::from(docs) + 1),
             self.ids.len() as u64,
         ];
+        let header_len = if split { HEADER_LEN_FIELDS } else { HEADER_LEN };
         let mut sections = [(0u64, 0u64); SECTIONS];
-        let mut at = HEADER_LEN as u64;
-        for (section, len) in sections.iter_mut().zip(lens) {
+        let mut field_section = (0u64, 0u64);
+        let mut at = header_len as u64;
+        for (i, (section, len)) in sections.iter_mut().zip(lens).enumerate() {
+            if split && i == Section::IdOffsets as usize {
+                field_section = (at, field_lens_len);
+                at += field_lens_len;
+            }
             *section = (at, len);
             at += len;
         }
         let mut header = Header {
-            version: FORMAT_VERSION,
+            version: if split {
+                FORMAT_VERSION_FIELDS
+            } else {
+                FORMAT_VERSION
+            },
             arm: self.analyzer.arm(),
             analysis: self.analysis,
             corpus: self.corpus_fingerprint(),
@@ -717,6 +1019,11 @@ impl<'a> Builder<'a> {
             terms: dictionary.terms,
             total_tokens: self.total_tokens,
             sections,
+            fields: split.then(|| FieldsHeader {
+                layout,
+                fingerprint: layout.fingerprint(),
+                lens: field_section,
+            }),
             checksum: [0; 32],
         };
 
@@ -731,13 +1038,17 @@ impl<'a> Builder<'a> {
         hashed.write_all(&dictionary.fst)?;
         match body {
             Body::Terms(terms) => {
-                let mut scratch = Vec::with_capacity(10);
+                let mut scratch = Vec::with_capacity(15);
                 for (_, acc) in terms {
                     scratch.clear();
                     vbyte::encode(acc.df, &mut scratch);
                     vbyte::encode(acc.docs.len() as u32, &mut scratch);
+                    if split {
+                        vbyte::encode(acc.fields.len() as u32, &mut scratch);
+                    }
                     hashed.write_all(&scratch)?;
                     hashed.write_all(&acc.docs)?;
+                    hashed.write_all(&acc.fields)?;
                     hashed.write_all(&acc.positions)?;
                 }
             }
@@ -745,6 +1056,11 @@ impl<'a> Builder<'a> {
         }
         for dl in &self.doc_lens {
             hashed.write_all(&dl.to_le_bytes())?;
+        }
+        for lens in &self.field_lens {
+            for len in lens {
+                hashed.write_all(&len.to_le_bytes())?;
+            }
         }
         for offset in &self.id_offsets {
             hashed.write_all(&offset.to_le_bytes())?;
@@ -761,6 +1077,7 @@ impl<'a> Builder<'a> {
         times.write_secs = start.elapsed().as_secs_f64();
         Ok(BuildStats {
             arm: header.arm.name(),
+            layout: split.then(|| layout.name()),
             docs,
             terms: dictionary.terms,
             postings: dictionary.postings,
@@ -771,13 +1088,15 @@ impl<'a> Builder<'a> {
             threads: self.threads,
             times,
             bytes: SectionBytes {
-                header: HEADER_LEN as u64,
+                header: header_len as u64,
                 terms_fst: lens[0],
                 postings: lens[1],
                 postings_heads: dictionary.bytes.heads,
                 doc_blocks: dictionary.bytes.doc_blocks,
+                field_blocks: split.then_some(dictionary.bytes.field_blocks),
                 position_blocks: dictionary.bytes.position_blocks,
                 doc_lens: lens[2],
+                field_lens: split.then_some(field_lens_len),
                 id_offsets: lens[3],
                 ids: lens[4],
                 total: at,
@@ -808,19 +1127,30 @@ struct Dictionary {
 struct PostingBytes {
     /// 구역 전체
     postings: u64,
-    /// df·문서 블록 길이 머리
+    /// df·블록 길이 머리
     heads: u64,
     doc_blocks: u64,
+    field_blocks: u64,
     position_blocks: u64,
 }
 
 impl PostingBytes {
-    /// 항목 하나(df, 문서 블록 길이, 위치 블록 길이)를 센다. 항목 길이를 돌려준다.
-    fn add(&mut self, df: u32, doc_block: usize, position_block: usize) -> u64 {
-        let head = (vbyte::encoded_len(df) + vbyte::encoded_len(doc_block as u32)) as u64;
-        let entry = head + doc_block as u64 + position_block as u64;
+    /// 항목 하나(df, 문서 블록 길이, 필드 블록 길이(판 2), 위치 블록 길이)를 센다. 항목 길이를 돌려준다.
+    fn add(
+        &mut self,
+        df: u32,
+        doc_block: usize,
+        field_block: Option<usize>,
+        position_block: usize,
+    ) -> u64 {
+        let field_head = field_block.map_or(0, |len| vbyte::encoded_len(len as u32));
+        let head =
+            (vbyte::encoded_len(df) + vbyte::encoded_len(doc_block as u32) + field_head) as u64;
+        let field_block = field_block.unwrap_or(0) as u64;
+        let entry = head + doc_block as u64 + field_block + position_block as u64;
         self.heads += head;
         self.doc_blocks += doc_block as u64;
+        self.field_blocks += field_block;
         self.position_blocks += position_block as u64;
         self.postings += entry;
         entry
@@ -828,15 +1158,20 @@ impl PostingBytes {
 }
 
 impl Dictionary {
-    /// 새로 누적한 단어들(사전 순서)로 사전을 만든다.
-    fn of_terms(terms: &[(String, TermAcc)], postings: u64) -> Result<Self> {
+    /// 새로 누적한 단어들(사전 순서)로 사전을 만든다. `split` 이면 판 2(필드 블록 길이 머리가 든다).
+    fn of_terms(terms: &[(String, TermAcc)], postings: u64, split: bool) -> Result<Self> {
         let mut fst_builder = fst::MapBuilder::memory();
         let mut bytes = PostingBytes::default();
         for (term, acc) in terms {
             fst_builder
                 .insert(term.as_bytes(), bytes.postings)
                 .map_err(|e| anyhow!("fst 사전: {e}"))?;
-            bytes.add(acc.df, acc.docs.len(), acc.positions.len());
+            bytes.add(
+                acc.df,
+                acc.docs.len(),
+                split.then_some(acc.fields.len()),
+                acc.positions.len(),
+            );
         }
         Ok(Self {
             fst: fst_builder
@@ -900,6 +1235,58 @@ where
     Ok(builder.to_bytes()?.0)
 }
 
+/// 분석한 문서 하나: 토큰 열과(판 2 면) 토큰마다 필드 번호.
+struct Analyzed {
+    tokens: Vec<Token>,
+    fields: Vec<u8>,
+}
+
+/// 글들을 `threads` 스레드로 분석한다(결과는 입력 순서). `single` 이면 글 전체를 한 번에 분석하고(판 1 과 같은 길),
+/// 아니면 [`Layout::tokens`] 로 필드 열을 만들어 위치로 합친다. 어느 쪽이든 문서마다 분석은 한 번이다.
+fn analyze(
+    analyzer: &Analyzer,
+    layout: Layout,
+    texts: &[&str],
+    threads: usize,
+) -> Result<Vec<Analyzed>> {
+    if layout == Layout::Single {
+        return Ok(analyzer
+            .tokens_batch(texts, threads)?
+            .into_iter()
+            .map(|tokens| Analyzed {
+                tokens,
+                fields: Vec::new(),
+            })
+            .collect());
+    }
+    let one = |text: &str| -> Result<Analyzed> {
+        let (tokens, fields) = layout.tokens(analyzer, text)?.into_merged();
+        Ok(Analyzed { tokens, fields })
+    };
+    let threads = threads.clamp(1, texts.len().max(1));
+    if threads == 1 {
+        return texts.iter().map(|t| one(t)).collect();
+    }
+    let chunk = texts.len().div_ceil(threads);
+    thread::scope(|scope| {
+        let handles: Vec<_> = texts
+            .chunks(chunk)
+            .map(|part| {
+                let one = &one;
+                scope.spawn(move || part.iter().map(|t| one(t)).collect::<Result<Vec<_>>>())
+            })
+            .collect();
+        let mut out = Vec::with_capacity(texts.len());
+        for handle in handles {
+            let part = handle
+                .join()
+                .map_err(|_| anyhow!("분석 스레드가 panic 했다"))??;
+            out.extend(part);
+        }
+        Ok(out)
+    })
+}
+
 /// 글 길이 열을 `budget` 바이트 배치로 나눈다. 배치는 예산이 찰 때까지 문서를 모으고, 적어도 한 문서를 담는다.
 fn batches(lens: impl Iterator<Item = usize>, budget: usize) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
@@ -932,15 +1319,20 @@ impl AsRef<[u8]> for Shared {
     }
 }
 
-/// 읽기 전용 색인. 열 때 체크섬과 구조(구역 경계·id 오프셋·Σ dl)를 확인한다.
+/// 읽기 전용 색인. 열 때 체크섬과 구조(구역 경계·id 오프셋·Σ dl, 판 2 면 필드 길이)를 확인한다.
 pub struct Index {
     data: Arc<Vec<u8>>,
     header: Header,
     fst: fst::Map<Shared>,
     postings: std::ops::Range<usize>,
     doc_lens: std::ops::Range<usize>,
+    /// 필드 길이 구역(판 1 이면 빈 범위)
+    field_lens: std::ops::Range<usize>,
     id_offsets: std::ops::Range<usize>,
     ids: std::ops::Range<usize>,
+    layout: Layout,
+    /// 필드마다(번호 순, 본문이 마지막) Σ len_f. 판 1 은 [총 토큰 수].
+    field_totals: Vec<u64>,
 }
 
 impl Index {
@@ -950,8 +1342,9 @@ impl Index {
         Self::from_bytes(bytes).with_context(|| format!("{} 를 열지 못했다", path.display()))
     }
 
-    /// 바이트에서 연다. 체크섬·헤더·구역 경계·id 오프셋·Σ dl 을 확인한다. 사전·포스팅은 보지 않는다
-    /// ([`Index::check_invariants`] 가 본다). 우발 손상은 거부하지만, 체크섬을 다시 맞춘 조작 파일은 막지 못한다.
+    /// 바이트에서 연다. 체크섬·헤더·구역 경계·id 오프셋·Σ dl 을 확인한다. 판 2 면 필드 길이 구역의 크기와 문서마다
+    /// Σ 본문 밖 len_f ≤ dl 도 본다. 사전·포스팅은 보지 않는다([`Index::check_invariants`] 가 본다). 우발 손상은
+    /// 거부하지만, 체크섬을 다시 맞춘 조작 파일은 막지 못한다.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         ensure!(
             bytes.len() >= HEADER_LEN && bytes[0..8] == MAGIC,
@@ -969,14 +1362,16 @@ impl Index {
             hex(&actual)
         );
         let header = Header::parse(&bytes)?;
+        let fields = header.num_fields();
+        let limit = max_docs(fields);
         ensure!(
-            header.docs < MAX_DOCS,
-            "문서 수 {} 가 한계를 넘는다",
+            header.docs < limit,
+            "문서 수 {} 가 한계({limit} 미만)를 넘는다",
             header.docs
         );
-        let mut at = HEADER_LEN as u64;
-        let mut ranges = Vec::with_capacity(SECTIONS);
-        for (offset, len) in header.sections {
+        let mut at = header.byte_len() as u64;
+        let mut ranges = Vec::with_capacity(SECTIONS + 1);
+        for (offset, len) in header.file_order() {
             ensure!(offset == at, "구역이 이어져 있지 않다");
             let end = offset.checked_add(len).context("구역 길이가 넘친다")?;
             ensure!(end <= bytes.len() as u64, "구역이 파일 밖으로 나간다");
@@ -984,10 +1379,19 @@ impl Index {
             at = end;
         }
         ensure!(at == bytes.len() as u64, "마지막 구역 뒤에 바이트가 남는다");
+        let field_lens = if header.fields.is_some() {
+            ranges.remove(3)
+        } else {
+            ranges[2].end..ranges[2].end
+        };
         let n = header.docs as usize;
         ensure!(
             ranges[2].len() == 4 * n,
             "문서 길이 구역의 크기가 N 과 다르다"
+        );
+        ensure!(
+            field_lens.len() == 4 * n * (fields - 1),
+            "필드 길이 구역의 크기가 (F − 1) × N 과 다르다"
         );
         ensure!(
             ranges[3].len() == 4 * (n + 1),
@@ -1006,24 +1410,45 @@ impl Index {
             fst.len(),
             header.terms
         );
-        let index = Self {
+        let layout = header
+            .fields
+            .as_ref()
+            .map_or(Layout::Single, |fields| fields.layout);
+        let mut index = Self {
             header,
             fst,
             postings: ranges[1].clone(),
             doc_lens: ranges[2].clone(),
+            field_lens,
             id_offsets: ranges[3].clone(),
             ids: ranges[4].clone(),
             data,
+            layout,
+            field_totals: Vec::new(),
         };
         let mut total = 0u64;
+        let mut totals = vec![0u64; fields];
         for doc in 0..index.header.docs {
-            total += u64::from(index.dl(doc));
+            let dl = index.dl(doc);
+            total += u64::from(dl);
+            let mut outside = 0u64;
+            for (f, sum) in totals.iter_mut().enumerate().take(fields - 1) {
+                let len = u64::from(index.raw_field_len(doc, f));
+                outside += len;
+                *sum += len;
+            }
+            ensure!(
+                outside <= u64::from(dl),
+                "문서 {doc}: 본문 밖 필드 길이의 합 {outside} 가 dl {dl} 을 넘는다"
+            );
         }
         ensure!(
             total == index.header.total_tokens,
             "Σ dl {total} 가 헤더의 총 토큰 수 {} 와 다르다",
             index.header.total_tokens
         );
+        totals[fields - 1] = total - totals[..fields - 1].iter().sum::<u64>();
+        index.field_totals = totals;
         let ids = &index.data[index.ids.clone()];
         let ids =
             std::str::from_utf8(ids).map_err(|e| anyhow!("id 구역이 UTF-8 이 아니다: {e}"))?;
@@ -1052,6 +1477,16 @@ impl Index {
         self.header.arm
     }
 
+    /// 필드 규칙. 판 1 이면 `single`.
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// 필드 수(판 1 은 1). 본문이 마지막 번호다.
+    pub fn num_fields(&self) -> usize {
+        self.field_totals.len()
+    }
+
     pub fn num_docs(&self) -> u32 {
         self.header.docs
     }
@@ -1073,6 +1508,24 @@ impl Index {
         }
     }
 
+    /// 필드 `field` 의 Σ len_f(번호 순, 본문이 마지막). 판 1 의 필드 0 은 총 토큰 수다.
+    pub fn field_total(&self, field: usize) -> Result<u64> {
+        self.field_totals
+            .get(field)
+            .copied()
+            .with_context(|| format!("필드 번호 {field} 가 필드 수 {} 밖이다", self.num_fields()))
+    }
+
+    /// 필드 `field` 의 평균 길이(Σ len_f / N). 문서가 없으면 0.
+    pub fn avg_field_len(&self, field: usize) -> Result<f64> {
+        let total = self.field_total(field)?;
+        Ok(if self.header.docs == 0 {
+            0.0
+        } else {
+            total as f64 / f64::from(self.header.docs)
+        })
+    }
+
     /// 파일 전체 바이트 수.
     pub fn size(&self) -> u64 {
         self.data.len() as u64
@@ -1084,11 +1537,45 @@ impl Index {
         Ok(self.dl(doc))
     }
 
+    /// 문서 `doc` 의 필드 `field` 길이(토큰 수). 본문(마지막 번호)은 dl − Σ 본문 밖 길이다.
+    pub fn field_len(&self, doc: u32, field: usize) -> Result<u32> {
+        ensure!(doc < self.header.docs, "docid {doc} 가 N 을 넘는다");
+        ensure!(
+            field < self.num_fields(),
+            "필드 번호 {field} 가 필드 수 {} 밖이다",
+            self.num_fields()
+        );
+        Ok(self.flen(doc, field))
+    }
+
     /// 범위를 확인하지 않는 [`Index::doc_len`]. 0..N 을 도는 crate 안 호출만 쓴다(`doc` ≥ N 이면 panic 할 수 있다).
     #[inline]
     pub(crate) fn dl(&self, doc: u32) -> u32 {
         debug_assert!(doc < self.header.docs);
         let at = self.doc_lens.start + 4 * doc as usize;
+        u32::from_le_bytes(self.data[at..at + 4].try_into().unwrap())
+    }
+
+    /// 범위를 확인하지 않는 [`Index::field_len`](crate 안 호출만). 열 때 Σ 본문 밖 ≤ dl 을 봤으므로 빼기가 넘치지 않는다.
+    #[inline]
+    pub(crate) fn flen(&self, doc: u32, field: usize) -> u32 {
+        let outside = self.num_fields() - 1;
+        if field < outside {
+            self.raw_field_len(doc, field)
+        } else {
+            let mut len = self.dl(doc);
+            for f in 0..outside {
+                len -= self.raw_field_len(doc, f);
+            }
+            len
+        }
+    }
+
+    /// 필드 길이 구역의 값(본문 밖 필드 `field` < F − 1).
+    #[inline]
+    fn raw_field_len(&self, doc: u32, field: usize) -> u32 {
+        let n = self.header.docs as usize;
+        let at = self.field_lens.start + 4 * (field * n + doc as usize);
         u32::from_le_bytes(self.data[at..at + 4].try_into().unwrap())
     }
 
@@ -1119,13 +1606,24 @@ impl Index {
         ensure!(pos < bytes.len(), "포스팅 오프셋 {offset} 이 구역 밖이다");
         let df = vbyte::decode(bytes, &mut pos)?;
         let block = vbyte::decode(bytes, &mut pos)? as usize;
+        let field_block = if self.header.fields.is_some() {
+            vbyte::decode(bytes, &mut pos)? as usize
+        } else {
+            0
+        };
         let docs_end = pos.checked_add(block).context("문서 블록 길이가 넘친다")?;
         ensure!(docs_end <= bytes.len(), "문서 블록이 구역 밖으로 나간다");
+        let fields_end = docs_end
+            .checked_add(field_block)
+            .context("필드 블록 길이가 넘친다")?;
+        ensure!(fields_end <= bytes.len(), "필드 블록이 구역 밖으로 나간다");
         ensure!(df >= 1 && df <= self.header.docs, "df {df} 가 1..=N 밖이다");
         Ok(TermPostings {
             df,
             docs: &bytes[pos..docs_end],
-            tail: &bytes[docs_end..],
+            fields: &bytes[docs_end..fields_end],
+            outside: (self.num_fields() - 1) as u8,
+            tail: &bytes[fields_end..],
         })
     }
 
@@ -1142,7 +1640,7 @@ impl Index {
         Ok(())
     }
 
-    /// 파일의 구역별 크기. 포스팅을 모두 훑어 머리·문서 블록·위치 블록을 나눈다.
+    /// 파일의 구역별 크기. 포스팅을 모두 훑어 머리·문서 블록·필드 블록·위치 블록을 나눈다.
     pub fn section_bytes(&self) -> Result<SectionBytes> {
         Ok(self.check_invariants()?.bytes)
     }
@@ -1152,15 +1650,29 @@ impl Index {
     /// - 포스팅: 1 ≤ df ≤ N, 문서 블록의 문서 수 = df, docid 엄격 증가·N 미만, tf ≥ 1.
     /// - 위치: 문서마다 tf 개, 엄격 증가. 위치 블록이 다음 항목 바로 앞에서 끝난다.
     /// - 길이: 문서마다 Σ tf = dl, Σ dl = 총 토큰 수.
+    /// - 판 2 의 필드(I-1·I-2): 필드 블록의 docid 는 문서 블록의 docid 의 부분집합이고 엄격 증가, mask ≠ 0(본문 밖
+    ///   필드 tf 가 하나 이상 ≥ 1), Σ 본문 밖 tf_f ≤ tf. 문서·필드마다 Σ_t tf_f = len_f(본문은 dl − Σ 라 Σ tf = dl 에서
+    ///   따라 나온다). 열 때 Σ 본문 밖 len_f ≤ dl 을 봤으므로 Σ_f len_f = dl 이다.
     pub fn check_invariants(&self) -> Result<InvariantReport> {
         let n = self.header.docs;
+        let outside = self.num_fields() - 1;
         let mut sum_tf = vec![0u64; n as usize];
+        let mut sum_field = vec![vec![0u64; n as usize]; outside];
         let mut report = InvariantReport::default();
+        let mut fields_report = FieldReport {
+            layout: self.layout.name(),
+            entries: 0,
+            postings: vec![0; outside],
+            tf_one: vec![0; outside],
+            lens: self.field_totals.clone(),
+        };
         let postings_len = self.postings.len() as u64;
         let mut expected_offset = 0u64;
         let mut heads = 0u64;
         let mut doc_blocks = 0u64;
+        let mut field_blocks = 0u64;
         let mut position_blocks = 0u64;
+        let mut docs_seen: Vec<(u32, u32)> = Vec::new();
         {
             use fst::Streamer;
             let bytes = &self.data[self.postings.clone()];
@@ -1179,6 +1691,7 @@ impl Index {
                 let mut positions = postings.positions();
                 let mut count = 0u32;
                 let mut previous: Option<u32> = None;
+                docs_seen.clear();
                 while let Some((doc, tf)) = docs.next_doc()? {
                     ensure!(doc < n, "단어 {term_text:?}: docid {doc} ≥ N {n}");
                     ensure!(
@@ -1195,14 +1708,44 @@ impl Index {
                     report.positions += u64::from(tf);
                     previous = Some(doc);
                     count += 1;
+                    if outside > 0 {
+                        docs_seen.push((doc, tf));
+                    }
                 }
                 ensure!(
                     count == postings.df,
                     "단어 {term_text:?}: 문서 블록의 문서 수 {count} 가 df {} 와 다르다",
                     postings.df
                 );
+                // 필드 블록: docid 가 문서 블록에 있고(부분집합), Σ 본문 밖 tf_f ≤ tf.
+                let mut reader = postings.fields();
+                let mut at = 0usize;
+                while let Some((doc, tfs)) = reader.next_entry()? {
+                    while at < docs_seen.len() && docs_seen[at].0 < doc {
+                        at += 1;
+                    }
+                    ensure!(
+                        at < docs_seen.len() && docs_seen[at].0 == doc,
+                        "단어 {term_text:?}: 필드 블록의 문서 {doc} 가 문서 블록에 없다"
+                    );
+                    let tf = docs_seen[at].1;
+                    at += 1;
+                    let tfs = &tfs[..outside];
+                    let sum: u64 = tfs.iter().map(|&t| u64::from(t)).sum();
+                    ensure!(
+                        sum <= u64::from(tf),
+                        "단어 {term_text:?}: 문서 {doc} 의 본문 밖 tf 합 {sum} 이 tf {tf} 를 넘는다"
+                    );
+                    for (f, &t) in tfs.iter().enumerate() {
+                        sum_field[f][doc as usize] += u64::from(t);
+                        fields_report.postings[f] += u64::from(t > 0);
+                        fields_report.tf_one[f] += u64::from(t == 1);
+                    }
+                    fields_report.entries += 1;
+                }
                 let position_len = positions.consumed();
-                let entry_len = head_len + postings.docs.len() + position_len;
+                let entry_len =
+                    head_len + postings.docs.len() + postings.fields.len() + position_len;
                 expected_offset = offset + entry_len as u64;
                 ensure!(
                     expected_offset <= postings_len,
@@ -1210,6 +1753,7 @@ impl Index {
                 );
                 heads += head_len as u64;
                 doc_blocks += postings.docs.len() as u64;
+                field_blocks += postings.fields.len() as u64;
                 position_blocks += position_len as u64;
                 report.terms += 1;
                 report.postings += u64::from(postings.df);
@@ -1231,6 +1775,14 @@ impl Index {
                 "문서 {doc}: Σ tf {tf} 가 dl {dl} 와 다르다"
             );
             total += tf;
+            for (f, sums) in sum_field.iter().enumerate() {
+                let len = self.raw_field_len(doc as u32, f);
+                ensure!(
+                    sums[doc] == u64::from(len),
+                    "문서 {doc}: 필드 {f} 의 Σ tf {} 가 필드 길이 {len} 와 다르다",
+                    sums[doc]
+                );
+            }
         }
         ensure!(
             total == self.header.total_tokens,
@@ -1238,18 +1790,22 @@ impl Index {
         );
         report.total_tokens = total;
         let [terms, postings, doc_lens, id_offsets, ids] = self.header.sections.map(|(_, len)| len);
+        let split = self.header.fields.is_some();
         report.bytes = SectionBytes {
-            header: HEADER_LEN as u64,
+            header: self.header.byte_len() as u64,
             terms_fst: terms,
             postings,
             postings_heads: heads,
             doc_blocks,
+            field_blocks: split.then_some(field_blocks),
             position_blocks,
             doc_lens,
+            field_lens: split.then_some(self.field_lens.len() as u64),
             id_offsets,
             ids,
             total: self.size(),
         };
+        report.fields = split.then_some(fields_report);
         Ok(report)
     }
 }
@@ -1262,6 +1818,23 @@ pub struct InvariantReport {
     pub positions: u64,
     pub total_tokens: u64,
     pub bytes: SectionBytes,
+    /// 판 2 의 필드 블록 집계. 판 1 이면 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<FieldReport>,
+}
+
+/// 판 2 색인의 필드 블록 집계([`InvariantReport::fields`]).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FieldReport {
+    pub layout: &'static str,
+    /// 필드 블록 항목 수((단어, 문서) 쌍 가운데 본문 밖 필드에 단어가 있는 것)
+    pub entries: u64,
+    /// 본문 밖 필드마다 tf_f ≥ 1 인 (단어, 문서) 쌍 수
+    pub postings: Vec<u64>,
+    /// 본문 밖 필드마다 tf_f = 1 인 (단어, 문서) 쌍 수
+    pub tf_one: Vec<u64>,
+    /// 필드마다(번호 순, 본문이 마지막) Σ len_f
+    pub lens: Vec<u64>,
 }
 
 /// 단어 하나의 포스팅.
@@ -1270,6 +1843,10 @@ pub struct TermPostings<'a> {
     /// 문서 빈도
     pub df: u32,
     docs: &'a [u8],
+    /// 필드 블록(판 1 이면 비었다)
+    fields: &'a [u8],
+    /// 본문 밖 필드 수(F − 1)
+    outside: u8,
     /// 위치 블록부터 포스팅 구역 끝까지(위치 블록은 다음 항목 앞에서 끝난다)
     tail: &'a [u8],
 }
@@ -1285,12 +1862,38 @@ impl<'a> TermPostings<'a> {
         }
     }
 
+    /// 필드 블록 읽개: 본문 밖 필드에 이 단어가 있는 문서마다 (docid, 본문 밖 필드별 tf). 판 1 이면 바로 끝난다.
+    pub fn fields(&self) -> FieldReader<'a> {
+        FieldReader::new(self.fields, self.outside as usize)
+    }
+
     /// 위치 블록 읽개. [`DocReader`] 와 같은 순서로 문서마다 tf 개를 읽는다.
     pub fn positions(&self) -> PositionReader<'a> {
         PositionReader {
             bytes: self.tail,
             pos: 0,
         }
+    }
+
+    /// 문서 블록 바이트.
+    pub fn doc_block(&self) -> &'a [u8] {
+        self.docs
+    }
+
+    /// 필드 블록 바이트(판 1 이면 비었다).
+    pub fn field_block(&self) -> &'a [u8] {
+        self.fields
+    }
+
+    /// 위치 블록 바이트. 문서 블록을 디코딩해 Σ tf 개의 값을 센다.
+    pub fn position_block(&self) -> Result<&'a [u8]> {
+        let mut docs = self.docs();
+        let mut sum = 0u32;
+        while let Some((_, tf)) = docs.next_doc()? {
+            sum = sum.checked_add(tf).context("tf 합이 넘친다")?;
+        }
+        let end = merge::skip_values(self.tail, 0, sum)?;
+        Ok(&self.tail[..end])
     }
 
     /// (docid, 위치들)을 모두 디코딩한다(느리다 — 검사·디버깅용).
@@ -1352,6 +1955,78 @@ impl DocReader<'_> {
     }
 }
 
+/// 본문 밖 필드별 tf(번호 0..F−1, 남는 칸은 0).
+pub type OutsideTfs = [u32; MAX_FIELDS - 1];
+
+/// 필드 블록 읽개(판 2, 부호화는 모듈 문서 "판 2").
+pub struct FieldReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    doc: u32,
+    first: bool,
+    /// 본문 밖 필드 수(F − 1)
+    outside: usize,
+}
+
+impl<'a> FieldReader<'a> {
+    pub(crate) fn new(bytes: &'a [u8], outside: usize) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            doc: 0,
+            first: true,
+            outside,
+        }
+    }
+
+    /// 다음 (docid, 본문 밖 필드별 tf). 블록이 끝나면 `None`. 본문 밖 필드 tf 가 모두 0 인 항목(mask 0)·따로 적힌
+    /// tf 가 규칙보다 작은 항목·간격 0 은 깨진 블록이라 오류다.
+    #[inline]
+    pub fn next_entry(&mut self) -> Result<Option<(u32, OutsideTfs)>> {
+        if self.pos >= self.bytes.len() {
+            return Ok(None);
+        }
+        ensure!(
+            (1..MAX_FIELDS).contains(&self.outside),
+            "필드가 하나인 색인에 필드 블록이 있다"
+        );
+        let code = vbyte::decode(self.bytes, &mut self.pos)?;
+        let mut tfs = [0u32; MAX_FIELDS - 1];
+        let gap = if self.outside == 1 {
+            tfs[0] = if code & 1 == 1 {
+                1
+            } else {
+                let tf = vbyte::decode(self.bytes, &mut self.pos)?;
+                ensure!(
+                    tf >= 2,
+                    "필드 블록에 따로 적힌 tf 가 {tf} 이다(2 이상이어야 한다)"
+                );
+                tf
+            };
+            code >> 1
+        } else {
+            let shift = self.outside as u32;
+            let mask = code & ((1 << shift) - 1);
+            ensure!(mask != 0, "필드 블록 항목의 mask 가 0 이다");
+            for (f, tf) in tfs.iter_mut().enumerate().take(self.outside) {
+                if mask & (1 << f) != 0 {
+                    *tf = vbyte::decode(self.bytes, &mut self.pos)?;
+                    ensure!(*tf >= 1, "필드 블록에 있다고 적힌 필드 {f} 의 tf 가 0 이다");
+                }
+            }
+            code >> shift
+        };
+        if self.first {
+            self.doc = gap;
+            self.first = false;
+        } else {
+            ensure!(gap >= 1, "필드 블록의 docid 간격이 0 이다");
+            self.doc = self.doc.checked_add(gap).context("docid 가 넘친다")?;
+        }
+        Ok(Some((self.doc, tfs)))
+    }
+}
+
 /// 위치 블록 읽개.
 pub struct PositionReader<'a> {
     bytes: &'a [u8],
@@ -1378,13 +2053,19 @@ impl PositionReader<'_> {
     }
 }
 
-/// 헤더만 읽는다(체크섬은 확인하지 않는다).
+/// 헤더만 읽는다(체크섬은 확인하지 않는다). 판 1·2 모두.
 pub fn read_header(path: &Path) -> Result<Header> {
     use std::io::Read;
-    let mut head = [0u8; HEADER_LEN];
+    let mut head = Vec::with_capacity(HEADER_LEN_FIELDS);
     File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
+        .and_then(|f| f.take(HEADER_LEN_FIELDS as u64).read_to_end(&mut head))
         .with_context(|| format!("{} 의 헤더를 읽지 못했다", path.display()))?;
+    ensure!(
+        head.len() >= HEADER_LEN,
+        "{} 의 헤더를 읽지 못했다(파일이 {} 바이트뿐이다)",
+        path.display(),
+        head.len()
+    );
     Header::parse(&head)
 }
 
@@ -1403,6 +2084,34 @@ pub fn ensure_header(header: &Header, arm: Arm, analysis: &[u8; 32]) -> Result<(
         hex(&header.analysis),
         hex(analysis)
     );
+    Ok(())
+}
+
+/// 헤더의 layout 과 layout fingerprint 를 기대값과 대조한다. `single` 은 판 1 색인을 기대한다.
+pub fn ensure_layout(header: &Header, layout: Layout) -> Result<()> {
+    match &header.fields {
+        None => ensure!(
+            layout == Layout::Single,
+            "색인이 판 {}(layout single)이다({} 를 기대했다)",
+            header.version,
+            layout.name()
+        ),
+        Some(fields) => {
+            ensure!(
+                fields.layout == layout,
+                "색인의 layout 이 {} 다({} 를 기대했다)",
+                fields.layout.name(),
+                layout.name()
+            );
+            let now = layout.fingerprint();
+            ensure!(
+                fields.fingerprint == now,
+                "색인의 layout fingerprint {} 가 지금 규칙 {} 와 다르다 — 색인을 다시 만들어라",
+                hex(&fields.fingerprint),
+                hex(&now)
+            );
+        }
+    }
     Ok(())
 }
 

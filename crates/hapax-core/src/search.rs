@@ -1,4 +1,4 @@
-//! TAAT BM25·BM25+ 검색: 질의 단어마다 포스팅 전체를 누적기에 더하고(전수, 가지치기 없음), 상위 k 개를 힙으로 고른다.
+//! TAAT BM25·BM25+·BM25F·BM25F+ 검색: 질의 단어마다 포스팅 전체를 누적기에 더하고(전수, 가지치기 없음), 상위 k 개를 힙으로 고른다.
 //!
 //! # 점수
 //!
@@ -7,7 +7,11 @@
 //! BM25+    score(d) = Σ_t  c_t · idf(t) · (q(t, d) + δ)         — δ ≥ 0, t 가 있는 문서에서만 더한다
 //! q(t, d)  = tf·(k1+1) / (tf + k1·(1 − b + b·dl/avgdl))
 //! idf(t)   = ln(1 + (N − df + 0.5) / (df + 0.5))          — 늘 양수(df ≤ N)
+//! BM25F    score(d) = Σ_t  c_t · idf(t) · (sat(x(t, d)) + δ)   — BM25F 는 δ = 0, 필드 색인(판 2)이 있어야 한다
+//! x(t, d)  = Σ_{f: tf_f > 0} w_f · tf_f / ((1 − b_f) + b_f · len_f / avglen_f),  sat(x) = x(k1+1)/(x + k1)
 //! ```
+//!
+//! BM25F 의 정의·연산 순서·매개변수 범위는 [`Bm25F`] 에 있다. BM25·BM25+ 는 판 2 색인에서도 필드 블록을 읽지 않는다.
 //!
 //! - dl 은 양자화하지 않은 정확한 토큰 수, avgdl = Σ dl / N 이다.
 //! - 채점 종류는 [`Scorer`] 로 고른다. BM25+(Lv·Zhai 2011)는 단어가 있는 문서마다 `c_t · idf · δ` 를 더해, 문서가
@@ -33,6 +37,7 @@ use std::collections::BinaryHeap;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
+use crate::fields::{Layout, MAX_FIELDS};
 use crate::index::Index;
 
 /// BM25 매개변수와 점수 계산. 엔진과 oracle 이 이 함수들을 같이 써서 연산 순서가 같다.
@@ -145,62 +150,270 @@ impl Bm25Plus {
     }
 }
 
+/// BM25F(필드별 정규화, 포화 한 번)와 BM25F+ 의 매개변수와 단어 몫.
+///
+/// ```text
+/// B_f(d)   = (1 − b_f) + b_f · len_f(d) / avglen_f
+/// x(t, d)  = Σ_{f : tf_f > 0} w_f · tf_f(t, d) / B_f(d)          — 필드 번호 오름차순
+/// 몫       = c_t · idf(t) · (x(k1+1) / (x + k1) + δ)              — BM25F 는 δ = 0
+/// ```
+///
+/// - idf 는 문서 단위 df 다([`Bm25::weight`] 그대로). avglen_f 는 빈 필드도 분모 N 에 넣은 평균이다.
+/// - 연산 순서: 문서마다 [`Bm25F::inv`] 로 `inv_f[d] = w_f / B_f(d)` 를 미리 계산하고, [`Bm25F::term_score`] 가
+///   `x` 를 필드 번호 오름차순으로 `tf_f as f64 * inv_f[d]` 를 더해(tf_f = 0 인 필드는 더하지 않는다) 만든 뒤
+///   `q = (x * (k1 + 1.0)) / (x + k1)`, 몫 = `weight * (q + δ)` 다. 엔진과 oracle 이 이 두 함수를 부른다.
+/// - tf_f = 0 인 필드를 곱하지 않고 건너뛰는 까닭: b_f = 1 이고 len_f = 0 이면 B_f = 0 이라 inv 가 inf 다(0 × inf).
+///   tf_f ≥ 1 이면 len_f ≥ 1 이라 B_f > 0 이다.
+/// - δ 는 포화 밖에 더한다(BM25+ 와 같은 자리). δ 를 주지 않으면 BM25F, 주면 BM25F+ 다(δ = 0 이면 비트가 BM25F 와
+///   같다: `q + 0.0 = q`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bm25F {
+    layout: Layout,
+    k1: f64,
+    b: [f64; MAX_FIELDS],
+    w: [f64; MAX_FIELDS],
+    delta: Option<f64>,
+}
+
+impl Bm25F {
+    /// 필드 가중치의 상한. [`Bm25::MAX_K1`] 과 같은 까닭이다: inv_f ≤ w_f · avglen_f / 1 ≤ w_f · 2^32 이고 tf_f < 2^32
+    /// 라 x ≤ F · 2^64 · 1e6 로 유한하다.
+    pub const MAX_WEIGHT: f64 = 1e6;
+    /// 필드 가중치의 하한. 몫이 0 으로 내려가지 않게 한다: x ≥ w_f / B_f ≥ w_f / 2^31(len_f / avglen_f ≤ N < 2^31)
+    /// 이고, 가장 작은 가중치(idf ≈ 2.3e-10)를 곱해도 f64 의 양수 범위 안에 넉넉히 있다. 0 은 받지 않는다 — 받으면
+    /// "포스팅에 있는 문서 = 몫이 양수인 문서"가 깨져 누적기의 처음 닿음 판정이 틀어진다.
+    pub const MIN_WEIGHT: f64 = 1e-6;
+
+    /// `b`·`w` 는 layout 의 필드 번호 순(본문이 마지막)으로 필드 수만큼 준다. 0 ≤ k1 ≤ [`Bm25::MAX_K1`],
+    /// 0 ≤ b_f ≤ 1, [`Bm25F::MIN_WEIGHT`] ≤ w_f ≤ [`Bm25F::MAX_WEIGHT`](유한)이어야 한다.
+    pub fn new(layout: Layout, k1: f64, b: &[f64], w: &[f64]) -> Result<Self> {
+        let fields = layout.fields().len();
+        ensure!(fields <= MAX_FIELDS, "필드가 {MAX_FIELDS} 개를 넘는다");
+        ensure!(
+            b.len() == fields && w.len() == fields,
+            "layout {} 은 필드가 {fields}개다 — b {}개, w {}개를 받았다",
+            layout.name(),
+            b.len(),
+            w.len()
+        );
+        // k1 의 범위는 BM25 와 같다.
+        Bm25::new(k1, 0.0)?;
+        let mut out = Self {
+            layout,
+            k1,
+            b: [0.0; MAX_FIELDS],
+            w: [0.0; MAX_FIELDS],
+            delta: None,
+        };
+        for (f, (&b_f, &w_f)) in b.iter().zip(w).enumerate() {
+            let name = layout.fields()[f].name();
+            ensure!(
+                b_f.is_finite() && (0.0..=1.0).contains(&b_f),
+                "필드 {name} 의 b {b_f} 는 0 이상 1 이하여야 한다"
+            );
+            ensure!(
+                w_f.is_finite() && (Self::MIN_WEIGHT..=Self::MAX_WEIGHT).contains(&w_f),
+                "필드 {name} 의 w {w_f} 는 {} 이상 {} 이하의 유한한 수여야 한다 — 0 이면 단어가 있어도 몫이 0 이 될 \
+                 수 있고, NaN·inf 면 점수가 유한하지 않다",
+                Self::MIN_WEIGHT,
+                Self::MAX_WEIGHT
+            );
+            // −0 은 +0 으로 둔다(run 이름에 `-0` 이 찍히지 않게).
+            out.b[f] = if b_f == 0.0 { 0.0 } else { b_f };
+            out.w[f] = w_f;
+        }
+        Ok(out)
+    }
+
+    /// BM25F+: 포화 밖에 δ 를 더한다. δ 의 범위는 [`Bm25Plus::new`] 와 같다(−0 은 +0).
+    pub fn with_delta(mut self, delta: f64) -> Result<Self> {
+        let plus = Bm25Plus::new(Bm25::new(self.k1, 0.0)?, delta)?;
+        self.delta = Some(plus.delta());
+        Ok(self)
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    pub fn k1(&self) -> f64 {
+        self.k1
+    }
+
+    /// 필드 번호 순 b_f.
+    pub fn b(&self) -> &[f64] {
+        &self.b[..self.layout.fields().len()]
+    }
+
+    /// 필드 번호 순 w_f.
+    pub fn w(&self) -> &[f64] {
+        &self.w[..self.layout.fields().len()]
+    }
+
+    /// BM25F+ 의 δ. BM25F 면 `None`.
+    pub fn delta(&self) -> Option<f64> {
+        self.delta
+    }
+
+    /// 필드 수.
+    pub fn num_fields(&self) -> usize {
+        self.layout.fields().len()
+    }
+
+    /// 필드 `f` 의 `inv_f(d) = w_f / ((1.0 − b_f) + b_f · (len_f(d) as f64 / avglen_f))`. len_f = 0 이면 쓰이지
+    /// 않는다(tf_f = 0 이라 더하지 않는다).
+    #[inline]
+    pub fn inv(&self, f: usize, len: u32, avglen: f64) -> f64 {
+        let b = self.b[f];
+        self.w[f] / ((1.0 - b) + b * (f64::from(len) / avglen))
+    }
+
+    /// 단어 하나의 몫. `tfs`·`inv` 는 필드 번호 순(본문이 마지막)이고 길이가 필드 수다. `weight` 는 [`Bm25::weight`].
+    /// tf 가 모두 0 이면 x = 0 이라 몫이 `weight · δ`(BM25F 는 NaN 이 될 수 있다) — 부르는 쪽은 단어가 있는 문서에만
+    /// 부른다.
+    #[inline]
+    pub fn term_score(&self, weight: f64, tfs: &[u32], inv: &[f64]) -> f64 {
+        let mut x = 0.0f64;
+        for (&tf, &inv) in tfs.iter().zip(inv) {
+            if tf > 0 {
+                x += f64::from(tf) * inv;
+            }
+        }
+        let q = (x * (self.k1 + 1.0)) / (x + self.k1);
+        weight * (q + self.delta.unwrap_or(0.0))
+    }
+}
+
 /// 채점 종류. 엔진([`Searcher`])과 oracle 이 이 값 하나를 받아 같은 함수를 부른다.
 ///
 /// 갈래마다 단어 몫이 다를 뿐, 가중치(`c_t · idf`, 문서 단위 df)·합산 순서·동점 규칙은 같다. 필드별 정규화를 쓰는
-/// 채점(BM25F·BM25F+)은 같은 자리의 새 갈래로 들어온다. 그래서 `#[non_exhaustive]` 다 — 이 crate 밖에서 갈래를
-/// match 하면 와일드카드 갈래가 있어야 한다.
+/// 채점(BM25F·BM25F+)은 [`Scorer::Bm25F`] 갈래다(δ 가 있으면 BM25F+). `#[non_exhaustive]` 다 — 이 crate 밖에서
+/// 갈래를 match 하면 와일드카드 갈래가 있어야 한다.
 ///
 /// [`Scorer::bm25`]·[`Scorer::norm`]·[`Scorer::term_score`] 는 **BM25 계열(단일 필드: BM25·BM25+) 전용**이다.
-/// BM25F 갈래는 문서 길이 하나와 tf 하나가 아니라 문서마다 필드별 정규화 값과 단어의 필드별 tf 를 받아
-/// pseudo-tf 를 만드는 다른 경로를 쓴다.
+/// BM25F 갈래에서 부르면 panic 한다. BM25F 는 문서마다 필드별 `inv_f` 와 단어의 필드별 tf 를 받는
+/// [`Bm25F::inv`]·[`Bm25F::term_score`] 경로를 쓴다.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Scorer {
     Bm25(Bm25),
     Bm25Plus(Bm25Plus),
+    Bm25F(Bm25F),
 }
 
 impl Scorer {
-    /// 사람이 읽는 이름(`bm25`, `bm25+`).
+    /// 사람이 읽는 이름(`bm25`, `bm25+`, `bm25f`, `bm25f+`).
     pub fn name(&self) -> &'static str {
         match self {
             Self::Bm25(_) => "bm25",
             Self::Bm25Plus(_) => "bm25+",
+            Self::Bm25F(params) if params.delta.is_some() => "bm25f+",
+            Self::Bm25F(_) => "bm25f",
         }
     }
 
     /// 길이 정규화에 쓰는 BM25 매개변수(k1, b). BM25 계열(단일 필드) 전용이다 — 필드마다 b 가 다른 BM25F 에는
-    /// 문서 하나에 b 하나가 없다.
+    /// 문서 하나에 b 하나가 없다. **BM25F 면 panic 한다.**
     pub fn bm25(&self) -> Bm25 {
         match self {
             Self::Bm25(params) => *params,
             Self::Bm25Plus(params) => params.bm25(),
+            Self::Bm25F(_) => panic!("Scorer::bm25 는 BM25 계열 전용이다(BM25F 는 Scorer::fields)"),
         }
     }
 
-    /// BM25+ 의 δ. BM25 면 `None`.
+    /// BM25F 갈래의 매개변수. BM25 계열이면 `None`.
+    pub fn fields(&self) -> Option<&Bm25F> {
+        match self {
+            Self::Bm25F(params) => Some(params),
+            _ => None,
+        }
+    }
+
+    /// BM25+·BM25F+ 의 δ. BM25·BM25F 면 `None`.
     pub fn delta(&self) -> Option<f64> {
         match self {
             Self::Bm25(_) => None,
             Self::Bm25Plus(params) => Some(params.delta()),
+            Self::Bm25F(params) => params.delta,
         }
     }
 
+    /// run 이름 조각. BM25 `k1_<k1>-b_<b>`, BM25+ 는 그 뒤에 `-delta_<δ>`. BM25F 는
+    /// `bm25f_<layout>-k1_<k1>-b_<b_0>_<b_1>…-w_<w_0>_<w_1>…`(필드 번호 순)이고 BM25F+ 면 `-delta_<δ>` 를 붙인다.
+    /// BM25·BM25+ 의 조각은 BM25F 가 생기기 전 이름과 같다.
+    pub fn label(&self) -> String {
+        let join = |values: &[f64]| {
+            values
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("_")
+        };
+        let mut name = match self {
+            Self::Bm25(Bm25 { k1, b }) => format!("k1_{k1}-b_{b}"),
+            Self::Bm25Plus(params) => {
+                let Bm25 { k1, b } = params.bm25();
+                format!("k1_{k1}-b_{b}")
+            }
+            Self::Bm25F(params) => format!(
+                "bm25f_{}-k1_{}-b_{}-w_{}",
+                params.layout.name(),
+                params.k1,
+                join(params.b()),
+                join(params.w())
+            ),
+        };
+        if let Some(delta) = self.delta() {
+            name.push_str(&format!("-delta_{delta}"));
+        }
+        name
+    }
+
+    /// 사람이 읽는 매개변수: `k1 0.9, b 0.4`(BM25), `k1 0.9, b 0.4, δ 1`(BM25+),
+    /// `bm25f first-line, k1 0.9, b [0.5, 0.4], w [2, 1]`(BM25F, BM25F+ 면 `, δ 1` 을 붙인다).
+    pub fn describe(&self) -> String {
+        let list = |values: &[f64]| {
+            let items: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+            format!("[{}]", items.join(", "))
+        };
+        let mut text = match self {
+            Self::Bm25F(params) => format!(
+                "bm25f {}, k1 {}, b {}, w {}",
+                params.layout.name(),
+                params.k1,
+                list(params.b()),
+                list(params.w())
+            ),
+            _ => {
+                let Bm25 { k1, b } = self.bm25();
+                format!("k1 {k1}, b {b}")
+            }
+        };
+        if let Some(delta) = self.delta() {
+            text.push_str(&format!(", δ {delta}"));
+        }
+        text
+    }
+
     /// 문서 길이 정규화. 두 갈래 모두 [`Bm25::norm`] 이다. BM25 계열(단일 필드) 전용이다 — BM25F 는 문서마다
-    /// 필드별 정규화 값을 따로 미리 계산하는 다른 경로를 쓴다.
+    /// 필드별 정규화 값을 따로 미리 계산하는 다른 경로를 쓴다. **BM25F 면 panic 한다.**
     #[inline]
     pub fn norm(&self, dl: u32, avgdl: f64) -> f64 {
         self.bm25().norm(dl, avgdl)
     }
 
     /// 단어가 있는 문서(tf ≥ 1)의 단어 몫. `weight` 는 [`Bm25::weight`]. BM25 계열(단일 필드) 전용이다 — BM25F 는
-    /// tf 하나와 norm 하나가 아니라 필드별 tf 와 필드별 정규화 값으로 몫을 내는 다른 경로를 쓴다.
+    /// tf 하나와 norm 하나가 아니라 필드별 tf 와 필드별 정규화 값으로 몫을 내는 다른 경로를 쓴다. **BM25F 면 panic
+    /// 한다.**
     #[inline]
     pub fn term_score(&self, weight: f64, tf: u32, norm: f64) -> f64 {
         match self {
             Self::Bm25(params) => params.term_score(weight, tf, norm),
             Self::Bm25Plus(params) => params.term_score(weight, tf, norm),
+            Self::Bm25F(_) => {
+                panic!("Scorer::term_score 는 BM25 계열 전용이다(BM25F 는 Bm25F::term_score)")
+            }
         }
     }
 }
@@ -214,6 +427,12 @@ impl From<Bm25> for Scorer {
 impl From<Bm25Plus> for Scorer {
     fn from(params: Bm25Plus) -> Self {
         Self::Bm25Plus(params)
+    }
+}
+
+impl From<Bm25F> for Scorer {
+    fn from(params: Bm25F) -> Self {
+        Self::Bm25F(params)
     }
 }
 
@@ -294,41 +513,86 @@ pub fn top_k(hits: impl IntoIterator<Item = Hit>, k: usize) -> Vec<Hit> {
     heap.into_sorted_vec().into_iter().map(|r| r.0).collect()
 }
 
-/// 검색기. 문서마다 길이 정규화 값을 미리 계산하고, 질의 사이에 누적기를 다시 쓴다(질의 하나씩 순서대로).
+/// 검색기. 문서마다 길이 정규화 값(BM25F 는 필드별 `inv_f`)을 미리 계산하고, 질의 사이에 누적기를 다시 쓴다(질의
+/// 하나씩 순서대로).
 pub struct Searcher<'i> {
     index: &'i Index,
     scorer: Scorer,
+    /// BM25 계열: 문서마다 norm. BM25F: 문서마다 필드 수만큼 `inv_f`(문서 d 의 필드 f 는 `d · F + f`).
     norms: Vec<f64>,
+    /// BM25F 의 필드 수(BM25 계열이면 0)
+    fields: usize,
     acc: Vec<f64>,
     touched: Vec<u32>,
 }
 
 impl<'i> Searcher<'i> {
-    /// `scorer` 는 [`Scorer`] 나 [`Bm25`]·[`Bm25Plus`] 다.
+    /// `scorer` 는 [`Scorer`] 나 [`Bm25`]·[`Bm25Plus`]·[`Bm25F`] 다. BM25F 의 layout 이 색인과 다르면 panic 한다
+    /// ([`Searcher::try_new`] 는 오류를 낸다).
     pub fn new(index: &'i Index, scorer: impl Into<Scorer>) -> Self {
-        Self::with_lengths(index, scorer, |dl| dl)
+        Self::try_new(index, scorer).expect("BM25F 의 layout 이 색인과 다르다")
+    }
+
+    /// [`Searcher::new`] 와 같되, BM25F 의 layout 이 색인의 layout 과 다르면 오류다.
+    pub fn try_new(index: &'i Index, scorer: impl Into<Scorer>) -> Result<Self> {
+        Self::try_with_lengths(index, scorer, |dl| dl)
     }
 
     /// 실험용: 채점에 쓰는 문서 길이를 `length(dl)` 로 바꾼다(avgdl 은 그대로 정확한 Σ dl / N). 예를 들어
     /// tantivy 의 1바이트 길이 양자화를 재현해 그 몫만 떼어 잰다. oracle 과 같은 점수는 [`Searcher::new`] 만 낸다.
+    /// BM25F 면 필드 길이마다 `length` 를 건다(avglen_f 는 그대로). layout 이 다르면 panic 한다.
     pub fn with_lengths(
         index: &'i Index,
         scorer: impl Into<Scorer>,
         length: impl Fn(u32) -> u32,
     ) -> Self {
+        Self::try_with_lengths(index, scorer, length).expect("BM25F 의 layout 이 색인과 다르다")
+    }
+
+    fn try_with_lengths(
+        index: &'i Index,
+        scorer: impl Into<Scorer>,
+        length: impl Fn(u32) -> u32,
+    ) -> Result<Self> {
         let scorer = scorer.into();
-        let avgdl = index.avgdl();
         let n = index.num_docs();
-        let norms = (0..n)
-            .map(|d| scorer.norm(length(index.dl(d)), avgdl))
-            .collect();
-        Self {
+        let (norms, fields) = match scorer.fields() {
+            None => {
+                let avgdl = index.avgdl();
+                let norms = (0..n)
+                    .map(|d| scorer.norm(length(index.dl(d)), avgdl))
+                    .collect();
+                (norms, 0)
+            }
+            Some(params) => {
+                ensure!(
+                    params.layout() == index.layout(),
+                    "BM25F 의 layout {} 이 색인의 layout {} 와 다르다",
+                    params.layout().name(),
+                    index.layout().name()
+                );
+                let fields = params.num_fields();
+                debug_assert_eq!(fields, index.num_fields());
+                let avglen: Vec<f64> = (0..fields)
+                    .map(|f| index.avg_field_len(f))
+                    .collect::<Result<_>>()?;
+                let mut norms = Vec::with_capacity(n as usize * fields);
+                for d in 0..n {
+                    for (f, &avg) in avglen.iter().enumerate() {
+                        norms.push(params.inv(f, length(index.flen(d, f)), avg));
+                    }
+                }
+                (norms, fields)
+            }
+        };
+        Ok(Self {
             index,
             scorer,
             norms,
+            fields,
             acc: vec![0.0; n as usize],
             touched: Vec::new(),
-        }
+        })
     }
 
     pub fn scorer(&self) -> Scorer {
@@ -361,8 +625,10 @@ impl<'i> Searcher<'i> {
     ///
     /// 몫이 양수인 까닭: 가중치 `c_t · idf` 는 c_t ≥ 1 이고 df ≤ N 이라 idf > 0 이다. 포스팅의 문서는 tf ≥ 1 이고
     /// norm 은 유한한 0 이상이라 `q = tf·(k1+1)/(tf + norm)` > 0 이다. BM25+ 는 여기에 δ ≥ 0 을 더하므로
-    /// `q + δ` > 0 이다. 그래서 한 번 닿은 문서의 누적값은 0 보다 크고, 0.0 인 칸은 아직 닿지 않은 문서다. 몫이 0 이나
-    /// 음수일 수 있는 채점(δ < 0, 필드 가중치 0)을 들이면 이 판정을 바꿔야 한다.
+    /// `q + δ` > 0 이다. BM25F 는 tf ≥ 1 인 필드가 하나 이상이고 그 필드는 len_f ≥ 1 이라 `inv_f` 가 유한한 양수
+    /// (w_f ≥ [`Bm25F::MIN_WEIGHT`])여서 x > 0, q > 0 이다. 그래서 한 번 닿은 문서의 누적값은 0 보다 크고, 0.0 인
+    /// 칸은 아직 닿지 않은 문서다. 몫이 0 이나 음수일 수 있는 채점(δ < 0, 필드 가중치 0)을 들이면 이 판정을 바꿔야
+    /// 한다.
     fn accumulate(&mut self, terms: &[String]) -> Result<()> {
         let n = self.index.num_docs();
         for query in group_terms(terms) {
@@ -371,16 +637,63 @@ impl<'i> Searcher<'i> {
             };
             let weight = Bm25::weight(query.count, n, postings.df);
             let mut docs = postings.docs();
-            while let Some((doc, tf)) = docs.next_doc()? {
-                let slot = self
-                    .acc
-                    .get_mut(doc as usize)
-                    .context("포스팅의 docid 가 N 을 넘는다")?;
-                let score = self.scorer.term_score(weight, tf, self.norms[doc as usize]);
-                if *slot == 0.0 {
-                    self.touched.push(doc);
+            match self.scorer {
+                Scorer::Bm25F(params) => {
+                    // 필드 블록(본문 밖 필드에 단어가 있는 문서만)을 문서 블록과 나란히 읽는다. BM25·BM25+ 는
+                    // 필드 블록을 읽지 않는다.
+                    let fields = self.fields;
+                    let body = fields - 1;
+                    let mut reader = postings.fields();
+                    let mut pending = reader.next_entry()?;
+                    while let Some((doc, tf)) = docs.next_doc()? {
+                        let mut tfs = [0u32; MAX_FIELDS];
+                        let mut rest = tf;
+                        if let Some((field_doc, outside)) = pending {
+                            ensure!(
+                                field_doc >= doc,
+                                "필드 블록의 문서 {field_doc} 가 문서 블록에 없다"
+                            );
+                            if field_doc == doc {
+                                for (slot, &t) in tfs[..body].iter_mut().zip(&outside[..body]) {
+                                    *slot = t;
+                                    rest = rest.checked_sub(t).with_context(|| {
+                                        format!("문서 {doc} 의 본문 밖 tf 합이 tf {tf} 를 넘는다")
+                                    })?;
+                                }
+                                pending = reader.next_entry()?;
+                            }
+                        }
+                        tfs[body] = rest;
+                        let at = doc as usize * fields;
+                        let inv = self
+                            .norms
+                            .get(at..at + fields)
+                            .context("포스팅의 docid 가 N 을 넘는다")?;
+                        let score = params.term_score(weight, &tfs[..fields], inv);
+                        let slot = &mut self.acc[doc as usize];
+                        if *slot == 0.0 {
+                            self.touched.push(doc);
+                        }
+                        *slot += score;
+                    }
+                    ensure!(
+                        pending.is_none(),
+                        "필드 블록의 문서가 문서 블록에 없다(블록 끝 뒤)"
+                    );
                 }
-                *slot += score;
+                _ => {
+                    while let Some((doc, tf)) = docs.next_doc()? {
+                        let slot = self
+                            .acc
+                            .get_mut(doc as usize)
+                            .context("포스팅의 docid 가 N 을 넘는다")?;
+                        let score = self.scorer.term_score(weight, tf, self.norms[doc as usize]);
+                        if *slot == 0.0 {
+                            self.touched.push(doc);
+                        }
+                        *slot += score;
+                    }
+                }
             }
         }
         Ok(())
