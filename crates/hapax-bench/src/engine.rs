@@ -32,6 +32,58 @@ const MIRACL_INPUT: (&str, &str) = (
     "2441b4f49608c89e8b66907ea769a52ee97b99cff6a785b4ba2ae68f2c55121b",
 );
 
+/// [`MIRACL_INPUT`] 의 A1(`--text no-title`, 본문만) 짝: ([`miracl::corpus_fingerprint_with`], 입력 열 sha256).
+const MIRACL_INPUT_NO_TITLE: (&str, &str) = (
+    "2dffbba924ae6deff9bbe7856a5f7dd12d6e79caa8db6ca3f19d828362b8e64b",
+    "6030d6a809954f81e9c0c142c8839db4a447a776e936d8f6d290ba4b8de4d36b",
+);
+
+/// 색인 글 규칙. `full` 은 지금 색인 글(노트 `파일 이름\n본문`, MIRACL `title\ntext`)이고, `no-title` 은 제목 줄을
+/// 뺀 글이다(설계안 3.1 의 A1). 노트는 [`hapax_core::corpus::file_text`](첫 줄이 파일 이름일 때만 뗀다), MIRACL 은
+/// `text` 만이다. `no-title` 은 layout `single`(판 1)에만 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Text {
+    #[default]
+    Full,
+    NoTitle,
+}
+
+impl Text {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::NoTitle => "no-title",
+        }
+    }
+
+    /// 색인 파일 이름·variant 에 붙이는 조각. `full` 은 빈 글이다(그 전 이름 그대로).
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Full => "",
+            Self::NoTitle => "-notitle",
+        }
+    }
+
+    /// `no-title` 은 layout `single` 에만 쓴다(제목 줄을 뺀 글에서 첫 줄을 title 로 나누면 뜻이 없다).
+    pub fn check_layout(self, layout: Layout) -> Result<()> {
+        ensure!(
+            self == Self::Full || layout == Layout::Single,
+            "--text {} 는 --layout single 에만 쓴다(A1 은 BM25 판 1 색인이다)",
+            self.name()
+        );
+        Ok(())
+    }
+}
+
+/// JSON 객체에 `text` 를 더한다(`full` 이면 그대로 둔다 — 그 전 출력과 같다).
+pub(crate) fn add_text(object: &mut Value, text: Text) {
+    if text != Text::Full
+        && let Some(map) = object.as_object_mut()
+    {
+        map.insert("text".to_owned(), json!(text.name()));
+    }
+}
+
 /// 한 번에 분석하는 문서 수(oracle).
 const BATCH: usize = 16_384;
 
@@ -39,6 +91,19 @@ const BATCH: usize = 16_384;
 /// 섞이지 않는다.
 pub fn index_path(data: &Path, arm: Arm, layout: Layout) -> PathBuf {
     data.join(index_file(arm, layout))
+}
+
+/// 색인 글 규칙까지 받는 [`index_path`]. `no-title` 은 `core-<arm>-notitle.idx` 다.
+pub fn index_path_with(data: &Path, arm: Arm, layout: Layout, text: Text) -> PathBuf {
+    data.join(index_file_with(arm, layout, text))
+}
+
+/// 색인 파일 이름([`index_path_with`]). `full` 은 [`index_file`] 그대로다.
+pub fn index_file_with(arm: Arm, layout: Layout, text: Text) -> String {
+    match text {
+        Text::Full => index_file(arm, layout),
+        Text::NoTitle => format!("core-{}{}.idx", arm.name(), text.tag()),
+    }
 }
 
 /// 색인 파일 이름([`index_path`]).
@@ -49,35 +114,53 @@ pub fn index_file(arm: Arm, layout: Layout) -> String {
     }
 }
 
-fn expected_input() -> Result<&'static str> {
-    let corpus = miracl::corpus_fingerprint()?;
+fn expected_input_with(text: Text) -> Result<&'static str> {
+    let pinned = match text {
+        Text::Full => MIRACL_INPUT,
+        Text::NoTitle => MIRACL_INPUT_NO_TITLE,
+    };
+    let corpus = miracl::corpus_fingerprint_with(text)?;
     ensure!(
-        corpus == MIRACL_INPUT.0,
-        "말뭉치 fingerprint {corpus} 가 고정값 {} 과 다르다 — core-index 를 다시 돌리고 MIRACL_INPUT 을 고쳐라",
-        MIRACL_INPUT.0
+        corpus == pinned.0,
+        "말뭉치 fingerprint({}) {corpus} 가 고정값 {} 과 다르다 — core-index 를 다시 돌리고 MIRACL_INPUT 을 고쳐라",
+        text.name(),
+        pinned.0
     );
-    Ok(MIRACL_INPUT.1)
+    Ok(pinned.1)
 }
 
 /// 색인이 지금 분석기·지금 layout 규칙·지금 말뭉치에서 나온 것인지 본다.
 pub(crate) fn check_index(index: &Index, analyzer: &Analyzer, layout: Layout) -> Result<()> {
+    check_index_with(index, analyzer, layout, Text::Full)
+}
+
+/// 색인 글 규칙까지 보는 [`check_index`]. A1 색인의 말뭉치 fingerprint 는 본문만의 입력 열이라 `full` 과 다르다.
+pub(crate) fn check_index_with(
+    index: &Index,
+    analyzer: &Analyzer,
+    layout: Layout,
+    text: Text,
+) -> Result<()> {
     index::ensure_header(index.header(), analyzer.arm(), &analyzer.fingerprint()?)?;
     index::ensure_layout(index.header(), layout)?;
     let corpus = hex(&index.header().corpus);
-    let expected = expected_input()?;
+    let expected = expected_input_with(text)?;
     ensure!(
         corpus == expected,
-        "색인의 말뭉치 fingerprint {corpus} 가 MIRACL 입력 열 {expected} 과 다르다 — core-index 를 다시 돌려라"
+        "색인의 말뭉치 fingerprint {corpus} 가 MIRACL 입력 열({}) {expected} 과 다르다 — core-index 를 다시 돌려라",
+        text.name()
     );
     Ok(())
 }
 
 /// `core-index`: 색인을 만들고, 다시 열어 불변조건을 확인한다. `layout` 이 `single` 이 아니면 판 2(필드 색인)다.
-/// `compare_single` 이면 같은 분석기의 판 1 색인과 문서 블록·위치 블록·문서 길이·id 를 견준다(I-3).
+/// `compare_single` 이면 같은 분석기의 판 1 색인과 문서 블록·위치 블록·문서 길이·id 를 견준다(I-3). `text` 가
+/// `no-title` 이면 본문만 색인한다(A1, `core-<arm>-notitle.idx`).
 pub fn core_index(
     data: &Path,
     arm: Arm,
     layout: Layout,
+    text: Text,
     threads: usize,
     compare_single: bool,
 ) -> Result<Value> {
@@ -85,9 +168,10 @@ pub fn core_index(
         !(compare_single && layout == Layout::Single),
         "--compare-single 은 판 2 필드 색인(--layout first-line·note)에만 쓴다 — single 은 판 1 이라 자기 자신과 견주게 된다"
     );
+    text.check_layout(layout)?;
     miracl::verify(data)?;
     let start = Instant::now();
-    let passages = miracl::read_corpus(data)?;
+    let passages = miracl::read_corpus_with(data, text)?;
     let load_secs = start.elapsed().as_secs_f64();
     eprintln!("말뭉치 {}개 적재 {load_secs:.1}s", passages.len());
     let analyzer = Analyzer::new(arm)?;
@@ -95,12 +179,12 @@ pub fn core_index(
         .iter()
         .map(|p| (p.docid.as_str(), p.text.as_str()))
         .collect();
-    let path = index_path(data, arm, layout);
+    let path = index_path_with(data, arm, layout, text);
     let mut builder = index::Builder::new(&analyzer, threads)?.with_layout(layout)?;
     builder.add(&docs)?;
     // 입력 열이 고정값과 다르면 쓰기 전에 멈춘다. 그래야 쓰던 색인이 남는다.
     let input = hex(&builder.corpus_fingerprint());
-    let expected = expected_input().with_context(|| {
+    let expected = expected_input_with(text).with_context(|| {
         format!(
             "이번 입력 열 sha256 은 {input} 이다. {} 는 건드리지 않았다",
             path.display()
@@ -133,6 +217,7 @@ pub fn core_index(
         "invariants": report,
         "check_secs": check_secs,
     });
+    add_text(&mut out, text);
     add_field_sizes(&mut out, &report);
     if compare_single {
         let single = Index::open(&index_path(data, arm, Layout::Single))?;
@@ -272,14 +357,23 @@ pub fn parse_list(text: &str) -> Result<Vec<f64>> {
 /// 엔진 run 의 조건 이름 `core-<팔>-<채점 이름 조각>`([`Scorer::label`]). BM25 는 `core-<팔>-k1_<k1>-b_<b>`, BM25+ 면
 /// `-delta_<δ>` 를 붙인다(δ 를 주지 않은 run 의 이름은 그 전과 같다). δ 는 [`Bm25Plus::new`] 가 정리한 값(−0 → 0)이다.
 /// BM25F 는 `core-<팔>-bm25f_<layout>-k1_<k1>-b_<b…>-w_<w…>[-delta_<δ>]` 다.
+#[cfg(test)]
 pub(crate) fn variant(arm: Arm, scorer: Scorer) -> String {
-    format!("core-{}-{}", arm.name(), scorer.label())
+    variant_with(arm, Text::Full, scorer)
+}
+
+/// 색인 글 규칙까지 넣은 [`variant`]: `no-title`(A1)은 `core-<팔>-notitle-<채점 이름 조각>` 이다. `full` 은 그 전
+/// 이름 그대로다.
+pub(crate) fn variant_with(arm: Arm, text: Text, scorer: Scorer) -> String {
+    format!("core-{}{}-{}", arm.name(), text.tag(), scorer.label())
 }
 
 pub struct SearchArgs {
     pub arm: Arm,
     /// 색인의 layout(`single` 이면 판 1 색인)
     pub layout: Layout,
+    /// 색인 글 규칙(`no-title` 이면 A1 색인 `core-<arm>-notitle.idx`)
+    pub text: Text,
     pub split: Split,
     pub k1: f64,
     /// BM25(+) 의 b. BM25F 면 `None`
@@ -314,12 +408,13 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
         !(args.tantivy_lengths && scorer.fields().is_some()),
         "--tantivy-lengths 는 BM25(+) 만 받는다"
     );
+    args.text.check_layout(args.layout)?;
     let analyzer = Analyzer::new(args.arm)?;
-    let path = index_path(data, args.arm, args.layout);
+    let path = index_path_with(data, args.arm, args.layout, args.text);
     let start = Instant::now();
     let index = Index::open(&path)?;
     let open_secs = start.elapsed().as_secs_f64();
-    check_index(&index, &analyzer, args.layout)?;
+    check_index_with(&index, &analyzer, args.layout, args.text)?;
     let mut searcher = if args.tantivy_lengths {
         Searcher::with_lengths(&index, scorer, tantivy_length)
     } else {
@@ -370,7 +465,7 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
 
     let variant = format!(
         "{}{}",
-        variant(args.arm, scorer),
+        variant_with(args.arm, args.text, scorer),
         if args.tantivy_lengths { "-tlen" } else { "" }
     );
     // 판 2 색인에서 낸 BM25(+) run 은 tag 가 판 1 run 과 같다(I-4 로 바이트를 견준다). 기본 파일 이름에만 색인의
@@ -415,6 +510,7 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
         "run_sha256": run_sha256,
     });
     add_layout(&mut stats, args.layout);
+    add_text(&mut stats, args.text);
     add_scorer(&mut stats, scorer);
     Ok(stats)
 }
@@ -864,6 +960,7 @@ mod tests {
         let args = SearchArgs {
             arm: Arm::M,
             layout: Layout::Single,
+            text: Text::Full,
             split: Split::Dev,
             k1: 0.9,
             b: Some(0.4),
@@ -961,12 +1058,13 @@ mod tests {
         // --compare-single 은 판 2 에만(리뷰 r1 LOW-6). 말뭉치를 읽기 전에 멈춘다.
         let error = format!(
             "{:#}",
-            core_index(&nowhere, Arm::M, Layout::Single, 1, true).unwrap_err()
+            core_index(&nowhere, Arm::M, Layout::Single, Text::Full, 1, true).unwrap_err()
         );
         assert!(error.contains("--compare-single"), "{error}");
         let error = format!(
             "{:#}",
-            crate::arms::notes_core_index(&nowhere, Arm::M, Layout::Single, 1, true).unwrap_err()
+            crate::arms::notes_core_index(&nowhere, Arm::M, Layout::Single, Text::Full, 1, true)
+                .unwrap_err()
         );
         assert!(error.contains("--compare-single"), "{error}");
     }
