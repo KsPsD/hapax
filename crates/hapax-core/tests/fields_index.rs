@@ -942,3 +942,129 @@ fn merge_requires_the_same_layout() {
         .unwrap();
     assert!(error.to_string().contains("먼저"), "{error}");
 }
+
+/// 포스팅 구역에서 `pattern` 을 하나만 찾아 그 안 `at` 번째 바이트를 `value` 로 바꾸고 체크섬을 다시 맞춘다.
+fn patch_postings(raw: &[u8], pattern: &[u8], at: usize, value: u8) -> Vec<u8> {
+    let index = open(raw.to_vec());
+    let (start, len) = index.header().sections[1];
+    let postings = &raw[start as usize..(start + len) as usize];
+    let found: Vec<usize> = postings
+        .windows(pattern.len())
+        .enumerate()
+        .filter(|(_, w)| *w == pattern)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(found.len(), 1, "항목 {pattern:?} 을 하나만 찾아야 한다");
+    let mut raw = raw.to_vec();
+    raw[start as usize + found[0] + at] = value;
+    rechecksum(&mut raw);
+    raw
+}
+
+/// 위조한 색인이 `check_invariants` 와 BM25F 검색(단어 "a"·"h") 둘 다에서 `needle` 을 담은 오류를 내는지 본다.
+fn assert_rejected(raw: Vec<u8>, layout: Layout, term: &str, needle: &str) {
+    let index = open(raw);
+    let error = format!("{:#}", index.check_invariants().unwrap_err());
+    assert!(error.contains(needle), "검사: {error}");
+    let f = layout.fields().len();
+    let scorer = bm25f(layout, 0.9, &vec![0.4; f], &vec![1.0; f], None);
+    let error = Searcher::new(&index, scorer)
+        .search(&[term.to_owned()], 10)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains(needle), "검색: {error:#}");
+}
+
+/// I-2 의 나머지 갈래(리뷰 r1 LOW-3): 필드 블록 docid ∉ 문서 블록, mask 0(F = 3), 둘째 항목 간격 0, F = 2 에서 따로
+/// 적힌 tf 1, Σ_t tf_f ≠ len_f(필드 길이만 바꾼 파일).
+#[test]
+fn forged_field_blocks_are_rejected() {
+    // docid ∉ 문서 블록. "a": d0 title tf 2, d2 본문 tf 1. 항목: df 2 · 3 · 2 · 문서 블록 [0, 2, 2 << 1 | 1] ·
+    // 필드 블록 [0, 2]. 필드 블록의 첫 간격을 1(d1, 문서 블록에 없다)로 바꾼다.
+    let docs = [("d0", "a a\nb"), ("d1", "c\nb"), ("d2", "c\na")];
+    let raw = build(ws(), Layout::FirstLine, &docs, 1);
+    let entry = [2u8, 3, 2, 0, 2, 5, 0, 2];
+    let bad = patch_postings(&raw, &entry, 6, 1 << 1);
+    assert_rejected(bad, Layout::FirstLine, "a", "문서 블록에 없다");
+    // F = 2 에서 따로 적힌 tf 1(tf 1 은 표지 비트로만 쓴다).
+    let bad = patch_postings(&raw, &entry, 7, 1);
+    assert_rejected(bad, Layout::FirstLine, "a", "따로 적힌 tf 가 1");
+
+    // 둘째 항목 간격 0. "a": d0·d1 title tf 1. 필드 블록 [0 << 1 | 1, 1 << 1 | 1] → 둘째를 0 << 1 | 1 로.
+    let docs = [("d0", "a\nx"), ("d1", "a\ny")];
+    let raw = build(ws(), Layout::FirstLine, &docs, 1);
+    let entry = [2u8, 2, 2, 1, 3, 1, 3];
+    let bad = patch_postings(&raw, &entry, 6, 1);
+    assert_rejected(bad, Layout::FirstLine, "a", "간격이 0");
+
+    // mask 0(F = 3). "h": d0 heading tf 2. 항목: df 1 · 2 · 2 · 문서 블록 [0, 2] · 필드 블록 [0b10, 2].
+    let docs = [("d0", "x\n## h h")];
+    let raw = build(ws(), Layout::Note, &docs, 1);
+    let entry = [1u8, 2, 2, 0, 2, 0b10, 2];
+    let bad = patch_postings(&raw, &entry, 5, 0);
+    assert_rejected(bad, Layout::Note, "h", "mask 가 0");
+
+    // Σ_t tf_f ≠ len_f: d0 의 title 길이 2 를 1 로(Σ 본문 밖 ≤ dl 이라 열린다).
+    let docs = [("d0", "a b\nc"), ("d1", "d\ne")];
+    let raw = build(ws(), Layout::FirstLine, &docs, 1);
+    let (start, _) = open(raw.clone()).header().fields.as_ref().unwrap().lens;
+    let index = open(forged(&raw, start as usize, &1u32.to_le_bytes()));
+    let error = format!("{:#}", index.check_invariants().unwrap_err());
+    assert!(error.contains("필드 0 의 Σ tf 2 가 필드 길이 1"), "{error}");
+}
+
+/// 리뷰 r1 LOW-1: 필드 길이를 0 으로 위조하면(그 필드에 tf ≥ 1, b_f = 1) B_f = 0 → inv = inf → 몫이 NaN 이다. BM25F
+/// 검색은 NaN 을 1위로 내지 않고 오류를 낸다. BM25 는 필드 길이를 읽지 않아 그대로 돈다.
+#[test]
+fn bm25f_rejects_non_finite_scores() {
+    let docs = [("d0", "a\nb"), ("d1", "c\nd"), ("d2", "a\nc")];
+    let raw = build(ws(), Layout::FirstLine, &docs, 1);
+    let (start, _) = open(raw.clone()).header().fields.as_ref().unwrap().lens;
+    let index = open(forged(&raw, start as usize, &0u32.to_le_bytes()));
+    assert!(index.check_invariants().is_err());
+    let terms = ws().terms("a").unwrap();
+    let scorer = bm25f(Layout::FirstLine, 0.9, &[1.0, 0.4], &[1.0, 1.0], None);
+    let error = Searcher::new(&index, scorer)
+        .search(&terms, 10)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("유한하지 않다"), "{error:#}");
+    let hits = Searcher::new(&index, Bm25::new(0.9, 0.4).unwrap())
+        .search(&terms, 10)
+        .unwrap();
+    assert!(hits.iter().all(|h| h.score.is_finite()));
+}
+
+/// 리뷰 r1 LOW-4: 극단 θ 의 I-8. 가장 작은 몫(w_f 하한, b_f 1, len_f / avglen_f ≈ 2^31, k1 상한, df = N)도 0 보다
+/// 크고, 가장 큰 몫(w 상한, tf u32::MAX 둘, δ 상한, 가장 큰 가중치)도 유한하다.
+#[test]
+fn extreme_theta_scores_stay_positive_and_finite() {
+    let n = (1u32 << 31) - 1;
+    let avglen = f64::from(u32::MAX) / f64::from(n);
+    // 하한: 처음 닿음 판정(몫 > 0)이 지켜진다.
+    let low = Bm25F::new(
+        Layout::FirstLine,
+        Bm25::MAX_K1,
+        &[1.0, 1.0],
+        &[Bm25F::MIN_WEIGHT, Bm25F::MIN_WEIGHT],
+    )
+    .unwrap();
+    let inv = [low.inv(0, u32::MAX, avglen), low.inv(1, u32::MAX, avglen)];
+    let weight = Bm25::weight(1, n, n);
+    for tfs in [[1, 0], [0, 1], [1, 1]] {
+        let score = low.term_score(weight, &tfs, &inv);
+        assert!(score > 0.0 && score.is_finite(), "{tfs:?}: {score}");
+    }
+    // 상한: 유한하다.
+    let high = Bm25F::new(
+        Layout::FirstLine,
+        Bm25::MAX_K1,
+        &[0.0, 0.0],
+        &[Bm25F::MAX_WEIGHT, Bm25F::MAX_WEIGHT],
+    )
+    .unwrap()
+    .with_delta(Bm25Plus::MAX_DELTA)
+    .unwrap();
+    let inv = [high.inv(0, 1, avglen), high.inv(1, 1, avglen)];
+    let weight = Bm25::weight(u32::MAX, n, 1);
+    let score = high.term_score(weight, &[u32::MAX, u32::MAX], &inv);
+    assert!(score.is_finite() && score > 0.0, "{score}");
+}

@@ -49,7 +49,11 @@ pub fn encoded_len(value: u32) -> usize {
 }
 
 /// `bytes[*pos..]` 에서 값 하나를 읽고 `*pos` 를 그 뒤로 옮긴다. 오류면 `*pos` 는 정해지지 않는다.
-#[inline]
+///
+/// `inline(always)`: 채점 루프([`crate::index::DocReader::next_doc`])의 가장 뜨거운 함수다. 부르는 곳(필드 블록 읽개
+/// 등)이 늘자 `#[inline]` 힌트만으로는 컴파일러가 채점 루프 안에 펴 넣지 않아, 판 1 BM25 질의가 약 10% 느려졌다
+/// (MIRACL dev, M-mixed p50 13.8 → 15.0 ms). 힌트를 강제로 바꾸면 12.7 ms 다.
+#[inline(always)]
 pub fn decode(bytes: &[u8], pos: &mut usize) -> Result<u32, Error> {
     let mut value = 0u32;
     let mut shift = 0u32;

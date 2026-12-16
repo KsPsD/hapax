@@ -290,9 +290,8 @@ impl Bm25F {
 /// 채점(BM25F·BM25F+)은 [`Scorer::Bm25F`] 갈래다(δ 가 있으면 BM25F+). `#[non_exhaustive]` 다 — 이 crate 밖에서
 /// 갈래를 match 하면 와일드카드 갈래가 있어야 한다.
 ///
-/// [`Scorer::bm25`]·[`Scorer::norm`]·[`Scorer::term_score`] 는 **BM25 계열(단일 필드: BM25·BM25+) 전용**이다.
-/// BM25F 갈래에서 부르면 panic 한다. BM25F 는 문서마다 필드별 `inv_f` 와 단어의 필드별 tf 를 받는
-/// [`Bm25F::inv`]·[`Bm25F::term_score`] 경로를 쓴다.
+/// [`Scorer::bm25`] 는 BM25 계열(단일 필드: BM25·BM25+)에서만 `Some` 이다. BM25F 는 문서마다 필드별 `inv_f` 와
+/// 단어의 필드별 tf 를 받는 [`Bm25F::inv`]·[`Bm25F::term_score`] 경로를 쓴다.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Scorer {
@@ -312,13 +311,13 @@ impl Scorer {
         }
     }
 
-    /// 길이 정규화에 쓰는 BM25 매개변수(k1, b). BM25 계열(단일 필드) 전용이다 — 필드마다 b 가 다른 BM25F 에는
-    /// 문서 하나에 b 하나가 없다. **BM25F 면 panic 한다.**
-    pub fn bm25(&self) -> Bm25 {
+    /// 길이 정규화에 쓰는 BM25 매개변수(k1, b). BM25 계열(단일 필드)만 `Some` 이다 — 필드마다 b 가 다른 BM25F 에는
+    /// 문서 하나에 b 하나가 없어 `None` 이다(그쪽은 [`Scorer::fields`]).
+    pub fn bm25(&self) -> Option<Bm25> {
         match self {
-            Self::Bm25(params) => *params,
-            Self::Bm25Plus(params) => params.bm25(),
-            Self::Bm25F(_) => panic!("Scorer::bm25 는 BM25 계열 전용이다(BM25F 는 Scorer::fields)"),
+            Self::Bm25(params) => Some(*params),
+            Self::Bm25Plus(params) => Some(params.bm25()),
+            Self::Bm25F(_) => None,
         }
     }
 
@@ -385,8 +384,9 @@ impl Scorer {
                 list(params.b()),
                 list(params.w())
             ),
-            _ => {
-                let Bm25 { k1, b } = self.bm25();
+            Self::Bm25(Bm25 { k1, b }) => format!("k1 {k1}, b {b}"),
+            Self::Bm25Plus(params) => {
+                let Bm25 { k1, b } = params.bm25();
                 format!("k1 {k1}, b {b}")
             }
         };
@@ -396,18 +396,22 @@ impl Scorer {
         text
     }
 
-    /// 문서 길이 정규화. 두 갈래 모두 [`Bm25::norm`] 이다. BM25 계열(단일 필드) 전용이다 — BM25F 는 문서마다
-    /// 필드별 정규화 값을 따로 미리 계산하는 다른 경로를 쓴다. **BM25F 면 panic 한다.**
+    /// 문서 길이 정규화. 두 갈래 모두 [`Bm25::norm`] 이다. BM25 계열(단일 필드) 전용이라 crate 안에서만 쓴다 —
+    /// BM25F 는 문서마다 필드별 정규화 값을 따로 미리 계산하는 다른 경로를 쓴다. crate 안의 호출은 모두 BM25F 를
+    /// 먼저 가른다(BM25F 로 부르면 panic 한다). 바깥에서는 [`Bm25::norm`] 을 쓴다.
     #[inline]
-    pub fn norm(&self, dl: u32, avgdl: f64) -> f64 {
-        self.bm25().norm(dl, avgdl)
+    pub(crate) fn norm(&self, dl: u32, avgdl: f64) -> f64 {
+        self.bm25()
+            .expect("Scorer::norm 은 BM25 계열 전용이다")
+            .norm(dl, avgdl)
     }
 
-    /// 단어가 있는 문서(tf ≥ 1)의 단어 몫. `weight` 는 [`Bm25::weight`]. BM25 계열(단일 필드) 전용이다 — BM25F 는
-    /// tf 하나와 norm 하나가 아니라 필드별 tf 와 필드별 정규화 값으로 몫을 내는 다른 경로를 쓴다. **BM25F 면 panic
-    /// 한다.**
+    /// 단어가 있는 문서(tf ≥ 1)의 단어 몫. `weight` 는 [`Bm25::weight`]. BM25 계열(단일 필드) 전용이라 crate 안에서만
+    /// 쓴다 — BM25F 는 필드별 tf 와 필드별 정규화 값으로 몫을 내는 다른 경로([`Bm25F::term_score`])를 쓴다. crate
+    /// 안의 호출은 모두 BM25F 를 먼저 가른다(BM25F 로 부르면 panic 한다). 바깥에서는 [`Bm25::term_score`]·
+    /// [`Bm25Plus::term_score`] 를 쓴다.
     #[inline]
-    pub fn term_score(&self, weight: f64, tf: u32, norm: f64) -> f64 {
+    pub(crate) fn term_score(&self, weight: f64, tf: u32, norm: f64) -> f64 {
         match self {
             Self::Bm25(params) => params.term_score(weight, tf, norm),
             Self::Bm25Plus(params) => params.term_score(weight, tf, norm),
@@ -549,7 +553,8 @@ impl<'i> Searcher<'i> {
         Self::try_with_lengths(index, scorer, length).expect("BM25F 의 layout 이 색인과 다르다")
     }
 
-    fn try_with_lengths(
+    /// [`Searcher::with_lengths`] 와 같되, BM25F 의 layout 이 색인의 layout 과 다르면 오류다.
+    pub fn try_with_lengths(
         index: &'i Index,
         scorer: impl Into<Scorer>,
         length: impl Fn(u32) -> u32,
@@ -670,6 +675,13 @@ impl<'i> Searcher<'i> {
                             .get(at..at + fields)
                             .context("포스팅의 docid 가 N 을 넘는다")?;
                         let score = params.term_score(weight, &tfs[..fields], inv);
+                        // 정상 색인에서는 늘 유한한 양수다. 체크섬을 다시 맞춘 위조 파일(필드 길이 0 인데 그 필드에 tf
+                        // ≥ 1, b_f = 1)이면 B_f = 0 → inv = inf → x = inf → q = NaN 이 된다. NaN 은 `total_cmp` 로
+                        // 맨 위에 오므로 조용히 1위가 되지 않게 오류로 바꾼다(BM25·BM25+ 경로에는 이 검사가 없다).
+                        ensure!(
+                            score.is_finite(),
+                            "문서 {doc} 의 BM25F 몫이 유한하지 않다({score}) — 색인의 필드 길이가 깨졌다"
+                        );
                         let slot = &mut self.acc[doc as usize];
                         if *slot == 0.0 {
                             self.touched.push(doc);
@@ -803,8 +815,11 @@ mod tests {
         let bm25 = Bm25::new(1.2, 0.75).unwrap();
         let plus = Bm25Plus::new(bm25, 1.0).unwrap();
         let (a, b) = (Scorer::from(bm25), Scorer::from(plus));
-        assert_eq!((a.name(), a.bm25(), a.delta()), ("bm25", bm25, None));
-        assert_eq!((b.name(), b.bm25(), b.delta()), ("bm25+", bm25, Some(1.0)));
+        assert_eq!((a.name(), a.bm25(), a.delta()), ("bm25", Some(bm25), None));
+        assert_eq!(
+            (b.name(), b.bm25(), b.delta()),
+            ("bm25+", Some(bm25), Some(1.0))
+        );
         let norm = a.norm(7, 4.0);
         assert_eq!(norm.to_bits(), bm25.norm(7, 4.0).to_bits());
         assert_eq!(norm.to_bits(), b.norm(7, 4.0).to_bits());

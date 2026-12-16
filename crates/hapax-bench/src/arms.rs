@@ -412,6 +412,10 @@ pub fn notes_core_index(
     threads: usize,
     compare_single: bool,
 ) -> Result<Value> {
+    ensure!(
+        !(compare_single && layout == Layout::Single),
+        "--compare-single 은 판 2 필드 색인(--layout first-line·note)에만 쓴다 — single 은 판 1 이라 자기 자신과 견주게 된다"
+    );
     let snapshot = notes::read_snapshot(base)?;
     let analyzer = Analyzer::new(arm)?;
     let docs: Vec<(&str, &str)> = snapshot

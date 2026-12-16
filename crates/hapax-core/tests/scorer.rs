@@ -34,6 +34,20 @@ fn plus(k1: f64, b: f64, delta: f64) -> Scorer {
         .into()
 }
 
+/// BM25 계열 채점의 단어 몫(`Scorer::term_score` 는 crate 밖에 없다 — 갈래의 함수를 부른다).
+fn term_score(scorer: Scorer, weight: f64, tf: u32, norm: f64) -> f64 {
+    match scorer {
+        Scorer::Bm25(params) => params.term_score(weight, tf, norm),
+        Scorer::Bm25Plus(params) => params.term_score(weight, tf, norm),
+        _ => unreachable!("BM25 계열만"),
+    }
+}
+
+/// BM25 계열 채점의 길이 정규화.
+fn norm(scorer: Scorer, dl: u32, avgdl: f64) -> f64 {
+    scorer.bm25().expect("BM25 계열만").norm(dl, avgdl)
+}
+
 fn bits(hits: &[Hit]) -> Vec<(u32, u64)> {
     hits.iter().map(|h| (h.doc, h.score.to_bits())).collect()
 }
@@ -322,10 +336,10 @@ fn zero_k1_reaches_the_bound_exactly() {
         let scorer = plus(0.0, 0.75, delta);
         let weight = Bm25::weight(2, 100, 7);
         for (tf, dl) in [(1, 1), (3, 50), (40, 40)] {
-            let norm = scorer.norm(dl, 9.5);
+            let norm = norm(scorer, dl, 9.5);
             assert_eq!(norm, 0.0);
             let bound = weight * ((0.0 + 1.0) + delta);
-            assert_eq!(scorer.term_score(weight, tf, norm), bound);
+            assert_eq!(term_score(scorer, weight, tf, norm), bound);
         }
     }
 }
@@ -357,12 +371,12 @@ proptest! {
         let bound = weight * ((k1 + 1.0) + delta.unwrap_or(0.0));
         // 단어가 tf 번 있는 문서는 dl ≥ tf 다. 아래에서 tf + 1 도 보므로 dl ≥ tf + 1 로 둔다.
         let dl = tf + 1 + extra;
-        let norm = scorer.norm(dl, avgdl);
-        let score = scorer.term_score(weight, tf, norm);
+        let norm = norm(scorer, dl, avgdl);
+        let score = term_score(scorer, weight, tf, norm);
         prop_assert!(score > 0.0 && score.is_finite(), "{score}");
         prop_assert!(score < bound, "{score} !< {bound}");
         // 같은 문서(같은 dl·norm)에서 tf 만 늘린다.
-        let more = scorer.term_score(weight, tf + 1, norm);
+        let more = term_score(scorer, weight, tf + 1, norm);
         prop_assert!(more >= score, "tf {tf} → {}: {score} → {more}", tf + 1);
         // δ 는 BM25 몫 위에 있다: BM25+ ≥ BM25, 그 차는 c_t·idf·δ 에 가깝다.
         let base = bm25.term_score(weight, tf, norm);

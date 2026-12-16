@@ -81,6 +81,10 @@ pub fn core_index(
     threads: usize,
     compare_single: bool,
 ) -> Result<Value> {
+    ensure!(
+        !(compare_single && layout == Layout::Single),
+        "--compare-single 은 판 2 필드 색인(--layout first-line·note)에만 쓴다 — single 은 판 1 이라 자기 자신과 견주게 된다"
+    );
     miracl::verify(data)?;
     let start = Instant::now();
     let passages = miracl::read_corpus(data)?;
@@ -589,12 +593,10 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
             hits += engine.len();
             full += usize::from(engine.len() == args.k);
         }
-        let mut check = match scorer.fields() {
-            None => {
-                let Bm25 { k1, b } = scorer.bm25();
-                json!({ "k1": k1, "b": b })
-            }
-            Some(params) => json!({ "k1": params.k1() }),
+        let mut check = match (scorer.bm25(), scorer.fields()) {
+            (Some(Bm25 { k1, b }), _) => json!({ "k1": k1, "b": b }),
+            (None, Some(params)) => json!({ "k1": params.k1() }),
+            (None, None) => bail!("모르는 채점 {}", scorer.name()),
         };
         let extra = json!({
             "queries": queries.len(),
@@ -956,6 +958,17 @@ mod tests {
         };
         let error = format!("{:#}", core_oracle_check(&nowhere, &args).unwrap_err());
         assert!(error.contains("title 의 w 0"), "{error}");
+        // --compare-single 은 판 2 에만(리뷰 r1 LOW-6). 말뭉치를 읽기 전에 멈춘다.
+        let error = format!(
+            "{:#}",
+            core_index(&nowhere, Arm::M, Layout::Single, 1, true).unwrap_err()
+        );
+        assert!(error.contains("--compare-single"), "{error}");
+        let error = format!(
+            "{:#}",
+            crate::arms::notes_core_index(&nowhere, Arm::M, Layout::Single, 1, true).unwrap_err()
+        );
+        assert!(error.contains("--compare-single"), "{error}");
     }
 
     #[test]

@@ -152,9 +152,9 @@ id 오프셋·id 판 1 과 같다
 - 바이트는 `tests/fields_index.rs` 의 `field_index_bytes_are_pinned`(고정 말뭉치 × layout 둘 × 분석기 둘)가 고정한다. 부호화를 바꾸면 `FORMAT_VERSION_FIELDS` 를 올린다.
 
 - G·M-mixed 는 arm 번호만 더했고 형식 판은 그대로다. 그 전 바이너리는 번호를 몰라 이 색인을 열지 않는다(`Arm::from_code` 가 거부한다). ws·M 색인 바이트는 바뀌지 않았다.
-- 채점은 문서 블록만 읽는다. 위치 블록은 문서 블록 길이로 건너뛴다.
+- BM25·BM25+ 는 문서 블록만 읽고, BM25F 는 문서 블록과 필드 블록(판 2)을 읽는다. 위치 블록은 블록 길이로 건너뛴다.
 - 열 때(`Index::open`) 확인하는 것은 체크섬·헤더, 구역 경계, 문서 길이·id 오프셋 구역의 크기, id 오프셋, Σ dl 이다. 사전(fst)과 포스팅은 열 때 보지 않는다. `Index::check_invariants` 가 전체를 디코딩해 docid 엄격 증가, tf ≥ 1, 위치 엄격 증가, Σ tf = dl, df ≤ N, 항목들이 포스팅 구역을 빈틈없이 덮는지 본다(MIRACL 에서 1.5–2.7 s).
-- **신뢰 범위**: 체크섬은 우발 손상(잘린 쓰기, 디스크 오류)을 잡는 용도다. 인증이 아니라서, 바이트를 바꾸고 체크섬을 다시 계산한 파일은 열린다. **남이 준 색인 파일은 신뢰하지 않는다.** 그런 파일은 검색 중에 fst 안에서 panic 할 수 있다(fst 0.4 `Fst::new` 는 구조를 다 검증하지 않는다). 포스팅이 깨졌으면 검색이 오류를 내거나 틀린 결과를 낸다.
+- **신뢰 범위**: 체크섬은 우발 손상(잘린 쓰기, 디스크 오류)을 잡는 용도다. 인증이 아니라서, 바이트를 바꾸고 체크섬을 다시 계산한 파일은 열린다. **남이 준 색인 파일은 신뢰하지 않는다.** 그런 파일은 검색 중에 fst 안에서 panic 할 수 있다(fst 0.4 `Fst::new` 는 구조를 다 검증하지 않는다). 포스팅이 깨졌으면 검색이 오류를 내거나 틀린 결과를 낸다. 판 2 의 필드 길이를 바꾼 파일은 BM25F 몫이 유한하지 않을 수 있는데(필드 길이 0 인데 그 필드에 단어가 있고 b_f = 1 이면 NaN), BM25F 검색은 그런 몫을 오류로 바꾼다. `check_invariants` 는 이 위조를 Σ_t tf_f ≠ len_f 로 잡는다.
 
 ## 점수
 
@@ -165,7 +165,7 @@ q(t, d) = tf(k1+1) / (tf + k1(1 − b + b·dl/avgdl))
 idf(t)  = ln(1 + (N − df + 0.5)/(df + 0.5))
 ```
 
-채점 종류는 `Scorer` 로 고른다. `Searcher::new`·`Oracle::search` 는 `Scorer` 나 `Bm25`·`Bm25Plus` 를 받는다.
+채점 종류는 `Scorer` 로 고른다. `Searcher::new`·`Oracle::search` 는 `Scorer` 나 `Bm25`·`Bm25Plus`·`Bm25F` 를 받는다. `Scorer::bm25()` 는 BM25 계열에서만 `Some` 이다(BM25F 는 `Scorer::fields()`).
 
 ```rust
 use hapax_core::search::{Bm25, Bm25Plus, Searcher};
@@ -193,5 +193,5 @@ x(t, d) = Σ_{f : tf_f > 0} w_f · tf_f / B_f(d),  B_f(d) = (1 − b_f) + b_f ·
 - `Bm25F::new(layout, k1, b, w)` 는 필드 번호 순 `b`·`w` 를 필드 수만큼 받는다. 0 ≤ k1 ≤ 1e6, 0 ≤ b_f ≤ 1, 1e-6 ≤ w_f ≤ 1e6(유한)이다. w_f = 0·NaN·inf 는 거부한다(0 이면 단어가 있어도 몫이 0 이 될 수 있어 누적기의 처음 닿음 판정이 깨진다. 하한 1e-6 은 아주 작은 w 에서 x 가 0 으로 내려가지 않게 둔다). `with_delta(δ)` 가 BM25F+ 다.
 - idf 는 문서 단위 df(BM25 와 같은 `Bm25::weight`)다. avglen_f = Σ len_f / N(빈 필드도 N 에 든다).
 - 연산 순서: 문서마다 `Bm25F::inv` 로 `inv_f[d] = w_f / ((1.0 − b_f) + b_f · (len_f as f64 / avglen_f))` 를 미리 계산하고, `Bm25F::term_score` 가 필드 번호 오름차순으로 `tf_f as f64 * inv_f[d]` 를 더해(tf_f = 0 인 필드는 더하지 않는다 — b_f = 1, len_f = 0 이면 inv 가 inf 다) `q = (x * (k1 + 1.0)) / (x + k1)`, 몫 = `weight * (q + δ)` 를 낸다. 엔진과 oracle 이 이 두 함수를 부른다. δ = 0 이면 BM25F 와 비트가 같다(I-7).
-- 판 2 색인이 있어야 한다(`Searcher::try_new` 는 layout 이 다르면 오류, `new` 는 panic). 판 1 색인은 `single` BM25F(필드 하나)를 받는다.
+- 판 2 색인이 있어야 한다(`Searcher::try_new`·`try_with_lengths` 는 layout 이 다르면 오류, `new`·`with_lengths` 는 panic). 판 1 색인은 `single` BM25F(필드 하나)를 받는다.
 - 이름 조각(`Scorer::label`): `bm25f_<layout>-k1_<k1>-b_<b…>-w_<w…>[-delta_<δ>]`. BM25·BM25+ 의 조각은 그 전과 같다.
