@@ -601,7 +601,7 @@ pub struct StageTuneArgs {
     pub threads: usize,
 }
 
-/// `core-stage-tune`: MIRACL 에서 단계 조정을 돈다(BM25F 는 `first-line` 색인, BM25(+) 는 판 1 색인).
+/// `core-stage-tune`: MIRACL 에서 단계 조정을 돈다(BM25F 는 `first-line` 색인, BM25(+) 는 single 색인).
 /// MIRACL 조정은 train 에서만 한다(dev 는 비교용, 결정 028).
 pub const MIRACL_TUNE_SPLIT: Split = Split::Train;
 
@@ -790,7 +790,7 @@ pub struct NotesTuneArgs<'a> {
     pub threads: usize,
 }
 
-/// `notes-core-tune`: 노트 사본의 hapax 엔진 색인(BM25F 는 `note`, BM25(+) 는 판 1)으로 단계 조정을 돈다. 질의는
+/// `notes-core-tune`: 노트 사본의 hapax 엔진 색인(BM25F 는 `note`, BM25(+) 는 single)으로 단계 조정을 돈다. 질의는
 /// 나눔 `dev` 의 것만 받는다([`ensure_dev`] — 사본·색인을 읽기 전에 본다). 출력은 집계(격자 점의 평균 지표)뿐이다.
 pub fn notes_core_tune(base: &Path, args: &NotesTuneArgs<'_>) -> Result<Value> {
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");

@@ -190,7 +190,7 @@ fn doc_stats(analyzer: &Analyzer, layouts: &[Layout], text: &str) -> Result<DocS
     })
 }
 
-/// 필드 열을 위치 순으로 합친 열([`FieldTokens::merged`], 판 2 색인이 문서 블록·위치 블록에 쓰는 열)이 `whole` 과
+/// 필드 열을 위치 순으로 합친 열([`FieldTokens::merged`], 필드 색인이 문서 블록·위치 블록에 쓰는 열)이 `whole` 과
 /// 같은가(단어·위치).
 pub fn same_sequence(fields: &FieldTokens, whole: &[Token]) -> bool {
     fields.merged() == whole

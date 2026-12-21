@@ -9,67 +9,107 @@
 //! 옮기고([`Doc::Base`]) 바뀐 문서만 분석한다([`Doc::New`]). 결과 바이트는 같은 최종 열을 전체 빌드한 바이트와
 //! 같다(말뭉치 fingerprint 를 같게 주면). 방법은 `merge` 모듈 문서에 있다.
 //!
-//! # 파일 배치 (판 1, 정수는 모두 little-endian)
+//! # 파일 배치 (판 3, 정수는 모두 little-endian)
+//!
+//! 이 코드가 쓰는 판은 3 하나다(필드 수와 상관없이). 판 1·2 는 읽기만 한다(아래 "판 1·2"). 판 3 은 판 1·2 의 문서
+//! 블록·필드 블록·위치 블록 바이트를 그대로 두고, 단어 항목 머리에 블록 표를 더했다.
 //!
 //! ```text
-//! 헤더 208 바이트
+//! 헤더 256 바이트
 //!   0   [8]  magic "HAPAXIDX"
 //!   8   [32] checksum = sha256(파일[0..8] ‖ 파일[40..]) — 이 칸만 빼고 파일 전체를 덮는다
-//!   40  u32  형식 판(1)
-//!   44  u8   arm(0 ws, 1 m, 2 g, 3 m-mixed — 새 arm 은 번호만 더한다. 모르는 번호는 열지 않는다) · [3] 0
+//!   40  u32  형식 판(3)
+//!   44  u8   arm(0 ws, 1 m, 2 g, 3 m-mixed — 새 arm 은 번호만 더한다. 모르는 번호는 열지 않는다)
+//!   45  u8   필드 수 F(1..=4, 1 은 single) · 46 u8 layout 코드(0 single, 1 first-line, 2 note)
+//!   47  u8   log2 B(0..=16, 기본 7 → B 128)
 //!   48  [32] 분석 fingerprint(분석기 규칙·의존성 판·탐침 출력의 sha256)
 //!   80  [32] 말뭉치 fingerprint. 기본은 입력 열의 sha256(문서마다 u64 id 길이 ‖ id ‖ u64 글 길이 ‖ 글)이고,
 //!            [`Builder::with_corpus_fingerprint`] 로 바깥 값을 줄 수 있다(정의는 준 쪽이 진다)
 //!   112 u32  N(문서 수) · u32 단어 수 · u64 총 토큰 수(Σ dl)
-//!   128 구역 5개의 (u64 오프셋, u64 길이): 사전, 포스팅, 문서 길이, id 오프셋, id
+//!   128 [32] layout fingerprint(`Layout::fingerprint`). F = 1 이면 0
+//!   160 구역 6개의 (u64 오프셋, u64 길이): 사전, 포스팅, 문서 길이, 필드 길이(F = 1 이면 길이 0), id 오프셋, id
 //! 사전       fst::Map — 단어(UTF-8 바이트) → 포스팅 구역 안 항목 오프셋
 //! 포스팅     단어마다 항목 하나(사전 순서):
-//!              VByte df · VByte 문서 블록 바이트 수
-//!              문서 블록: 문서마다 VByte(간격 << 1 | tf==1), tf ≠ 1 이면 VByte tf 를 잇는다
-//!                         (간격은 첫 문서면 docid, 그 뒤로는 앞 docid 와의 차)
-//!              위치 블록: 문서 블록과 같은 순서로 문서마다 tf 개 — 첫 위치는 그대로, 그 뒤는 앞 위치와의 차
+//!              VByte df
+//!              [df > B] VByte 블록 표 바이트 수 · 블록 표
+//!              VByte 문서 블록 바이트 수 · [F ≥ 2] VByte 필드 블록 바이트 수
+//!              문서 블록 · [F ≥ 2] 필드 블록 · 위치 블록
+//!            문서 블록: 문서마다 VByte(간격 << 1 | tf==1), tf ≠ 1 이면 VByte tf 를 잇는다
+//!                       (간격은 첫 문서면 docid, 그 뒤로는 앞 docid 와의 차)
+//!            필드 블록: 아래 "필드 블록"
+//!            위치 블록: 문서 블록과 같은 순서로 문서마다 tf 개 — 첫 위치는 그대로, 그 뒤는 앞 위치와의 차
+//!            블록 표: 포스팅을 docid 순서로 B 개씩 끊은 블록(마지막 블록은 B 개 이하)마다 한 칸
+//!              VByte 단어 max tf · VByte 단어 min dl
+//!              블록 j = 0..⌈df/B⌉ 마다: VByte(last_j − last_{j−1}, last_{−1} = 0) · VByte 블록 j 의 문서 블록 바이트 수
+//!                                     · VByte 블록 max tf · VByte 블록 min dl
 //! 문서 길이  N × u32 — 정확한 dl(토큰 수, 양자화하지 않는다)
+//! 필드 길이  (F−1) × N × u32 — 필드 번호 순(필드 0 의 N 개, 필드 1 의 N 개, …). 본문 길이 = dl − Σ
 //! id 오프셋  (N + 1) × u32 — id 구역 안 바이트 오프셋
 //! id         외부 id(UTF-8)를 이어 붙인 것
 //! ```
 //!
-//! - BM25·BM25+ 는 문서 블록만 읽고, BM25F 는 문서 블록과 필드 블록(판 2)을 읽는다. 위치는 채점에 쓰지 않는다. 블록
+//! - BM25·BM25+ 는 문서 블록만 읽고, BM25F 는 문서 블록과 필드 블록을 읽는다. 위치는 채점에 쓰지 않는다. 블록
 //!   길이가 항목 머리에 있어서, 위치를 읽는 쪽은 문서 블록을 디코딩하지 않고도
 //!   위치 블록의 시작을 안다. 위치 블록은 다음 항목 바로 앞에서 끝난다.
+//! - `간격 << 1 | tf==1` 은 Lucene 3 `.frq` 의 방식이다. 대부분의 포스팅이 tf 1 이라 tf 바이트를 아낀다.
+//! - 체크섬은 열 때 확인한다. 한 바이트라도 바뀌면 열지 않는다.
+//! - 한계: N < 2^31(간격을 한 비트 밀어 넣으므로. 필드 블록은 아래), 문서 블록·id 구역 < 4 GiB, 문서 하나의 토큰 < 2^32.
 //!
-//! # 판 2 — 필드 색인
+//! ## 블록 표
 //!
-//! 필드가 둘 이상인 layout([`crate::fields::Layout`] 의 `first-line`·`note`)으로 만든 색인([`Builder::with_layout`])만
-//! 판 2 로 쓴다. 필드가 하나(`single`)면 판 1 그대로다. 이 코드는 두 판을 모두 읽는다.
+//! 가지치기(블록 최댓값)의 재료다. 검색(TAAT)은 블록 표를 읽지 않는다. 그래서 같은 입력의 판 1·2·3 색인은 검색
+//! 결과가 비트까지 같다.
+//!
+//! - **dl** 은 문서 길이 구역의 값, 곧 BM25 가 [`crate::search::Bm25::norm`] 에 넣는 바로 그 길이다(`Searcher::new`·
+//!   `try_new`, 길이 함수가 항등일 때. `Searcher::with_lengths` 는 `length(dl)` 을 넣으므로 이 표의 min dl 이 그
+//!   검색기의 하한이라는 보장이 없다). 필드 색인에서도 같다(BM25·BM25+ 는 필드 블록·필드 길이를 읽지 않는다).
+//!   블록 표는 필드별 재료를 두지 않는다.
+//! - **어디서든 디코드**: 블록 j 의 첫 포스팅은 문서 블록에서 last_{j−1} 과의 간격이다(블록 0 은 docid 그대로).
+//!   그래서 블록 표의 last_{j−1} 과 바이트 수의 누적으로 블록 j 부터 디코드할 수 있다([`TermPostings::block_docs`]).
+//!   문서 블록 바이트는 판 1·2 와 같다.
+//! - **재료는 매개변수와 무관**하다. (max tf, min dl)은 (k1, b)·N·avgdl·df 에 묶이지 않으므로 θ 조정·증분 병합에서도
+//!   그대로 맞다. 상한은 질의 때 이 재료로 계산한다.
+//! - **df ≤ B 인 단어는 표가 없다.** 표가 있는지는 df 와 헤더의 B 로 정해진다.
+//! - B 는 헤더 칸이라 형식 판을 바꾸지 않고 바꿀 수 있다([`Builder::with_block_log2`], 기본 [`DEFAULT_BLOCK_LOG2`]).
+//! - 블록 표는 최종 문서 블록과 최종 문서 길이만의 함수다. 전체 빌드와 병합이 같은 함수(`encode_block_table`)로
+//!   쓰므로 병합 결과도 전체 빌드와 바이트가 같다.
+//!
+//! ## 필드 블록 (F ≥ 2)
+//!
+//! 필드가 둘 이상인 layout([`crate::fields::Layout`] 의 `first-line`·`note`)으로 만든 색인([`Builder::with_layout`])에만
+//! 있다.
 //!
 //! ```text
-//! 헤더 256 바이트
-//!   0   [8]  magic · 8 [32] checksum(판 1 과 같다) · 40 u32 형식 판(2)
-//!   44  u8   arm · 45 u8 필드 수 F(2..=4) · 46 u8 layout 코드(1 first-line, 2 note) · 47 u8 0
-//!   48  [32] 분석 fingerprint · 80 [32] 말뭉치 fingerprint
-//!   112 u32  N · u32 단어 수 · u64 총 토큰 수
-//!   128 [32] layout fingerprint(`Layout::fingerprint`)
-//!   160 구역 6개의 (u64 오프셋, u64 길이): 사전, 포스팅, 문서 길이, 필드 길이, id 오프셋, id
-//! 포스팅     단어마다 항목 하나(사전 순서):
-//!              VByte df · VByte 문서 블록 바이트 수 · VByte 필드 블록 바이트 수
-//!              문서 블록(판 1 과 같은 바이트) · 필드 블록 · 위치 블록(판 1 과 같은 바이트)
-//!            필드 블록: 본문 밖 필드(번호 0..F−1)에 이 단어가 있는 문서만, docid 오름차순.
-//!              F = 2: 문서마다 VByte(간격 << 1 | tf_0==1), tf_0 ≠ 1 이면 VByte tf_0 을 잇는다
-//!                     (본문 밖 필드가 하나라 있음 표지가 늘 1 이다. 그 비트를 문서 블록처럼 tf 1 표지로 쓴다)
-//!              F ≥ 3: 문서마다 VByte(간격 << (F−1) | mask), mask 는 본문 밖 필드의 있음 비트(필드 f 가 비트 f,
-//!                     0 이 아니다). 이어서 있는 필드마다(번호 오름차순) VByte tf_f(≥ 1)
-//!              간격은 필드 블록 안 앞 문서와의 차(첫 문서는 docid)
-//!            본문 tf = 문서 블록의 tf − Σ 본문 밖 tf_f
-//! 필드 길이  (F−1) × N × u32 — 필드 번호 순(필드 0 의 N 개, 필드 1 의 N 개, …). 본문 길이 = dl − Σ
+//! 필드 블록: 본문 밖 필드(번호 0..F−1)에 이 단어가 있는 문서만, docid 오름차순.
+//!   F = 2: 문서마다 VByte(간격 << 1 | tf_0==1), tf_0 ≠ 1 이면 VByte tf_0 을 잇는다
+//!          (본문 밖 필드가 하나라 있음 표지가 늘 1 이다. 그 비트를 문서 블록처럼 tf 1 표지로 쓴다)
+//!   F ≥ 3: 문서마다 VByte(간격 << (F−1) | mask), mask 는 본문 밖 필드의 있음 비트(필드 f 가 비트 f,
+//!          0 이 아니다). 이어서 있는 필드마다(번호 오름차순) VByte tf_f(≥ 1)
+//!   간격은 필드 블록 안 앞 문서와의 차(첫 문서는 docid)
+//! 본문 tf = 문서 블록의 tf − Σ 본문 밖 tf_f
 //! ```
 //!
 //! - 문서 블록·위치 블록은 필드 열을 위치로 합친 전체 토큰 열([`crate::fields::FieldTokens::merged`])로 만든다.
-//!   I-9(줄마다 분석해 이은 열 = 글 전체 분석 열)가 성립하면 같은 입력의 판 1 색인과 바이트가 같다(I-3). 그래서
-//!   BM25·BM25+ 는 필드 블록을 건너뛰고 판 1 과 같은 점수를 낸다(I-4).
-//! - 한계: N < 2^(33−F)(F = 2 면 판 1 과 같은 2^31, F = 3 이면 2^30). 간격을 F−1 비트 밀어 넣기 때문이다.
-//! - `간격 << 1 | tf==1` 은 Lucene 3 `.frq` 의 방식이다. 대부분의 포스팅이 tf 1 이라 tf 바이트를 아낀다.
-//! - 체크섬은 열 때 확인한다. 한 바이트라도 바뀌면 열지 않는다.
-//! - 한계: N < 2^31(간격을 한 비트 밀어 넣으므로), 문서 블록·id 구역 < 4 GiB, 문서 하나의 토큰 < 2^32.
+//!   I-9(줄마다 분석해 이은 열 = 글 전체 분석 열)가 성립하면 같은 입력의 필드 하나 색인과 바이트가 같다(I-3). 그래서
+//!   BM25·BM25+ 는 필드 블록을 건너뛰고 같은 점수를 낸다(I-4).
+//! - 한계: N < 2^(33−F)(F = 2 면 2^31, F = 3 이면 2^30). 간격을 F−1 비트 밀어 넣기 때문이다.
+//!
+//! # 판 1·2 (읽기만)
+//!
+//! 판 3 앞의 판이다. 문서 블록·필드 블록·위치 블록·문서 길이·필드 길이·id 는 판 3 과 같은 바이트이고, 블록 표가 없다.
+//! 판 1·2 를 열면 블록 표 없이 같은 검색을 한다. 병합([`Builder::with_base`])의 바탕이 될 수 있고, 결과는 판 3 이다.
+//!
+//! ```text
+//! 판 1(F = 1)  헤더 208 바이트: 0–44 는 판 3 과 같다 · 45..48 은 0 · 48 분석 fingerprint · 80 말뭉치 fingerprint
+//!              · 112 N · 단어 수 · 총 토큰 수 · 128 구역 5개(사전, 포스팅, 문서 길이, id 오프셋, id)
+//!              포스팅 항목: VByte df · VByte 문서 블록 바이트 수 · 문서 블록 · 위치 블록
+//! 판 2(F ≥ 2)  헤더 256 바이트: 판 3 과 같되 45 F 는 2..=4, 46 layout 코드는 1·2, 47 은 0
+//!              포스팅 항목: VByte df · VByte 문서 블록 바이트 수 · VByte 필드 블록 바이트 수 · 문서 블록 · 필드 블록
+//!              · 위치 블록
+//! ```
+//!
+//! [`Index::to_legacy_bytes`] 는 판 3 색인을 같은 내용의 판 1·2 바이트로 다시 쓴다(호환 시험용). 그것이 바뀌기 전
+//! 코드가 쓴 바이트와 같다는 것은 `tests/format_v3.rs` 의 고정 픽스처가 묶는다.
 //!
 //! # 신뢰 범위
 //!
@@ -104,20 +144,27 @@ use crate::vbyte;
 mod merge;
 
 pub const MAGIC: [u8; 8] = *b"HAPAXIDX";
-/// 판 1: 필드가 하나인 색인.
-pub const FORMAT_VERSION: u32 = 1;
-/// 판 2: 필드가 둘 이상인 색인(모듈 문서 "판 2").
+/// 이 코드가 쓰는 판: 판 3(블록 표, 필드 수와 상관없이 하나다).
+pub const FORMAT_VERSION: u32 = 3;
+/// 판 1: 필드가 하나인 옛 색인(블록 표가 없다). 읽기만 한다.
+pub const FORMAT_VERSION_SINGLE: u32 = 1;
+/// 판 2: 필드가 둘 이상인 옛 색인(블록 표가 없다). 읽기만 한다.
 pub const FORMAT_VERSION_FIELDS: u32 = 2;
-/// 판 1 헤더 길이.
+/// 판 1 헤더 길이(가장 짧은 헤더).
 pub const HEADER_LEN: usize = 208;
-/// 판 2 헤더 길이.
+/// 판 2·3 헤더 길이.
 pub const HEADER_LEN_FIELDS: usize = 256;
 const CHECKSUM: std::ops::Range<usize> = 8..40;
 /// 간격을 한 비트 밀어 넣으므로 docid 는 2^31 미만이어야 한다.
 pub const MAX_DOCS: u32 = 1 << 31;
 const SECTIONS: usize = 5;
+/// 판 3 블록 크기 B 의 기본 log2(B = 128).
+pub const DEFAULT_BLOCK_LOG2: u8 = 7;
+/// 판 3 헤더가 받는 log2 B 의 상한(B ≤ 65,536). 하한은 0(B = 1)이다.
+pub const MAX_BLOCK_LOG2: u8 = 16;
 
-/// 판 2 헤더의 layout 코드. 필드가 하나인 `single` 은 판 1 이라 코드가 없다.
+/// 필드가 둘 이상인 layout 의 헤더 코드(판 2·3). `single` 은 판 3 에서 0 이고(필드 수 1 과 함께만 쓴다), 판 2 에는
+/// 없다. 그래서 여기서는 `None` 이다.
 pub fn layout_code(layout: Layout) -> Option<u8> {
     match layout {
         Layout::Single => None,
@@ -159,6 +206,7 @@ pub enum Section {
 /// 헤더.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
+    /// 형식 판(1·2·3). 이 코드는 3 만 쓴다.
     pub version: u32,
     pub arm: Arm,
     pub analysis: [u8; 32],
@@ -166,14 +214,16 @@ pub struct Header {
     pub docs: u32,
     pub terms: u32,
     pub total_tokens: u64,
-    /// 구역마다 (파일 안 오프셋, 길이). 순서는 [`Section`] 이다(판 2 의 필드 길이 구역은 [`FieldsHeader::lens`]).
+    /// 구역마다 (파일 안 오프셋, 길이). 순서는 [`Section`] 이다(필드 길이 구역은 [`FieldsHeader::lens`]).
     pub sections: [(u64, u64); SECTIONS],
-    /// 판 2 의 필드 칸. 판 1 이면 `None`.
+    /// 필드가 둘 이상이면 그 칸. 필드가 하나면 `None`.
     pub fields: Option<FieldsHeader>,
+    /// 판 3 의 log2 B. 판 1·2 는 블록 표가 없어 `None`.
+    pub block_log2: Option<u8>,
     pub checksum: [u8; 32],
 }
 
-/// 판 2 헤더의 필드 칸.
+/// 필드가 둘 이상인 헤더의 필드 칸(판 2·3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldsHeader {
     pub layout: Layout,
@@ -184,27 +234,43 @@ pub struct FieldsHeader {
 }
 
 impl Header {
-    /// 헤더 바이트 수(판마다 다르다).
+    /// 헤더 바이트 수(판 1 은 [`HEADER_LEN`], 판 2·3 은 [`HEADER_LEN_FIELDS`]).
     pub fn byte_len(&self) -> usize {
-        if self.fields.is_some() {
-            HEADER_LEN_FIELDS
-        } else {
+        if self.version == FORMAT_VERSION_SINGLE {
             HEADER_LEN
+        } else {
+            HEADER_LEN_FIELDS
         }
     }
 
-    /// 필드 수(판 1 은 1).
+    /// 필드 수(single 은 1).
     pub fn num_fields(&self) -> usize {
         self.fields
             .as_ref()
             .map_or(1, |fields| fields.layout.fields().len())
     }
 
-    /// 구역의 파일 순서: 판 1 은 [`Section`] 순서, 판 2 는 문서 길이 뒤에 필드 길이가 든다.
+    /// 판 3 의 블록 크기 B. 판 1·2 면 `None`(블록 표가 없다).
+    pub fn block_size(&self) -> Option<u32> {
+        self.block_log2.map(|log2| 1u32 << log2)
+    }
+
+    /// 필드 길이 구역(판 2·3). 필드가 하나면 문서 길이 구역 바로 뒤의 빈 구역이다(판 3).
+    fn field_lens_section(&self) -> (u64, u64) {
+        match &self.fields {
+            Some(fields) => fields.lens,
+            None => {
+                let (offset, len) = self.sections[Section::DocLens as usize];
+                (offset.saturating_add(len), 0)
+            }
+        }
+    }
+
+    /// 구역의 파일 순서: 판 1 은 [`Section`] 순서, 판 2·3 은 문서 길이 뒤에 필드 길이가 든다.
     fn file_order(&self) -> Vec<(u64, u64)> {
         let mut order = self.sections.to_vec();
-        if let Some(fields) = &self.fields {
-            order.insert(3, fields.lens);
+        if self.version != FORMAT_VERSION_SINGLE {
+            order.insert(3, self.field_lens_section());
         }
         order
     }
@@ -220,14 +286,17 @@ impl Header {
         out[112..116].copy_from_slice(&self.docs.to_le_bytes());
         out[116..120].copy_from_slice(&self.terms.to_le_bytes());
         out[120..128].copy_from_slice(&self.total_tokens.to_le_bytes());
-        let table = match &self.fields {
-            None => 128,
-            Some(fields) => {
-                out[45] = fields.layout.fields().len() as u8;
-                out[46] = layout_code(fields.layout).expect("판 2 는 필드가 둘 이상인 layout");
+        let table = if self.version == FORMAT_VERSION_SINGLE {
+            128
+        } else {
+            out[45] = self.num_fields() as u8;
+            if let Some(fields) = &self.fields {
+                out[46] =
+                    layout_code(fields.layout).expect("필드가 둘 이상인 layout 은 코드가 있다");
                 out[128..160].copy_from_slice(&fields.fingerprint);
-                160
             }
+            out[47] = self.block_log2.unwrap_or(0);
+            160
         };
         for (i, (offset, len)) in self.file_order().iter().enumerate() {
             let at = table + i * 16;
@@ -246,55 +315,82 @@ impl Header {
         let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         let version = u32_at(40);
         ensure!(
-            version == FORMAT_VERSION || version == FORMAT_VERSION_FIELDS,
-            "색인 형식 판 {version} 은 읽을 수 없다(이 코드는 {FORMAT_VERSION}·{FORMAT_VERSION_FIELDS})"
+            [FORMAT_VERSION_SINGLE, FORMAT_VERSION_FIELDS, FORMAT_VERSION].contains(&version),
+            "색인 형식 판 {version} 은 읽을 수 없다(이 코드는 {FORMAT_VERSION_SINGLE}·{FORMAT_VERSION_FIELDS}·\
+             {FORMAT_VERSION})"
         );
         let arm = Arm::from_code(bytes[44]).context("헤더의 arm 번호를 모른다")?;
-        let (fields, table, count) = if version == FORMAT_VERSION {
+        let (fields, block_log2, table, count) = if version == FORMAT_VERSION_SINGLE {
             ensure!(
                 bytes[45..48] == [0, 0, 0],
                 "헤더의 예약 바이트가 0 이 아니다"
             );
-            (None, 128, SECTIONS)
+            (None, None, 128, SECTIONS)
         } else {
             ensure!(
                 bytes.len() >= HEADER_LEN_FIELDS,
-                "판 2 헤더가 {HEADER_LEN_FIELDS} 바이트보다 짧다"
+                "판 {version} 헤더가 {HEADER_LEN_FIELDS} 바이트보다 짧다"
             );
+            // 판 2 는 필드가 둘 이상인 색인에만 썼다. 판 3 은 필드 하나(single)도 이 꼴이다.
+            let fewest = if version == FORMAT_VERSION { 1 } else { 2 };
             let count = bytes[45] as usize;
             ensure!(
-                (2..=MAX_FIELDS).contains(&count),
-                "헤더의 필드 수 {count} 가 2..={MAX_FIELDS} 밖이다"
+                (fewest..=MAX_FIELDS).contains(&count),
+                "헤더의 필드 수 {count} 가 {fewest}..={MAX_FIELDS} 밖이다"
             );
             let code = bytes[46];
-            let layout = layout_from_code(code)
-                .with_context(|| format!("헤더의 layout 코드 {code} 를 모른다"))?;
-            ensure!(
-                layout.fields().len() == count,
-                "헤더의 필드 수 {count} 가 layout {} 의 필드 수 {} 와 다르다",
-                layout.name(),
-                layout.fields().len()
-            );
-            ensure!(bytes[47] == 0, "헤더의 예약 바이트가 0 이 아니다");
-            let fields = FieldsHeader {
-                layout,
-                fingerprint: bytes[128..160].try_into().unwrap(),
-                lens: (0, 0),
+            let fingerprint: [u8; 32] = bytes[128..160].try_into().unwrap();
+            let fields = if count == 1 {
+                ensure!(
+                    code == 0,
+                    "필드가 하나인 헤더의 layout 코드가 {code} 다(single 은 0)"
+                );
+                ensure!(
+                    fingerprint == [0; 32],
+                    "필드가 하나인 헤더의 layout fingerprint 칸이 0 이 아니다"
+                );
+                None
+            } else {
+                let layout = layout_from_code(code)
+                    .with_context(|| format!("헤더의 layout 코드 {code} 를 모른다"))?;
+                ensure!(
+                    layout.fields().len() == count,
+                    "헤더의 필드 수 {count} 가 layout {} 의 필드 수 {} 와 다르다",
+                    layout.name(),
+                    layout.fields().len()
+                );
+                Some(FieldsHeader {
+                    layout,
+                    fingerprint,
+                    lens: (0, 0),
+                })
             };
-            (Some(fields), 160, SECTIONS + 1)
+            let block_log2 = if version == FORMAT_VERSION {
+                let log2 = bytes[47];
+                ensure!(
+                    log2 <= MAX_BLOCK_LOG2,
+                    "헤더의 log2 B {log2} 가 0..={MAX_BLOCK_LOG2} 밖이다"
+                );
+                Some(log2)
+            } else {
+                ensure!(bytes[47] == 0, "헤더의 예약 바이트가 0 이 아니다");
+                None
+            };
+            (fields, block_log2, 160, SECTIONS + 1)
         };
         let mut order = Vec::with_capacity(count);
         for i in 0..count {
             let at = table + i * 16;
             order.push((u64_at(at), u64_at(at + 8)));
         }
+        let lens = (count > SECTIONS).then(|| order.remove(3));
         let mut fields = fields;
-        if let Some(fields) = &mut fields {
-            fields.lens = order.remove(3);
+        if let (Some(fields), Some(lens)) = (&mut fields, lens) {
+            fields.lens = lens;
         }
         let mut sections = [(0u64, 0u64); SECTIONS];
         sections.copy_from_slice(&order);
-        Ok(Self {
+        let header = Self {
             version,
             arm,
             analysis: bytes[48..80].try_into().unwrap(),
@@ -304,8 +400,18 @@ impl Header {
             total_tokens: u64_at(120),
             sections,
             fields,
+            block_log2,
             checksum: bytes[CHECKSUM].try_into().unwrap(),
-        })
+        };
+        if let Some(lens) = lens {
+            // 필드가 하나인 판 3: 필드 길이 구역은 문서 길이 바로 뒤의 빈 구역이어야 한다.
+            ensure!(
+                lens == header.field_lens_section(),
+                "헤더의 필드 길이 구역 {lens:?} 가 필드 수 {} 와 맞지 않는다",
+                header.num_fields()
+            );
+        }
+        Ok(header)
     }
 }
 
@@ -315,15 +421,17 @@ struct TermAcc {
     df: u32,
     last_doc: u32,
     docs: Vec<u8>,
-    /// 필드 블록(판 2). 판 1 이면 늘 비었다.
+    /// 필드 블록(F ≥ 2). 필드가 하나면 늘 비었다.
     fields: Vec<u8>,
     /// 필드 블록의 마지막 docid
     field_last: Option<u32>,
     positions: Vec<u8>,
+    /// 블록 표(판 3, df > B 인 단어만). 쓸 때 최종 문서 블록에서 계산한다([`Dictionary::of_terms`]).
+    table: Vec<u8>,
 }
 
 /// 필드 블록 항목 하나를 쓴다. `outside` 는 본문 밖 필드(번호 0..F−1)의 tf 이고 하나 이상이 0 보다 크다.
-/// 부호화는 모듈 문서 "판 2" 에 있다.
+/// 부호화는 모듈 문서 "필드 블록 (F ≥ 2)" 에 있다.
 pub(crate) fn encode_field_entry(gap: u32, outside: &[u32], out: &mut Vec<u8>) {
     debug_assert!(outside.iter().any(|&tf| tf > 0));
     if let [tf] = outside {
@@ -368,17 +476,20 @@ pub struct SectionBytes {
     pub header: u64,
     pub terms_fst: u64,
     pub postings: u64,
-    /// 포스팅 가운데 df·블록 길이 머리
+    /// 포스팅 가운데 df·블록 표 길이·블록 길이 머리(블록 표 자체는 [`SectionBytes::block_tables`])
     pub postings_heads: u64,
+    /// 포스팅 가운데 블록 표(판 3). 판 1·2 면 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_tables: Option<u64>,
     /// 포스팅 가운데 문서 블록(docid 간격·tf)
     pub doc_blocks: u64,
-    /// 포스팅 가운데 필드 블록(판 2). 판 1 이면 없다.
+    /// 포스팅 가운데 필드 블록(F ≥ 2). 필드가 하나면 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field_blocks: Option<u64>,
     /// 포스팅 가운데 위치 블록
     pub position_blocks: u64,
     pub doc_lens: u64,
-    /// 필드 길이 구역(판 2). 판 1 이면 없다.
+    /// 필드 길이 구역(F ≥ 2). 필드가 하나면 없다(판 3 single 의 구역은 길이 0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field_lens: Option<u64>,
     pub id_offsets: u64,
@@ -390,7 +501,7 @@ pub struct SectionBytes {
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildStats {
     pub arm: &'static str,
-    /// layout(판 2). 판 1 이면 없다.
+    /// layout(F ≥ 2). single 이면 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layout: Option<&'static str>,
     pub docs: u32,
@@ -445,9 +556,11 @@ pub struct Builder<'a> {
     analysis: [u8; 32],
     corpus: CorpusFingerprint,
     base: Option<Base<'a>>,
-    /// 필드 규칙. `single` 이면 판 1, 아니면 판 2 로 쓴다([`Builder::with_layout`]).
+    /// 필드 규칙([`Builder::with_layout`]). 기본 `single`(필드 하나).
     layout: Layout,
-    /// 본문 밖 필드(번호 0..F−1)마다 문서 길이. 판 1 이면 비었다.
+    /// 블록 표의 log2 B([`Builder::with_block_log2`]).
+    block_log2: u8,
+    /// 본문 밖 필드(번호 0..F−1)마다 문서 길이. single 이면 비었다.
     field_lens: Vec<Vec<u32>>,
     /// 단어 → `accs` 번호(처음 나온 순서)
     term_ids: HashMap<String, u32>,
@@ -476,6 +589,7 @@ impl<'a> Builder<'a> {
             corpus: CorpusFingerprint::Input(Sha256::new()),
             base: None,
             layout: Layout::Single,
+            block_log2: DEFAULT_BLOCK_LOG2,
             field_lens: Vec::new(),
             term_ids: HashMap::new(),
             accs: Vec::new(),
@@ -492,9 +606,10 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// 필드 규칙을 정한다(기본 `single`). 필드가 둘 이상인 layout 이면 판 2 로 쓴다: 문서마다 [`Layout::tokens`] 로
-    /// 한 번 분석해 필드 열을 얻고, 그것을 위치로 합친 열([`crate::fields::FieldTokens::into_merged`])로 문서 블록·위치
-    /// 블록을, 필드 열로 필드 블록·필드 길이를 만든다. `single` 이면 아무것도 바꾸지 않는다(판 1, 글 전체를 분석).
+    /// 필드 규칙을 정한다(기본 `single`). 필드가 둘 이상인 layout 이면 필드 블록·필드 길이를 쓴다: 문서마다
+    /// [`Layout::tokens`] 로 한 번 분석해 필드 열을 얻고, 그것을 위치로 합친 열([`crate::fields::FieldTokens::into_merged`])로
+    /// 문서 블록·위치 블록을, 필드 열로 필드 블록·필드 길이를 만든다. `single` 이면 아무것도 바꾸지 않는다(글 전체를
+    /// 분석). 어느 쪽이든 판 3 이다.
     ///
     /// 문서를 더하기 전, [`Builder::with_base`] 보다 먼저 불러야 한다.
     pub fn with_layout(mut self, layout: Layout) -> Result<Self> {
@@ -509,6 +624,18 @@ impl<'a> Builder<'a> {
         );
         self.layout = layout;
         self.field_lens = vec![Vec::new(); layout.fields().len() - 1];
+        Ok(self)
+    }
+
+    /// 블록 표의 블록 크기 B = 2^`log2` 를 정한다(기본 [`DEFAULT_BLOCK_LOG2`], 0..=[`MAX_BLOCK_LOG2`]). B 는 헤더 칸이라
+    /// 형식 판은 그대로다. 블록 표는 쓸 때 최종 포스팅에서 계산하므로 [`Builder::with_base`] 의 바탕 색인의 B 와 상관없다
+    /// (바탕의 B 를 물려받지 않는다).
+    pub fn with_block_log2(mut self, log2: u8) -> Result<Self> {
+        ensure!(
+            log2 <= MAX_BLOCK_LOG2,
+            "log2 B {log2} 가 0..={MAX_BLOCK_LOG2} 밖이다"
+        );
+        self.block_log2 = log2;
         Ok(self)
     }
 
@@ -554,15 +681,17 @@ impl<'a> Builder<'a> {
             base.layout().name(),
             self.layout.name()
         );
-        let expected = if self.layout == Layout::Single {
-            FORMAT_VERSION
+        // 판 3 은 판 1·2 의 문서·필드·위치 부호화를 그대로 두고 블록 표만 더했다. 그래서 같은 layout 의 판 1(single)·
+        // 판 2(필드 둘 이상) 바탕도 받는다. 블록 표는 바탕에서 읽지 않고 최종 포스팅에서 새로 계산하며, 결과는 판 3 이다.
+        let legacy = if self.layout == Layout::Single {
+            FORMAT_VERSION_SINGLE
         } else {
             FORMAT_VERSION_FIELDS
         };
+        let version = base.header().version;
         ensure!(
-            base.header().version == expected,
-            "이전 색인의 형식 판 {} 이 layout {} 의 판 {expected} 와 다르다 — 병합할 수 없다",
-            base.header().version,
+            version == FORMAT_VERSION || version == legacy,
+            "이전 색인의 형식 판 {version} 은 layout {} 의 바탕이 될 수 없다(판 {legacy}·{FORMAT_VERSION} 만) — 병합할 수 없다",
             self.layout.name()
         );
         if let Some(fields) = &base.header().fields {
@@ -770,7 +899,7 @@ impl<'a> Builder<'a> {
         self.add_analyzed(id, text, tokens, &[])
     }
 
-    /// 분석한 문서 하나를 더한다. `fields` 는 판 2 에서 토큰마다 필드 번호다(판 1 이면 비었다).
+    /// 분석한 문서 하나를 더한다. `fields` 는 필드 색인에서 토큰마다 필드 번호다(single 이면 비었다).
     fn add_analyzed(
         &mut self,
         id: &str,
@@ -974,15 +1103,16 @@ impl<'a> Builder<'a> {
 
         let layout = self.layout;
         let split = layout != Layout::Single;
+        let block = 1u32 << self.block_log2;
         let (dictionary, body) = match self.base.take() {
             None => (
-                Dictionary::of_terms(&terms, self.postings, split)?,
+                Dictionary::of_terms(&mut terms, self.postings, split, block, &self.doc_lens)?,
                 Body::Terms(terms),
             ),
             Some(base) => {
                 let merge_start = Instant::now();
                 let (dictionary, postings) =
-                    merge::merge(&base, terms, &self.doc_lens, &self.field_lens)?;
+                    merge::merge(&base, terms, &self.doc_lens, &self.field_lens, block)?;
                 self.times.merge_secs = merge_start.elapsed().as_secs_f64();
                 (dictionary, Body::Bytes(postings))
             }
@@ -996,12 +1126,13 @@ impl<'a> Builder<'a> {
             4 * (u64::from(docs) + 1),
             self.ids.len() as u64,
         ];
-        let header_len = if split { HEADER_LEN_FIELDS } else { HEADER_LEN };
+        let header_len = HEADER_LEN_FIELDS;
         let mut sections = [(0u64, 0u64); SECTIONS];
         let mut field_section = (0u64, 0u64);
         let mut at = header_len as u64;
         for (i, (section, len)) in sections.iter_mut().zip(lens).enumerate() {
-            if split && i == Section::IdOffsets as usize {
+            if i == Section::IdOffsets as usize {
+                // 필드가 하나면 길이 0 인 구역이다.
                 field_section = (at, field_lens_len);
                 at += field_lens_len;
             }
@@ -1009,11 +1140,7 @@ impl<'a> Builder<'a> {
             at += len;
         }
         let mut header = Header {
-            version: if split {
-                FORMAT_VERSION_FIELDS
-            } else {
-                FORMAT_VERSION
-            },
+            version: FORMAT_VERSION,
             arm: self.analyzer.arm(),
             analysis: self.analysis,
             corpus: self.corpus_fingerprint(),
@@ -1026,8 +1153,10 @@ impl<'a> Builder<'a> {
                 fingerprint: layout.fingerprint(),
                 lens: field_section,
             }),
+            block_log2: Some(self.block_log2),
             checksum: [0; 32],
         };
+        debug_assert_eq!(header.field_lens_section(), field_section);
 
         let mut hashed = HashingWriter {
             inner: out,
@@ -1040,14 +1169,16 @@ impl<'a> Builder<'a> {
         hashed.write_all(&dictionary.fst)?;
         match body {
             Body::Terms(terms) => {
-                let mut scratch = Vec::with_capacity(15);
+                let mut scratch = Vec::with_capacity(20);
                 for (_, acc) in terms {
                     scratch.clear();
-                    vbyte::encode(acc.df, &mut scratch);
-                    vbyte::encode(acc.docs.len() as u32, &mut scratch);
-                    if split {
-                        vbyte::encode(acc.fields.len() as u32, &mut scratch);
-                    }
+                    encode_entry_head(
+                        acc.df,
+                        &acc.table,
+                        acc.docs.len(),
+                        split.then_some(acc.fields.len()),
+                        &mut scratch,
+                    );
                     hashed.write_all(&scratch)?;
                     hashed.write_all(&acc.docs)?;
                     hashed.write_all(&acc.fields)?;
@@ -1094,6 +1225,7 @@ impl<'a> Builder<'a> {
                 terms_fst: lens[0],
                 postings: lens[1],
                 postings_heads: dictionary.bytes.heads,
+                block_tables: Some(dictionary.bytes.tables),
                 doc_blocks: dictionary.bytes.doc_blocks,
                 field_blocks: split.then_some(dictionary.bytes.field_blocks),
                 position_blocks: dictionary.bytes.position_blocks,
@@ -1129,28 +1261,40 @@ struct Dictionary {
 struct PostingBytes {
     /// 구역 전체
     postings: u64,
-    /// df·블록 길이 머리
+    /// df·블록 표 길이·블록 길이 머리
     heads: u64,
+    /// 블록 표(판 3)
+    tables: u64,
     doc_blocks: u64,
     field_blocks: u64,
     position_blocks: u64,
 }
 
 impl PostingBytes {
-    /// 항목 하나(df, 문서 블록 길이, 필드 블록 길이(판 2), 위치 블록 길이)를 센다. 항목 길이를 돌려준다.
+    /// 항목 하나(df, 블록 표, 문서 블록 길이, 필드 블록 길이(F ≥ 2), 위치 블록 길이)를 센다. 항목 길이를 돌려준다.
+    /// 머리의 꼴은 [`encode_entry_head`] 와 같다.
     fn add(
         &mut self,
         df: u32,
+        table: usize,
         doc_block: usize,
         field_block: Option<usize>,
         position_block: usize,
     ) -> u64 {
+        let table_head = if table > 0 {
+            vbyte::encoded_len(table as u32)
+        } else {
+            0
+        };
         let field_head = field_block.map_or(0, |len| vbyte::encoded_len(len as u32));
-        let head =
-            (vbyte::encoded_len(df) + vbyte::encoded_len(doc_block as u32) + field_head) as u64;
+        let head = (vbyte::encoded_len(df)
+            + table_head
+            + vbyte::encoded_len(doc_block as u32)
+            + field_head) as u64;
         let field_block = field_block.unwrap_or(0) as u64;
-        let entry = head + doc_block as u64 + field_block + position_block as u64;
+        let entry = head + table as u64 + doc_block as u64 + field_block + position_block as u64;
         self.heads += head;
+        self.tables += table as u64;
         self.doc_blocks += doc_block as u64;
         self.field_blocks += field_block;
         self.position_blocks += position_block as u64;
@@ -1159,17 +1303,104 @@ impl PostingBytes {
     }
 }
 
+/// 판 3 항목 머리를 `out` 에 쓴다: VByte df · [표가 있으면 VByte 표 바이트 수 · 표] · VByte 문서 블록 바이트 수 ·
+/// [F ≥ 2] VByte 필드 블록 바이트 수. 전체 빌드와 병합이 이 함수 하나로 머리를 쓴다. `table` 은 df > B 인 단어에서만
+/// 비어 있지 않다(블록 표는 단어 max tf·min dl 과 블록 하나 이상이라 늘 비어 있지 않다).
+pub(crate) fn encode_entry_head(
+    df: u32,
+    table: &[u8],
+    doc_block: usize,
+    field_block: Option<usize>,
+    out: &mut Vec<u8>,
+) {
+    vbyte::encode(df, out);
+    if !table.is_empty() {
+        vbyte::encode(table.len() as u32, out);
+        out.extend_from_slice(table);
+    }
+    vbyte::encode(doc_block as u32, out);
+    if let Some(len) = field_block {
+        vbyte::encode(len as u32, out);
+    }
+}
+
+/// 단어 하나의 블록 표(판 3)를 `out` 에 쓴다. `docs` 는 최종 문서 블록(새 docid), `df` 는 그 문서 수(> `block`),
+/// `doc_lens` 는 최종 문서 길이다. 문서 블록을 디코딩해 포스팅을 `block` 개씩 끊는다(마지막 블록은 남는 만큼).
+///
+/// 블록 표는 최종 문서 블록과 최종 문서 길이만의 함수다. 전체 빌드([`Dictionary::of_terms`])와 병합(`merge`)이 이 함수로
+/// 쓰므로 병합 결과도 전체 빌드와 바이트가 같다.
+pub(crate) fn encode_block_table(
+    docs: &[u8],
+    df: u32,
+    doc_lens: &[u32],
+    block: u32,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    debug_assert!(df > block);
+    let mut entries = Vec::with_capacity(8 * df.div_ceil(block) as usize);
+    let mut reader = DocReader {
+        bytes: docs,
+        pos: 0,
+        doc: 0,
+        first: true,
+    };
+    let (mut term_tf, mut term_dl) = (0u32, u32::MAX);
+    let (mut prev_last, mut start) = (0u32, 0usize);
+    let (mut count, mut max_tf, mut min_dl) = (0u32, 0u32, u32::MAX);
+    let mut seen = 0u32;
+    while let Some((doc, tf)) = reader.next_doc()? {
+        let dl = *doc_lens
+            .get(doc as usize)
+            .with_context(|| format!("블록 표: docid {doc} 가 N {} 을 넘는다", doc_lens.len()))?;
+        max_tf = max_tf.max(tf);
+        min_dl = min_dl.min(dl);
+        count += 1;
+        seen += 1;
+        if count == block || reader.pos == docs.len() {
+            vbyte::encode(doc - prev_last, &mut entries);
+            vbyte::encode((reader.pos - start) as u32, &mut entries);
+            vbyte::encode(max_tf, &mut entries);
+            vbyte::encode(min_dl, &mut entries);
+            term_tf = term_tf.max(max_tf);
+            term_dl = term_dl.min(min_dl);
+            (prev_last, start) = (doc, reader.pos);
+            (count, max_tf, min_dl) = (0, 0, u32::MAX);
+        }
+    }
+    ensure!(
+        seen == df,
+        "블록 표: 문서 블록의 문서 수 {seen} 가 df {df} 와 다르다"
+    );
+    vbyte::encode(term_tf, out);
+    vbyte::encode(term_dl, out);
+    out.extend_from_slice(&entries);
+    Ok(())
+}
+
 impl Dictionary {
-    /// 새로 누적한 단어들(사전 순서)로 사전을 만든다. `split` 이면 판 2(필드 블록 길이 머리가 든다).
-    fn of_terms(terms: &[(String, TermAcc)], postings: u64, split: bool) -> Result<Self> {
+    /// 새로 누적한 단어들(사전 순서)로 사전을 만들고, df > `block` 인 단어의 블록 표를 계산해 둔다(쓰기가 쓴다).
+    /// `split` 이면 필드 블록 길이 머리가 든다(F ≥ 2).
+    fn of_terms(
+        terms: &mut [(String, TermAcc)],
+        postings: u64,
+        split: bool,
+        block: u32,
+        doc_lens: &[u32],
+    ) -> Result<Self> {
         let mut fst_builder = fst::MapBuilder::memory();
         let mut bytes = PostingBytes::default();
-        for (term, acc) in terms {
+        for (term, acc) in terms.iter_mut() {
             fst_builder
                 .insert(term.as_bytes(), bytes.postings)
                 .map_err(|e| anyhow!("fst 사전: {e}"))?;
+            acc.table.clear();
+            if acc.df > block {
+                encode_block_table(&acc.docs, acc.df, doc_lens, block, &mut acc.table)
+                    .with_context(|| format!("단어 {term:?}"))?;
+            }
             bytes.add(
                 acc.df,
+                acc.table.len(),
                 acc.docs.len(),
                 split.then_some(acc.fields.len()),
                 acc.positions.len(),
@@ -1237,13 +1468,13 @@ where
     Ok(builder.to_bytes()?.0)
 }
 
-/// 분석한 문서 하나: 토큰 열과(판 2 면) 토큰마다 필드 번호.
+/// 분석한 문서 하나: 토큰 열과(필드 색인이면) 토큰마다 필드 번호.
 struct Analyzed {
     tokens: Vec<Token>,
     fields: Vec<u8>,
 }
 
-/// 글들을 `threads` 스레드로 분석한다(결과는 입력 순서). `single` 이면 글 전체를 한 번에 분석하고(판 1 과 같은 길),
+/// 글들을 `threads` 스레드로 분석한다(결과는 입력 순서). `single` 이면 글 전체를 한 번에 분석하고(필드 없는 길),
 /// 아니면 [`Layout::tokens`] 로 필드 열을 만들어 위치로 합친다. 어느 쪽이든 문서마다 분석은 한 번이다.
 fn analyze(
     analyzer: &Analyzer,
@@ -1321,20 +1552,22 @@ impl AsRef<[u8]> for Shared {
     }
 }
 
-/// 읽기 전용 색인. 열 때 체크섬과 구조(구역 경계·id 오프셋·Σ dl, 판 2 면 필드 길이)를 확인한다.
+/// 읽기 전용 색인. 열 때 체크섬과 구조(구역 경계·id 오프셋·Σ dl, 필드 색인이면 필드 길이)를 확인한다.
 pub struct Index {
     data: Arc<Vec<u8>>,
     header: Header,
     fst: fst::Map<Shared>,
     postings: std::ops::Range<usize>,
     doc_lens: std::ops::Range<usize>,
-    /// 필드 길이 구역(판 1 이면 빈 범위)
+    /// 필드 길이 구역(필드가 하나면 빈 범위)
     field_lens: std::ops::Range<usize>,
     id_offsets: std::ops::Range<usize>,
     ids: std::ops::Range<usize>,
     layout: Layout,
-    /// 필드마다(번호 순, 본문이 마지막) Σ len_f. 판 1 은 [총 토큰 수].
+    /// 필드마다(번호 순, 본문이 마지막) Σ len_f. 필드가 하나면 [총 토큰 수].
     field_totals: Vec<u64>,
+    /// 블록 표가 있는 df 의 문턱: 판 3 은 B(df > B 면 표가 있다), 판 1·2 는 `u32::MAX`(표가 없다).
+    table_threshold: u32,
 }
 
 impl Index {
@@ -1381,7 +1614,8 @@ impl Index {
             at = end;
         }
         ensure!(at == bytes.len() as u64, "마지막 구역 뒤에 바이트가 남는다");
-        let field_lens = if header.fields.is_some() {
+        let field_lens = if header.version != FORMAT_VERSION_SINGLE {
+            // 판 2·3. 필드가 하나인 판 3 은 길이 0 인 구역이다.
             ranges.remove(3)
         } else {
             ranges[2].end..ranges[2].end
@@ -1416,6 +1650,7 @@ impl Index {
             .fields
             .as_ref()
             .map_or(Layout::Single, |fields| fields.layout);
+        let table_threshold = header.block_size().unwrap_or(u32::MAX);
         let mut index = Self {
             header,
             fst,
@@ -1427,6 +1662,7 @@ impl Index {
             data,
             layout,
             field_totals: Vec::new(),
+            table_threshold,
         };
         let mut total = 0u64;
         let mut totals = vec![0u64; fields];
@@ -1479,12 +1715,22 @@ impl Index {
         self.header.arm
     }
 
-    /// 필드 규칙. 판 1 이면 `single`.
+    /// 형식 판(1·2·3).
+    pub fn format_version(&self) -> u32 {
+        self.header.version
+    }
+
+    /// 블록 표의 블록 크기 B(판 3). 판 1·2 면 `None`(블록 표가 없다).
+    pub fn block_size(&self) -> Option<u32> {
+        self.header.block_size()
+    }
+
+    /// 필드 규칙. 필드가 하나면 `single`.
     pub fn layout(&self) -> Layout {
         self.layout
     }
 
-    /// 필드 수(판 1 은 1). 본문이 마지막 번호다.
+    /// 필드 수(single 은 1). 본문이 마지막 번호다.
     pub fn num_fields(&self) -> usize {
         self.field_totals.len()
     }
@@ -1510,7 +1756,7 @@ impl Index {
         }
     }
 
-    /// 필드 `field` 의 Σ len_f(번호 순, 본문이 마지막). 판 1 의 필드 0 은 총 토큰 수다.
+    /// 필드 `field` 의 Σ len_f(번호 순, 본문이 마지막). single 의 필드 0 은 총 토큰 수다.
     pub fn field_total(&self, field: usize) -> Result<u64> {
         self.field_totals
             .get(field)
@@ -1607,6 +1853,16 @@ impl Index {
         let mut pos = usize::try_from(offset).context("포스팅 오프셋이 넘친다")?;
         ensure!(pos < bytes.len(), "포스팅 오프셋 {offset} 이 구역 밖이다");
         let df = vbyte::decode(bytes, &mut pos)?;
+        let table = if df > self.table_threshold {
+            let len = vbyte::decode(bytes, &mut pos)? as usize;
+            let end = pos.checked_add(len).context("블록 표 길이가 넘친다")?;
+            ensure!(end <= bytes.len(), "블록 표가 구역 밖으로 나간다");
+            let table = &bytes[pos..end];
+            pos = end;
+            table
+        } else {
+            &[]
+        };
         let block = vbyte::decode(bytes, &mut pos)? as usize;
         let field_block = if self.header.fields.is_some() {
             vbyte::decode(bytes, &mut pos)? as usize
@@ -1622,6 +1878,8 @@ impl Index {
         ensure!(df >= 1 && df <= self.header.docs, "df {df} 가 1..=N 밖이다");
         Ok(TermPostings {
             df,
+            table,
+            table_threshold: self.table_threshold,
             docs: &bytes[pos..docs_end],
             fields: &bytes[docs_end..fields_end],
             outside: (self.num_fields() - 1) as u8,
@@ -1642,9 +1900,100 @@ impl Index {
         Ok(())
     }
 
-    /// 파일의 구역별 크기. 포스팅을 모두 훑어 머리·문서 블록·필드 블록·위치 블록을 나눈다.
+    /// 파일의 구역별 크기. 포스팅을 모두 훑어 머리·블록 표·문서 블록·필드 블록·위치 블록을 나눈다.
     pub fn section_bytes(&self) -> Result<SectionBytes> {
         Ok(self.check_invariants()?.bytes)
+    }
+
+    /// **호환 시험 전용이다. 제품 경로에서 부르지 않는다.** 문서·필드·위치 부호화를 바꾸는 판에서 지운다(그 판은
+    /// 옛 판 바탕 병합을 거부하므로 이 함수가 뜻을 잃는다).
+    ///
+    /// 이 색인을 블록 표가 없는 옛 판으로 다시 쓴 바이트: 필드가 하나면 판 1, 둘 이상이면 판 2 다. 단어·문서 블록·
+    /// 필드 블록·위치 블록·문서 길이·필드 길이·id·fingerprint 는 그대로이고, 헤더 꼴과 항목 머리만 옛 판의 것이다.
+    /// 판 1·2 색인이면 원래 바이트가 그대로 나온다.
+    ///
+    /// 호환 시험(판 1·2 바탕의 병합, 판 1 캐시의 CLI 이주)이 옛 색인을 만들 때 쓴다. 이 코드는 옛 판을 새로 빌드하지
+    /// 않는다([`Builder`] 는 늘 판 3). 바뀌기 전 코드가 같은 입력으로 쓴 바이트와 같다는 것은 `tests/format_v3.rs` 의
+    /// 고정 픽스처가 묶는다. 사전·포스팅은 열 때처럼 믿고 옮긴다(깨진 색인이면 깨진 대로 옮기거나 오류다).
+    #[doc(hidden)]
+    pub fn to_legacy_bytes(&self) -> Result<Vec<u8>> {
+        use fst::Streamer;
+        let split = self.header.fields.is_some();
+        let section = &self.data[self.postings.clone()];
+        let mut terms: Vec<(Vec<u8>, u64)> = Vec::with_capacity(self.header.terms as usize);
+        let mut stream = self.fst.stream();
+        while let Some((term, offset)) = stream.next() {
+            terms.push((term.to_vec(), offset));
+        }
+        let mut fst_builder = fst::MapBuilder::memory();
+        let mut postings = Vec::with_capacity(section.len());
+        for (i, (term, offset)) in terms.iter().enumerate() {
+            let entry = self.postings_at(*offset)?;
+            // 위치 블록은 다음 항목 바로 앞에서 끝난다.
+            let positions_start = section.len() - entry.tail.len();
+            let end = terms.get(i + 1).map_or(section.len() as u64, |next| next.1) as usize;
+            let positions = section
+                .get(positions_start..end)
+                .context("항목 오프셋이 순서대로가 아니다")?;
+            fst_builder
+                .insert(term, postings.len() as u64)
+                .map_err(|e| anyhow!("fst 사전: {e}"))?;
+            vbyte::encode(entry.df, &mut postings);
+            vbyte::encode(entry.docs.len() as u32, &mut postings);
+            if split {
+                vbyte::encode(entry.fields.len() as u32, &mut postings);
+            }
+            postings.extend_from_slice(entry.docs);
+            postings.extend_from_slice(entry.fields);
+            postings.extend_from_slice(positions);
+        }
+        let fst = fst_builder
+            .into_inner()
+            .map_err(|e| anyhow!("fst 사전: {e}"))?;
+        let mut header = Header {
+            version: if split {
+                FORMAT_VERSION_FIELDS
+            } else {
+                FORMAT_VERSION_SINGLE
+            },
+            block_log2: None,
+            checksum: [0; 32],
+            ..self.header.clone()
+        };
+        let field_lens = &self.data[self.field_lens.clone()];
+        let lens = [
+            fst.len() as u64,
+            postings.len() as u64,
+            self.doc_lens.len() as u64,
+            self.id_offsets.len() as u64,
+            self.ids.len() as u64,
+        ];
+        let mut at = header.byte_len() as u64;
+        for (i, len) in lens.into_iter().enumerate() {
+            if i == Section::IdOffsets as usize
+                && let Some(fields) = &mut header.fields
+            {
+                fields.lens = (at, field_lens.len() as u64);
+                at += field_lens.len() as u64;
+            }
+            header.sections[i] = (at, len);
+            at += len;
+        }
+        let mut out = header.to_bytes();
+        out.reserve(at as usize - out.len());
+        out.extend_from_slice(&fst);
+        out.extend_from_slice(&postings);
+        out.extend_from_slice(&self.data[self.doc_lens.clone()]);
+        out.extend_from_slice(field_lens);
+        out.extend_from_slice(&self.data[self.id_offsets.clone()]);
+        out.extend_from_slice(&self.data[self.ids.clone()]);
+        debug_assert_eq!(out.len() as u64, at);
+        let mut hasher = Sha256::new();
+        hasher.update(&out[..8]);
+        hasher.update(&out[40..]);
+        let checksum: [u8; 32] = hasher.finalize().into();
+        out[CHECKSUM].copy_from_slice(&checksum);
+        Ok(out)
     }
 
     /// 색인 전체를 디코딩해 불변조건을 확인한다.
@@ -1652,9 +2001,13 @@ impl Index {
     /// - 포스팅: 1 ≤ df ≤ N, 문서 블록의 문서 수 = df, docid 엄격 증가·N 미만, tf ≥ 1.
     /// - 위치: 문서마다 tf 개, 엄격 증가. 위치 블록이 다음 항목 바로 앞에서 끝난다.
     /// - 길이: 문서마다 Σ tf = dl, Σ dl = 총 토큰 수.
-    /// - 판 2 의 필드(I-1·I-2): 필드 블록의 docid 는 문서 블록의 docid 의 부분집합이고 엄격 증가, mask ≠ 0(본문 밖
+    /// - 필드(F ≥ 2, I-1·I-2): 필드 블록의 docid 는 문서 블록의 docid 의 부분집합이고 엄격 증가, mask ≠ 0(본문 밖
     ///   필드 tf 가 하나 이상 ≥ 1), Σ 본문 밖 tf_f ≤ tf. 문서·필드마다 Σ_t tf_f = len_f(본문은 dl − Σ 라 Σ tf = dl 에서
     ///   따라 나온다). 열 때 Σ 본문 밖 len_f ≤ dl 을 봤으므로 Σ_f len_f = dl 이다.
+    /// - 블록 표(판 3, df > B 인 단어): 블록 수 = ⌈df/B⌉(표 바이트가 정확히 그만큼의 칸이다), 블록마다 그 블록만 디코드한
+    ///   포스팅 수 = B(마지막은 남는 만큼)이고 마지막 docid = last_j, 블록 바이트 수의 합 = 문서 블록 길이, 블록 max tf·
+    ///   min dl 이 블록에서 센 값과 **같다**(이하가 아니다), 단어 max tf·min dl = 블록 값의 max·min. 블록마다 앞 블록의
+    ///   last 에서 디코드를 시작하므로, 이것이 맞으면 블록을 이어 읽은 열은 문서 블록을 처음부터 읽은 열과 같다.
     pub fn check_invariants(&self) -> Result<InvariantReport> {
         let n = self.header.docs;
         let outside = self.num_fields() - 1;
@@ -1671,6 +2024,11 @@ impl Index {
         let postings_len = self.postings.len() as u64;
         let mut expected_offset = 0u64;
         let mut heads = 0u64;
+        let mut tables = 0u64;
+        let mut block_report = BlockReport {
+            block_size: self.block_size().unwrap_or(0),
+            ..BlockReport::default()
+        };
         let mut doc_blocks = 0u64;
         let mut field_blocks = 0u64;
         let mut position_blocks = 0u64;
@@ -1719,6 +2077,13 @@ impl Index {
                     "단어 {term_text:?}: 문서 블록의 문서 수 {count} 가 df {} 와 다르다",
                     postings.df
                 );
+                if let Some(table) = postings
+                    .blocks()
+                    .with_context(|| format!("단어 {term_text:?} 의 블록 표"))?
+                {
+                    self.check_block_table(&postings, &table, &mut block_report)
+                        .with_context(|| format!("단어 {term_text:?} 의 블록 표"))?;
+                }
                 // 필드 블록: docid 가 문서 블록에 있고(부분집합), Σ 본문 밖 tf_f ≤ tf.
                 let mut reader = postings.fields();
                 let mut at = 0usize;
@@ -1753,7 +2118,8 @@ impl Index {
                     expected_offset <= postings_len,
                     "단어 {term_text:?} 의 항목이 포스팅 구역 밖으로 나간다"
                 );
-                heads += head_len as u64;
+                heads += (head_len - postings.table.len()) as u64;
+                tables += postings.table.len() as u64;
                 doc_blocks += postings.docs.len() as u64;
                 field_blocks += postings.fields.len() as u64;
                 position_blocks += position_len as u64;
@@ -1793,11 +2159,13 @@ impl Index {
         report.total_tokens = total;
         let [terms, postings, doc_lens, id_offsets, ids] = self.header.sections.map(|(_, len)| len);
         let split = self.header.fields.is_some();
+        let v3 = self.header.block_log2.is_some();
         report.bytes = SectionBytes {
             header: self.header.byte_len() as u64,
             terms_fst: terms,
             postings,
             postings_heads: heads,
+            block_tables: v3.then_some(tables),
             doc_blocks,
             field_blocks: split.then_some(field_blocks),
             position_blocks,
@@ -1808,7 +2176,71 @@ impl Index {
             total: self.size(),
         };
         report.fields = split.then_some(fields_report);
+        report.blocks = v3.then_some(block_report);
         Ok(report)
+    }
+
+    /// 단어 하나의 블록 표를 블록마다 그 블록만 디코드해 대조한다([`Index::check_invariants`] 의 블록 표 항목).
+    fn check_block_table(
+        &self,
+        postings: &TermPostings<'_>,
+        table: &BlockTable<'_>,
+        report: &mut BlockReport,
+    ) -> Result<()> {
+        let n = self.header.docs;
+        let mut blocks = table.blocks();
+        let (mut term_tf, mut term_dl) = (0u32, u32::MAX);
+        let mut seen = 0u32;
+        while let Some(block) = blocks.next_block()? {
+            let mut reader = postings.block_docs(&block)?;
+            let (mut count, mut max_tf, mut min_dl) = (0u32, 0u32, u32::MAX);
+            let mut last = None;
+            while let Some((doc, tf)) = reader.next_doc()? {
+                ensure!(doc < n, "블록 {}: docid {doc} ≥ N {n}", block.index);
+                max_tf = max_tf.max(tf);
+                min_dl = min_dl.min(self.dl(doc));
+                count += 1;
+                last = Some(doc);
+            }
+            ensure!(
+                count == block.docs,
+                "블록 {}: 포스팅이 {count} 개다({} 개여야 한다)",
+                block.index,
+                block.docs
+            );
+            ensure!(
+                last == Some(block.last),
+                "블록 {}: 마지막 docid {last:?} 가 표의 last {} 와 다르다",
+                block.index,
+                block.last
+            );
+            ensure!(
+                (max_tf, min_dl) == (block.max_tf, block.min_dl),
+                "블록 {}: 블록에서 센 (max tf, min dl) ({max_tf}, {min_dl}) 가 표의 ({}, {}) 와 다르다",
+                block.index,
+                block.max_tf,
+                block.min_dl
+            );
+            term_tf = term_tf.max(max_tf);
+            term_dl = term_dl.min(min_dl);
+            seen += count;
+            report.blocks += 1;
+        }
+        ensure!(
+            seen == postings.df,
+            "블록 포스팅의 합 {seen} 이 df {} 와 다르다",
+            postings.df
+        );
+        ensure!(
+            (term_tf, term_dl) == (table.max_tf(), table.min_dl()),
+            "단어 (max tf, min dl) 이 표에는 ({}, {}) 인데 블록 값의 max·min 은 ({term_tf}, {term_dl}) 이다",
+            table.max_tf(),
+            table.min_dl()
+        );
+        report.terms += 1;
+        report.postings += u64::from(postings.df);
+        report.bytes += postings.table.len() as u64;
+        Ok(())
     }
 }
 
@@ -1820,12 +2252,30 @@ pub struct InvariantReport {
     pub positions: u64,
     pub total_tokens: u64,
     pub bytes: SectionBytes,
-    /// 판 2 의 필드 블록 집계. 판 1 이면 없다.
+    /// 필드 블록 집계(F ≥ 2). 필드가 하나면 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<FieldReport>,
+    /// 블록 표 집계(판 3). 판 1·2 면 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<BlockReport>,
 }
 
-/// 판 2 색인의 필드 블록 집계([`InvariantReport::fields`]).
+/// 판 3 색인의 블록 표 집계([`InvariantReport::blocks`]).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BlockReport {
+    /// 블록 크기 B
+    pub block_size: u32,
+    /// 블록 표가 있는 단어 수(df > B)
+    pub terms: u64,
+    /// 그 단어들의 블록 수
+    pub blocks: u64,
+    /// 그 단어들의 포스팅 수
+    pub postings: u64,
+    /// 블록 표 바이트(머리의 표 길이 VByte 는 빼고, 단어 max tf·min dl 은 넣는다)
+    pub bytes: u64,
+}
+
+/// 필드 색인(F ≥ 2)의 필드 블록 집계([`InvariantReport::fields`]).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FieldReport {
     pub layout: &'static str,
@@ -1844,8 +2294,12 @@ pub struct FieldReport {
 pub struct TermPostings<'a> {
     /// 문서 빈도
     pub df: u32,
+    /// 블록 표 바이트(판 3 에서 df > B 인 단어). 없으면 비었다.
+    table: &'a [u8],
+    /// 판 3 이면 B(df > B 인 단어만 표가 있다), 판 1·2 면 `u32::MAX`.
+    table_threshold: u32,
     docs: &'a [u8],
-    /// 필드 블록(판 1 이면 비었다)
+    /// 필드 블록(필드가 하나면 비었다)
     fields: &'a [u8],
     /// 본문 밖 필드 수(F − 1)
     outside: u8,
@@ -1864,7 +2318,7 @@ impl<'a> TermPostings<'a> {
         }
     }
 
-    /// 필드 블록 읽개: 본문 밖 필드에 이 단어가 있는 문서마다 (docid, 본문 밖 필드별 tf). 판 1 이면 바로 끝난다.
+    /// 필드 블록 읽개: 본문 밖 필드에 이 단어가 있는 문서마다 (docid, 본문 밖 필드별 tf). 필드가 하나면 바로 끝난다.
     pub fn fields(&self) -> FieldReader<'a> {
         FieldReader::new(self.fields, self.outside as usize)
     }
@@ -1882,7 +2336,57 @@ impl<'a> TermPostings<'a> {
         self.docs
     }
 
-    /// 필드 블록 바이트(판 1 이면 비었다).
+    /// 블록 표 바이트(판 3 에서 df > B 인 단어). 없으면 비었다.
+    pub fn block_table(&self) -> &'a [u8] {
+        self.table
+    }
+
+    /// 블록 표(판 3 에서 df > B 인 단어). 판 1·2 이거나 df ≤ B 면 `None` 이다. 단어 max tf·min dl 은 여기서 읽고,
+    /// 블록 칸은 [`BlockTable::blocks`] 가 docid 순서로 읽는다.
+    pub fn blocks(&self) -> Result<Option<BlockTable<'a>>> {
+        if self.df <= self.table_threshold {
+            return Ok(None);
+        }
+        let mut pos = 0;
+        let max_tf = vbyte::decode(self.table, &mut pos)?;
+        let min_dl = vbyte::decode(self.table, &mut pos)?;
+        ensure!(
+            max_tf >= 1 && min_dl >= 1,
+            "블록 표의 단어 max tf {max_tf}·min dl {min_dl} 가 1 보다 작다"
+        );
+        Ok(Some(BlockTable {
+            max_tf,
+            min_dl,
+            block_size: self.table_threshold,
+            df: self.df,
+            doc_block_len: self.docs.len(),
+            entries: &self.table[pos..],
+        }))
+    }
+
+    /// 블록 `block` 의 포스팅만 읽는 문서 블록 읽개. 블록의 첫 포스팅은 앞 블록의 마지막 docid(`block.prev_last`)와의
+    /// 간격이라 그 값에서 디코드를 시작한다(첫 블록은 docid 그대로). `block` 은 이 단어의 블록 표에서 읽은 칸이어야
+    /// 한다. 여기서는 바이트 범위만 확인한다.
+    pub fn block_docs(&self, block: &Block) -> Result<DocReader<'a>> {
+        let start = block.start as usize;
+        let end = start
+            .checked_add(block.bytes as usize)
+            .context("블록 바이트 범위가 넘친다")?;
+        ensure!(
+            end <= self.docs.len(),
+            "블록 {} 의 바이트 범위 {start}..{end} 가 문서 블록({} B) 밖이다",
+            block.index,
+            self.docs.len()
+        );
+        Ok(DocReader {
+            bytes: &self.docs[start..end],
+            pos: 0,
+            doc: block.prev_last.unwrap_or(0),
+            first: block.prev_last.is_none(),
+        })
+    }
+
+    /// 필드 블록 바이트(필드가 하나면 비었다).
     pub fn field_block(&self) -> &'a [u8] {
         self.fields
     }
@@ -1957,10 +2461,162 @@ impl DocReader<'_> {
     }
 }
 
+/// 단어 하나의 블록 표(판 3, df > B). [`TermPostings::blocks`] 가 낸다. 꼴은 모듈 문서 "블록 표".
+#[derive(Debug, Clone, Copy)]
+pub struct BlockTable<'a> {
+    max_tf: u32,
+    min_dl: u32,
+    block_size: u32,
+    df: u32,
+    doc_block_len: usize,
+    /// 단어 max tf·min dl 뒤의 블록 칸 바이트
+    entries: &'a [u8],
+}
+
+impl<'a> BlockTable<'a> {
+    /// 단어 전체의 max tf(블록 max tf 의 최댓값).
+    pub fn max_tf(&self) -> u32 {
+        self.max_tf
+    }
+
+    /// 단어 전체의 min dl(블록 min dl 의 최솟값).
+    pub fn min_dl(&self) -> u32 {
+        self.min_dl
+    }
+
+    /// 블록 크기 B.
+    pub fn block_size(&self) -> u32 {
+        self.block_size
+    }
+
+    /// 블록 수 ⌈df / B⌉.
+    pub fn num_blocks(&self) -> u32 {
+        self.df.div_ceil(self.block_size)
+    }
+
+    /// 블록 칸을 docid 순서로 읽는 읽개. 표는 VByte 순차라 앞으로만 읽는다.
+    pub fn blocks(&self) -> BlockReader<'a> {
+        BlockReader {
+            entries: self.entries,
+            pos: 0,
+            index: 0,
+            num_blocks: self.num_blocks(),
+            block_size: self.block_size,
+            df: self.df,
+            doc_block_len: self.doc_block_len,
+            prev_last: None,
+            start: 0,
+        }
+    }
+}
+
+/// 블록 표의 한 칸(블록 하나).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Block {
+    /// 블록 번호(0부터)
+    pub index: u32,
+    /// 앞 블록의 마지막 docid. 첫 블록이면 `None`. 블록의 첫 포스팅은 문서 블록에 이 값과의 간격으로 적혀 있다(첫
+    /// 블록은 docid 그대로).
+    pub prev_last: Option<u32>,
+    /// 이 블록의 마지막 docid
+    pub last: u32,
+    /// 문서 블록 안에서 이 블록이 시작하는 바이트(앞 블록 바이트 수의 합)
+    pub start: u32,
+    /// 이 블록의 문서 블록 바이트 수
+    pub bytes: u32,
+    /// 이 블록의 포스팅 수(마지막 블록 말고는 B)
+    pub docs: u32,
+    /// 블록 안 tf 의 최댓값
+    pub max_tf: u32,
+    /// 블록 안 문서 길이(문서 길이 구역의 dl)의 최솟값
+    pub min_dl: u32,
+}
+
+/// 블록 표 칸 읽개([`BlockTable::blocks`]).
+pub struct BlockReader<'a> {
+    entries: &'a [u8],
+    pos: usize,
+    index: u32,
+    num_blocks: u32,
+    block_size: u32,
+    df: u32,
+    doc_block_len: usize,
+    prev_last: Option<u32>,
+    start: usize,
+}
+
+impl BlockReader<'_> {
+    /// 다음 블록 칸. 블록 ⌈df/B⌉ 개를 다 읽으면 `None` 이다. 다음은 깨진 표라 오류다: 표 바이트가 블록 수와 맞지
+    /// 않는다(끝에 남거나 중간에 끊긴다), last 가 늘지 않는다, 블록 바이트 수가 0 이거나 바이트 수의 합이 문서 블록
+    /// 길이와 다르다, max tf·min dl 이 0 이다. 블록 안 포스팅과 맞는지는 [`Index::check_invariants`] 가 본다.
+    #[inline]
+    pub fn next_block(&mut self) -> Result<Option<Block>> {
+        if self.index == self.num_blocks {
+            ensure!(
+                self.pos == self.entries.len(),
+                "블록 표 끝에 바이트 {} 개가 남는다(블록 {} 개 뒤)",
+                self.entries.len() - self.pos,
+                self.num_blocks
+            );
+            return Ok(None);
+        }
+        let gap = vbyte::decode(self.entries, &mut self.pos)?;
+        let bytes = vbyte::decode(self.entries, &mut self.pos)?;
+        let max_tf = vbyte::decode(self.entries, &mut self.pos)?;
+        let min_dl = vbyte::decode(self.entries, &mut self.pos)?;
+        let last = match self.prev_last {
+            None => gap,
+            Some(prev) => {
+                ensure!(gap >= 1, "블록 표 칸 {} 의 last 간격이 0 이다", self.index);
+                prev.checked_add(gap).context("블록 표의 last 가 넘친다")?
+            }
+        };
+        ensure!(
+            bytes >= 1,
+            "블록 표 칸 {} 의 바이트 수가 0 이다",
+            self.index
+        );
+        ensure!(
+            max_tf >= 1 && min_dl >= 1,
+            "블록 표 칸 {} 의 max tf {max_tf}·min dl {min_dl} 가 1 보다 작다",
+            self.index
+        );
+        let end = self
+            .start
+            .checked_add(bytes as usize)
+            .context("블록 표의 바이트 수 합이 넘친다")?;
+        let final_block = self.index + 1 == self.num_blocks;
+        ensure!(
+            end <= self.doc_block_len && (!final_block || end == self.doc_block_len),
+            "블록 표의 바이트 수 합 {end} 가 문서 블록 길이 {} 와 맞지 않는다(칸 {})",
+            self.doc_block_len,
+            self.index
+        );
+        let block = Block {
+            index: self.index,
+            prev_last: self.prev_last,
+            last,
+            start: self.start as u32,
+            bytes,
+            docs: if final_block {
+                self.df - self.index * self.block_size
+            } else {
+                self.block_size
+            },
+            max_tf,
+            min_dl,
+        };
+        self.index += 1;
+        self.prev_last = Some(last);
+        self.start = end;
+        Ok(Some(block))
+    }
+}
+
 /// 본문 밖 필드별 tf(번호 0..F−1, 남는 칸은 0).
 pub type OutsideTfs = [u32; MAX_FIELDS - 1];
 
-/// 필드 블록 읽개(판 2, 부호화는 모듈 문서 "판 2").
+/// 필드 블록 읽개(F ≥ 2, 부호화는 모듈 문서 "필드 블록 (F ≥ 2)").
 pub struct FieldReader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -2055,7 +2711,7 @@ impl PositionReader<'_> {
     }
 }
 
-/// 헤더만 읽는다(체크섬은 확인하지 않는다). 판 1·2 모두.
+/// 헤더만 읽는다(체크섬은 확인하지 않는다). 판 1·2·3 모두.
 pub fn read_header(path: &Path) -> Result<Header> {
     use std::io::Read;
     let mut head = Vec::with_capacity(HEADER_LEN_FIELDS);
@@ -2089,7 +2745,7 @@ pub fn ensure_header(header: &Header, arm: Arm, analysis: &[u8; 32]) -> Result<(
     Ok(())
 }
 
-/// 헤더의 layout 과 layout fingerprint 를 기대값과 대조한다. `single` 은 판 1 색인을 기대한다.
+/// 헤더의 layout 과 layout fingerprint 를 기대값과 대조한다. `single` 은 필드가 하나인 색인(판 1 또는 판 3)을 기대한다.
 pub fn ensure_layout(header: &Header, layout: Layout) -> Result<()> {
     match &header.fields {
         None => ensure!(

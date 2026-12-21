@@ -1,7 +1,8 @@
 //! hapax 엔진(`hapax-core`)으로 MIRACL-ko 를 색인·검색하고, oracle 과 대조한다.
 //!
 //! 문서 글과 순서는 tantivy 베이스라인과 같다([`miracl::read_corpus`] — `제목\n본문`, 매니페스트 순서).
-//! 색인은 `$CACHE/miracl-ko/core-<arm>.idx`(layout `single`, 판 1)와 필드 색인 `core-<arm>-<layout>.idx`(판 2)다.
+//! 색인은 `$CACHE/miracl-ko/core-<arm>.idx`(layout `single`)와 필드 색인 `core-<arm>-<layout>.idx` 다. 지금 코드가
+//! 쓰는 색인은 둘 다 형식 판 3 이고, 판 3 전에 만든 판 1·2 색인도 그대로 읽는다.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -40,7 +41,7 @@ const MIRACL_INPUT_NO_TITLE: (&str, &str) = (
 
 /// 색인 글 규칙. `full` 은 지금 색인 글(노트 `파일 이름\n본문`, MIRACL `title\ntext`)이고, `no-title` 은 제목 줄을
 /// 뺀 글이다(설계안 3.1 의 A1). 노트는 [`hapax_core::corpus::file_text`](첫 줄이 파일 이름일 때만 뗀다), MIRACL 은
-/// `text` 만이다. `no-title` 은 layout `single`(판 1)에만 쓴다.
+/// `text` 만이다. `no-title` 은 layout `single` 에만 쓴다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum Text {
     #[default]
@@ -68,7 +69,7 @@ impl Text {
     pub fn check_layout(self, layout: Layout) -> Result<()> {
         ensure!(
             self == Self::Full || layout == Layout::Single,
-            "--text {} 는 --layout single 에만 쓴다(A1 은 BM25 판 1 색인이다)",
+            "--text {} 는 --layout single 에만 쓴다(A1 은 BM25 single 색인이다)",
             self.name()
         );
         Ok(())
@@ -99,7 +100,7 @@ pub(crate) fn index_checksum(index: &Index) -> String {
     hex(&index.header().checksum)
 }
 
-/// 색인 경로. `single`(판 1)은 `core-<arm>.idx` 그대로이고, 필드 색인(판 2)은 `core-<arm>-<layout>.idx` 라 판 1 과
+/// 색인 경로. `single` 은 `core-<arm>.idx` 그대로이고, 필드 색인은 `core-<arm>-<layout>.idx` 라 single 과
 /// 섞이지 않는다.
 pub fn index_path(data: &Path, arm: Arm, layout: Layout) -> PathBuf {
     data.join(index_file(arm, layout))
@@ -165,8 +166,8 @@ pub(crate) fn check_index_with(
     Ok(())
 }
 
-/// `core-index`: 색인을 만들고, 다시 열어 불변조건을 확인한다. `layout` 이 `single` 이 아니면 판 2(필드 색인)다.
-/// `compare_single` 이면 같은 분석기의 판 1 색인과 문서 블록·위치 블록·문서 길이·id 를 견준다(I-3). `text` 가
+/// `core-index`: 색인을 만들고, 다시 열어 불변조건을 확인한다. `layout` 이 `single` 이 아니면 필드 색인이다.
+/// `compare_single` 이면 같은 분석기의 single 색인과 문서 블록·위치 블록·문서 길이·id 를 견준다(I-3). `text` 가
 /// `no-title` 이면 본문만 색인한다(A1, `core-<arm>-notitle.idx`).
 pub fn core_index(
     data: &Path,
@@ -178,7 +179,7 @@ pub fn core_index(
 ) -> Result<Value> {
     ensure!(
         !(compare_single && layout == Layout::Single),
-        "--compare-single 은 판 2 필드 색인(--layout first-line·note)에만 쓴다 — single 은 판 1 이라 자기 자신과 견주게 된다"
+        "--compare-single 은 필드 색인(--layout first-line·note)에만 쓴다 — single 은 자기 자신과 견주게 된다"
     );
     text.check_layout(layout)?;
     miracl::verify(data)?;
@@ -239,7 +240,7 @@ pub fn core_index(
     Ok(out)
 }
 
-/// 판 2 색인이면 필드 블록 부호화의 크기 견줌을 더한다. F = 2(`first-line`)의 필드 블록은 본문 밖 필드가 하나라
+/// 필드 색인이면 필드 블록 부호화의 크기 견줌을 더한다. F = 2(`first-line`)의 필드 블록은 본문 밖 필드가 하나라
 /// 있음 표지(mask 비트)가 늘 1 이다. 그 비트를 tf 1 표지로 쓰면(지금 부호화) tf_0 = 1 인 항목마다 tf 바이트 하나를
 /// 아낀다. `mask_and_tf` 는 설계안 그대로(mask 비트 + tf 를 늘 적는) 부호화의 크기다.
 pub(crate) fn add_field_sizes(out: &mut Value, report: &index::InvariantReport) {
@@ -256,14 +257,14 @@ pub(crate) fn add_field_sizes(out: &mut Value, report: &index::InvariantReport) 
     }
 }
 
-/// I-3: 판 2 색인 `fields` 의 단어마다 문서 블록·위치 블록 바이트, df 가 판 1 색인 `single` 과 같고, 단어 집합·N·Σ dl·
+/// I-3: 필드 색인 `fields` 의 단어마다 문서 블록·위치 블록 바이트, df 가 single 색인 `single` 과 같고, 단어 집합·N·Σ dl·
 /// 문서 길이·외부 id 도 같은지 본다. 다르면 첫 어긋남으로 실패한다.
 pub(crate) fn compare_blocks(single: &Index, fields: &Index) -> Result<Value> {
     ensure!(
         single.num_terms() == fields.num_terms()
             && single.num_docs() == fields.num_docs()
             && single.total_tokens() == fields.total_tokens(),
-        "단어 수·N·Σ dl 이 다르다: 판 1 ({}, {}, {}), 판 2 ({}, {}, {})",
+        "단어 수·N·Σ dl 이 다르다: single ({}, {}, {}), 필드 ({}, {}, {})",
         single.num_terms(),
         single.num_docs(),
         single.total_tokens(),
@@ -278,7 +279,7 @@ pub(crate) fn compare_blocks(single: &Index, fields: &Index) -> Result<Value> {
         let text = String::from_utf8_lossy(term);
         let other = single
             .term(&text)?
-            .with_context(|| format!("판 1 색인에 단어 {text:?} 가 없다"))?;
+            .with_context(|| format!("single 색인에 단어 {text:?} 가 없다"))?;
         ensure!(postings.df == other.df, "단어 {text:?} 의 df 가 다르다");
         ensure!(
             postings.doc_block() == other.doc_block(),
@@ -382,7 +383,7 @@ pub(crate) fn variant_with(arm: Arm, text: Text, scorer: Scorer) -> String {
 
 pub struct SearchArgs {
     pub arm: Arm,
-    /// 색인의 layout(`single` 이면 판 1 색인)
+    /// 색인의 layout
     pub layout: Layout,
     /// 색인 글 규칙(`no-title` 이면 A1 색인 `core-<arm>-notitle.idx`)
     pub text: Text,
@@ -481,8 +482,8 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
         variant_with(args.arm, args.text, scorer),
         if args.tantivy_lengths { "-tlen" } else { "" }
     );
-    // 판 2 색인에서 낸 BM25(+) run 은 tag 가 판 1 run 과 같다(I-4 로 바이트를 견준다). 기본 파일 이름에만 색인의
-    // layout 을 붙여 판 1 run 을 덮지 않게 한다.
+    // 필드 색인에서 낸 BM25(+) run 은 tag 가 single run 과 같다(I-4 로 바이트를 견준다). 기본 파일 이름에만 색인의
+    // layout 을 붙여 single run 을 덮지 않게 한다.
     let on_layout = match (args.layout, scorer.fields()) {
         (Layout::Single, _) | (_, Some(_)) => String::new(),
         (layout, None) => format!("-on_{}", layout.name()),
@@ -593,7 +594,7 @@ fn miracl_condition(run: &MiraclRun<'_>, run_sha256: &str, topics_sha256: &str) 
     Ok(cond)
 }
 
-/// 색인 layout 이 `single` 이 아니면 JSON 객체에 `layout` 을 더한다(판 1 색인의 출력은 그 전과 같다).
+/// 색인 layout 이 `single` 이 아니면 JSON 객체에 `layout` 을 더한다(single 색인의 출력은 그 전과 같다).
 pub(crate) fn add_layout(object: &mut Value, layout: Layout) {
     if layout != Layout::Single
         && let Some(map) = object.as_object_mut()
@@ -1068,7 +1069,7 @@ mod tests {
             variant(Arm::M, f(&[1.0, 0.4], &[8.0, 1.0], Some(1.0))),
             "core-m-bm25f_first-line-k1_0.9-b_1_0.4-w_8_1-delta_1"
         );
-        // BM25(+)는 layout 과 상관없이 그 전 이름이다(판 2 색인에서 낸 run 의 tag 가 판 1 run 과 같다).
+        // BM25(+)는 layout 과 상관없이 그 전 이름이다(필드 색인에서 낸 run 의 tag 가 single run 과 같다).
         let bm25 = pick_scorer(Layout::FirstLine, 0.9, Some(0.4), &[], &[], None).unwrap();
         assert_eq!(variant(Arm::M, bm25), "core-m-k1_0.9-b_0.4");
         // 인자 짝.
@@ -1133,7 +1134,7 @@ mod tests {
         };
         let error = format!("{:#}", core_oracle_check(&nowhere, &args).unwrap_err());
         assert!(error.contains("title 의 w 0"), "{error}");
-        // --compare-single 은 판 2 에만(리뷰 r1 LOW-6). 말뭉치를 읽기 전에 멈춘다.
+        // --compare-single 은 필드 색인에만(리뷰 r1 LOW-6). 말뭉치를 읽기 전에 멈춘다.
         let error = format!(
             "{:#}",
             core_index(&nowhere, Arm::M, Layout::Single, Text::Full, 1, true).unwrap_err()
@@ -1228,7 +1229,7 @@ mod tests {
         };
         let none = || (Vec::new(), Vec::new());
 
-        // A0(BM25, 판 1): 기본값 칸(layout·text·scorer·tantivy_lengths)은 없다.
+        // A0(BM25, single 색인): 기본값 칸(layout·text·scorer·tantivy_lengths)은 없다.
         let (a0, cond) = search(
             "a0",
             Layout::Single,
@@ -1275,7 +1276,7 @@ mod tests {
         assert_eq!(cond["condition"]["corpus"], corpus);
         assert_eq!(cond["condition"]["variant"], "core-ws-notitle-k1_0.9-b_0.4");
 
-        // BM25F+ (판 2): 필드 색인의 checksum, 채점 칸은 노트 조건 파일과 같은 꼴(b 대신 field_b·field_w).
+        // BM25F+ (필드 색인): 필드 색인의 checksum, 채점 칸은 노트 조건 파일과 같은 꼴(b 대신 field_b·field_w).
         let fields = (vec![0.5, 0.4], vec![2.0, 1.0]);
         let (_, cond) = search(
             "fp",
@@ -1311,7 +1312,7 @@ mod tests {
         assert_eq!(cond["condition"]["variant"], "core-ws-k1_0.9-b_0.4-tlen");
         assert_eq!(cond["index_checksum"], a0_checksum);
 
-        // train split 과 판 2 색인에서 낸 BM25(field 인자 없음). topics_sha256 은 그 split 의 질의 파일이고, variant 는
+        // train split 과 필드 색인에서 낸 BM25(field 인자 없음). topics_sha256 은 그 split 의 질의 파일이고, variant 는
         // A0 와 같으며 layout·index_checksum 만 다르다.
         let train_topics = miracl::topics_path(&data, Split::Train);
         fs::write(&train_topics, "q9\t꽃 색\n").unwrap();

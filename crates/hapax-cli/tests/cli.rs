@@ -1678,6 +1678,135 @@ fn status_reports_each_arm() {
     assert!(human.contains("  m-mixed: 색인 없음"), "{human}");
 }
 
+/// 색인 형식 판 1 캐시의 늦은 이관(W5 PR 1). 판 3 전 코드가 쓴 캐시를 흉내 낸다: 지금 코드로 색인한 뒤 색인 파일을
+/// `Index::to_legacy_bytes`(판 3 → 판 1·2, `hapax-core` 의 `tests/format_v3.rs` 가 바뀌기 전 코드의 바이트와 같음을 본다)로
+/// 바꾸고 manifest 의 `index_checksum` 을 맞춘다. CLI 는 layout single 만 쓰므로 옛 판은 판 1 이다.
+/// - 열기는 다시 쓰지 않는다: `--refresh never` 와 바뀐 파일이 없는 `auto` 질의는 옛 판으로 답하고 파일이 그대로다.
+///   답은 판 3 으로 답할 때와 (경로, 점수 비트)까지 같다. 파일이 바뀌어도 `never` 는 옛 판으로 답한다(낡았다고 알린다).
+/// - 다음 병합 쓰기(파일이 바뀐 `auto` 질의)가 판 3 을 쓰고, 그 바이트는 `hapax index --full` 과 같다.
+/// - `hapax index` 는 늘 다시 색인하는(병합) 명령이라 바뀐 파일이 없어도 판 3 을 쓴다.
+/// - `hapax status` 가 판을 보인다.
+#[test]
+fn legacy_format_caches_migrate_on_the_next_merge() {
+    let answer = |r: &Value| -> Vec<(String, u64)> {
+        r["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                (
+                    h["path"].as_str().unwrap().to_owned(),
+                    h["score"].as_f64().unwrap().to_bits(),
+                )
+            })
+            .collect()
+    };
+    let status_line =
+        |f: &Fixture| String::from_utf8(f.ok(&["status", "--corpus", "t"]).stdout).unwrap();
+    for arm in ["ws", "m-mixed"] {
+        let f = Fixture::new();
+        basic(&f);
+        f.write("more.md", "rust 검색 엔진 노트 하나 더\n");
+        f.index(arm);
+        assert_eq!(index_version(&f, arm), index::FORMAT_VERSION);
+        let expected = answer(&f.search("rust 검색", &["--arm", arm, "--refresh", "never"]));
+        assert!(!expected.is_empty());
+
+        let legacy = downgrade_cache(&f, arm);
+        let status: Value =
+            serde_json::from_slice(&f.ok(&["status", "--corpus", "t", "--json"]).stdout).unwrap();
+        let row = status["arms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["arm"] == arm)
+            .unwrap()
+            .clone();
+        assert_eq!(row["fresh"], true, "{arm}");
+        assert_eq!(row["index_format"], index::FORMAT_VERSION_SINGLE, "{arm}");
+        let human = status_line(&f);
+        assert!(human.contains("형식 판 1"), "{human}");
+
+        // 열기는 다시 쓰지 않는다: never, 바뀐 파일 없는 auto.
+        for refresh in [&["--refresh", "never"][..], &[]] {
+            let mut extra = vec!["--arm", arm];
+            extra.extend_from_slice(refresh);
+            let r = f.search("rust 검색", &extra);
+            assert_eq!(r["refreshed"], false, "{arm} {refresh:?}");
+            assert_eq!(
+                answer(&r),
+                expected,
+                "{arm} {refresh:?}: 옛 판의 답 = 판 3 의 답"
+            );
+            assert!(
+                f.index_bytes(arm) == legacy,
+                "{arm} {refresh:?}: 쓰지 않는다"
+            );
+        }
+
+        // 파일이 바뀌면 never 는 옛 판으로 답하고(낡았다고 알린다) 파일을 쓰지 않는다.
+        f.write("more.md", "rust 검색 엔진 노트 하나 더, 고쳤다\n");
+        let r = f.search("rust 검색", &["--arm", arm, "--refresh", "never"]);
+        assert_eq!(r["index_stale"]["changed"], 1, "{arm}");
+        assert!(f.index_bytes(arm) == legacy, "{arm}: never 는 쓰지 않는다");
+
+        // 다음 병합 쓰기(파일이 바뀐 auto 질의)가 판 3 을 쓴다.
+        let r = f.search("rust 검색", &["--arm", arm]);
+        assert_eq!(r["refresh_kind"], "merge", "{arm}");
+        assert_eq!(index_version(&f, arm), index::FORMAT_VERSION, "{arm}");
+        Index::from_bytes(f.index_bytes(arm))
+            .unwrap()
+            .check_invariants()
+            .unwrap();
+        assert_same_as_full(&f, arm, "옛 판 바탕 auto 병합");
+        let human = status_line(&f);
+        assert!(
+            human.contains(&format!("형식 판 {}", index::FORMAT_VERSION)),
+            "{human}"
+        );
+
+        // hapax index 도 병합 쓰기다: 다시 옛 판으로 바꾸고, 파일을 고치지 않고 index.
+        let legacy = downgrade_cache(&f, arm);
+        let r = f.search("rust 검색", &["--arm", arm]);
+        assert_eq!(r["refreshed"], false, "{arm}");
+        assert!(f.index_bytes(arm) == legacy, "{arm}: 바뀐 것이 없는 auto");
+        let out = f.ok(&["index", "--corpus", "t", "--arm", arm, "--json"]);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["refresh_kind"], "merge", "{arm}");
+        assert_eq!(index_version(&f, arm), index::FORMAT_VERSION, "{arm}");
+        assert_same_as_full(&f, arm, "옛 판 바탕 hapax index");
+    }
+}
+
+/// 캐시의 판 3 색인을 같은 내용의 판 1 로 바꾸고 manifest 의 `index_checksum` 을 맞춘다. 판 1 바이트를 돌려준다.
+fn downgrade_cache(f: &Fixture, arm: &str) -> Vec<u8> {
+    let path = f.cache().join(format!("index-{arm}.idx"));
+    let v3 = f.index_bytes(arm);
+    let legacy = Index::from_bytes(v3.clone())
+        .unwrap()
+        .to_legacy_bytes()
+        .unwrap();
+    assert!(legacy.len() < v3.len());
+    fs::write(&path, &legacy).unwrap();
+    let header = index::read_header(&path).unwrap();
+    assert_eq!(header.version, index::FORMAT_VERSION_SINGLE);
+    let mut manifest = f.manifest(arm);
+    manifest["index_checksum"] = hex(&header.checksum).into();
+    fs::write(
+        f.cache().join(format!("manifest-{arm}.json")),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(f.pair_matches(arm));
+    legacy
+}
+
+fn index_version(f: &Fixture, arm: &str) -> u32 {
+    index::read_header(&f.cache().join(format!("index-{arm}.idx")))
+        .unwrap()
+        .version
+}
+
 /// manifest 에서 만든 시각을 뺀 것. 병합과 전체 재색인의 manifest 를 견줄 때 쓴다.
 fn manifest_without_time(f: &Fixture, arm: &str) -> Value {
     let mut manifest = f.manifest(arm);

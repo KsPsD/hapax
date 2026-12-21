@@ -1,3 +1,5 @@
 /target
 *.idx
 /data/private
+# 형식 호환 시험의 고정 픽스처(합성 말뭉치로 만든 색인 바이트, crates/hapax-core/tests/format_v3.rs)
+!/crates/hapax-core/tests/fixtures/*.idx

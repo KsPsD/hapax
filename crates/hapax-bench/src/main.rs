@@ -139,11 +139,11 @@ enum Command {
         keep_punct: bool,
     },
     /// hapax 엔진 색인을 만든다 → $CACHE/miracl-ko/core-<arm>.idx(베이스라인과 같은 문서 글·순서).
-    /// 다 쓰면 다시 열어 불변조건을 확인한다. `--layout` 이면 판 2 필드 색인 core-<arm>-<layout>.idx 다
+    /// 다 쓰면 다시 열어 불변조건을 확인한다. `--layout` 이면 필드 색인 core-<arm>-<layout>.idx 다
     CoreIndex {
         #[arg(long, value_enum)]
         arm: arms::EngineArm,
-        /// 필드 규칙. `single`(기본)은 판 1 색인 `core-<arm>.idx`, `first-line`·`note` 는 판 2 필드 색인
+        /// 필드 규칙. `single`(기본)은 single 색인 `core-<arm>.idx`, `first-line`·`note` 는 필드 색인
         /// `core-<arm>-<layout>.idx` 다
         #[arg(long, value_enum, default_value_t = Layout::Single)]
         layout: Layout,
@@ -151,7 +151,7 @@ enum Command {
         /// layout single 만)이다
         #[arg(long, value_enum, default_value_t = engine::Text::Full)]
         text: engine::Text,
-        /// 같은 분석기의 판 1 색인과 문서 블록·위치 블록·문서 길이·id 바이트를 견준다(I-3)
+        /// 같은 분석기의 single 색인과 문서 블록·위치 블록·문서 길이·id 바이트를 견준다(I-3)
         #[arg(long)]
         compare_single: bool,
         /// 분석 스레드 수(누적·쓰기는 한 스레드)
@@ -163,7 +163,7 @@ enum Command {
     CoreSearch {
         #[arg(long, value_enum)]
         arm: arms::EngineArm,
-        /// 필드 규칙. `single`(기본)은 판 1 색인 `core-<arm>.idx`, `first-line`·`note` 는 판 2 필드 색인
+        /// 필드 규칙. `single`(기본)은 single 색인 `core-<arm>.idx`, `first-line`·`note` 는 필드 색인
         /// `core-<arm>-<layout>.idx` 다
         #[arg(long, value_enum, default_value_t = Layout::Single)]
         layout: Layout,
@@ -207,7 +207,7 @@ enum Command {
     CoreOracleCheck {
         #[arg(long, value_enum)]
         arm: arms::EngineArm,
-        /// 필드 규칙. `single`(기본)은 판 1 색인 `core-<arm>.idx`, `first-line`·`note` 는 판 2 필드 색인
+        /// 필드 규칙. `single`(기본)은 single 색인 `core-<arm>.idx`, `first-line`·`note` 는 필드 색인
         /// `core-<arm>-<layout>.idx` 다
         #[arg(long, value_enum, default_value_t = Layout::Single)]
         layout: Layout,
@@ -595,7 +595,7 @@ enum Command {
         threads: usize,
     },
     /// W4 단계 조정(결정 028): `--tune bm25f` 는 first-line 색인에서 S1(w_title) → S2(b_title) → S3(k1 × b_body) →
-    /// S4(S1 선택의 이웃), `bm25`·`bm25-plus`(δ 1)는 판 1 색인에서 S3 만 돈다. 출발점은 고정 θ(k1 0.9, b 0.4, w 1),
+    /// S4(S1 선택의 이웃), `bm25`·`bm25-plus`(δ 1)는 single 색인에서 S3 만 돈다. 출발점은 고정 θ(k1 0.9, b 0.4, w 1),
     /// 목적은 nDCG@10, 동점 폭 0.005(출발점에 가까운 점, 그다음 작은 값). 단계별 격자 전체를 JSON 으로 낸다
     CoreStageTune {
         #[arg(long, value_enum)]
@@ -662,7 +662,7 @@ enum Command {
         corpus: PathBuf,
         #[arg(long, value_enum)]
         arm: arms::EngineArm,
-        /// 필드 규칙. `single`(기본)은 판 1 색인 `core-<arm>.idx`, `first-line`·`note` 는 판 2 필드 색인
+        /// 필드 규칙. `single`(기본)은 single 색인 `core-<arm>.idx`, `first-line`·`note` 는 필드 색인
         /// `core-<arm>-<layout>.idx` 다
         #[arg(long, value_enum, default_value_t = Layout::Single)]
         layout: Layout,
@@ -670,7 +670,7 @@ enum Command {
         /// layout single 만)이다
         #[arg(long, value_enum, default_value_t = engine::Text::Full)]
         text: engine::Text,
-        /// 같은 분석기의 판 1 색인과 문서 블록·위치 블록 바이트를 견준다(I-3, 집계만 낸다)
+        /// 같은 분석기의 single 색인과 문서 블록·위치 블록 바이트를 견준다(I-3, 집계만 낸다)
         #[arg(long)]
         compare_single: bool,
         #[arg(long, default_value_t = 4)]
@@ -683,7 +683,7 @@ enum Command {
         corpus: PathBuf,
         #[arg(long, value_enum)]
         arm: arms::EngineArm,
-        /// 필드 규칙. `single`(기본)은 판 1 색인 `core-<arm>.idx`, `first-line`·`note` 는 판 2 필드 색인
+        /// 필드 규칙. `single`(기본)은 single 색인 `core-<arm>.idx`, `first-line`·`note` 는 필드 색인
         /// `core-<arm>-<layout>.idx` 다
         #[arg(long, value_enum, default_value_t = Layout::Single)]
         layout: Layout,

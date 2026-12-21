@@ -1053,6 +1053,8 @@ pub struct ArmStatus {
     pub docs: Option<u32>,
     pub files: Option<usize>,
     pub index_bytes: Option<u64>,
+    /// 색인 헤더의 형식 판(1·2·3). 판 1 캐시는 다음 병합 쓰기(파일이 바뀐 `auto` 질의, `hapax index`) 때 판 3 이 된다.
+    pub index_format: Option<u32>,
     pub created_at: Option<String>,
     pub snapshot: Option<String>,
     pub stale: Option<StatusStale>,
@@ -1078,6 +1080,9 @@ pub fn status(corpus: &Corpus, arm: Arm, analysis: &str, current: &Scan) -> Resu
     lock.lock_shared().context("공유 잠금을 잡지 못했다")?;
     let (check, loaded) = inspect(corpus, arm, analysis, current);
     let index_bytes = fs::metadata(corpus.index_path(arm)).ok().map(|m| m.len());
+    let index_format = index::read_header(&corpus.index_path(arm))
+        .ok()
+        .map(|header| header.version);
     lock.unlock()?;
     let manifest = loaded.as_ref().map(|l| &l.manifest);
     Ok(ArmStatus {
@@ -1087,6 +1092,7 @@ pub fn status(corpus: &Corpus, arm: Arm, analysis: &str, current: &Scan) -> Resu
         docs: manifest.map(|m| m.docs),
         files: manifest.map(|m| m.files.len()),
         index_bytes,
+        index_format,
         created_at: manifest.map(|m| m.created_at.clone()),
         snapshot: loaded.as_ref().map(|l| l.snapshot().to_owned()),
         stale: (check.missing.is_none() && !check.fresh()).then_some(StatusStale {

@@ -15,7 +15,7 @@ hapax-bench core-index  --arm m [--threads 4]       # → $CACHE/miracl-ko/core-
 hapax-bench core-search --arm m --split dev --k1 0.9 --b 0.4 [--delta 1] [--k 100] [--out x.run]
 hapax-bench core-oracle-check --arm m --split train --split dev --queries 0 \
             --k1 1.2 --b 0.75 --k1 0.9 --b 0.4 [--delta 1]   # 엔진 top-100 = oracle top-100 (docid·점수 비트)
-hapax-bench core-index  --arm m-mixed --layout first-line [--compare-single]   # 판 2 필드 색인 core-m-mixed-first-line.idx
+hapax-bench core-index  --arm m-mixed --layout first-line [--compare-single]   # 필드 색인 core-m-mixed-first-line.idx
 hapax-bench core-search --arm m-mixed --layout first-line --split dev --k1 0.9 --field-b 0.5,0.4 --field-w 2,1 [--delta 1]
 hapax-bench core-oracle-check --arm m-mixed --layout first-line --split train --split dev --queries 0 \
             --k1 0.9 --field-b 0.5,0.4 --field-w 2,1 [--delta 1]   # BM25F(+) 엔진 = oracle
@@ -57,7 +57,7 @@ hapax-bench field-stats --arm m-mixed --arm m --layout first-line [--every 10] [
 - `core-tune` 은 색인 하나를 열어 격자의 (k1, b)마다 분할의 모든 질의를 돌리고 nDCG@10·Recall@20·Recall@100·MRR@10 을 낸다. 격자 기본값은 k1 ∈ {0.6, 0.9, 1.2, 1.5} × b ∈ {0.3, 0.4, 0.5, 0.6, 0.75}, 분할 기본값은 train 이다. nDCG@10 이 가장 큰 점을 고르고, 같으면 (0.9, 0.4)에 가까운 점(1/100 단위 정수 거리), 그래도 같으면 k1·b 가 작은 점이다. run 파일은 쓰지 않는다. 고른 점의 run 은 `core-search` 로 만든다.
 - `core-stage-tune` 은 W4 단계 조정(결정 028, 좌표 상승 한 바퀴)이다. 출발점은 고정 θ(k1 0.9, 모든 b_f 0.4, 모든 w_f 1, `w_body` 는 늘 1)다. 단계마다 그 단계의 좌표만 움직이고 나머지는 앞 단계의 선택을 쓴다. `core-tune` 의 출력·고르기 규칙은 그대로다(이전 결과 문서의 재현용).
   - `--tune bm25f`(F): `first-line` 색인. S1 `w_title` {1,2,3,5,8} → S2 `b_title` {0,0.4,0.75} → S3 `k1` {0.6,0.9,1.2,1.5} × `b_body` {0.3,0.4,0.5,0.6,0.75} → S4 S1 선택의 이웃(각 축 ±1칸, 격자 밖은 뺀다). 노트(`notes-core-tune`)는 `note` 색인이고 S1 에 `w_heading` {1,2,3,5}, S2 에 `b_heading` {0,0.4,0.75} 가 더해진다. FP 는 고른 θ 에 `--delta 1` 을 얹는다(출력의 `fp_search_args`, 다시 조정하지 않는다).
-  - `--tune bm25`(A0t)·`--tune bm25-plus`(P, δ 1): 판 1 색인에서 S3 격자(`k1` × `b`)만.
+  - `--tune bm25`(A0t)·`--tune bm25-plus`(P, δ 1): single 색인에서 S3 격자(`k1` × `b`)만.
   - 목적은 nDCG@10(판정 없는 문서는 0)이다. 그 단계 최댓값 M 에서 `M − x ≤ 0.005` 인 점은 동점이다(경계 포함, f64 끝자리 오차를 덮으려고 1e-12 를 더해 견준다). 동점이면 (1) 그 단계 출발점에 가까운 점(축마다 격자 칸 수 차이의 제곱합), (2) 그래도 같으면 좌표 순서대로 사전식으로 작은 값이다. 좌표 순서는 S1·S4 `w_title`, `w_heading` / S2 `b_title`, `b_heading` / S3 `k1`, `b_body`(BM25(+)는 `k1`, `b`)다.
   - 격자는 넓히지 않는다. 고른 점이 축의 첫 칸·끝 칸이면 단계의 `edge` 에 `low`·`high` 로 적는다(S4 는 S1 의 전체 격자 기준).
   - 출력 JSON: 단계마다 `axes`(좌표·격자), `start`, `points`(격자점마다 nDCG@10·Recall@20·Recall@100·MRR@10·judged@10), `max_ndcg10`, `ties`, `chosen`, `moved`, `edge`, 그 단계 뒤의 `theta`. 끝에 고른 θ(`chosen`)와 그 θ 의 run 을 만드는 인자(`search_args`)가 있다.
@@ -77,9 +77,9 @@ hapax-bench field-stats --arm m-mixed --arm m --layout first-line [--every 10] [
 - `--delta <δ>`(`core-search`·`core-oracle-check`·`notes-core-search`)는 BM25+ 의 δ 다([hapax-core 점수](../hapax-core/README.md#점수)). 유한한 0 이상(상한 1e6)이어야 하고, 음수·NaN·inf 는 거부한다. 빼면 BM25 그대로다.
   - 주면 run 이름·tag 의 variant 에 `-delta_<δ>` 를 붙인다(`core-m-k1_0.9-b_0.4-delta_1`, `--tantivy-lengths` 면 그 뒤에 `-tlen`). 출력 JSON 에 `scorer`(`bm25+`)·`delta` 를 더한다.
   - 빼면 run 이름·바이트·조건 파일·출력 JSON 이 `--delta` 가 생기기 전과 같다.
-- `--layout <single|first-line|note>`(`core-index`·`core-search`·`core-oracle-check`·`notes-core-index`·`notes-core-search`)는 색인의 필드 규칙이다([hapax-core 필드](../hapax-core/README.md#필드)). 기본 `single` 은 판 1 색인이고 파일 이름·출력이 그 전과 같다. `first-line`·`note` 는 판 2 필드 색인 `core-<팔>-<layout>.idx` 라 판 1 색인과 섞이지 않는다. 검색 명령은 색인 헤더의 layout·layout fingerprint 를 확인한다.
-  - `core-index`·`notes-core-index` 출력에는 구역 크기(`build.bytes`: 사전·포스팅 머리·문서 블록·필드 블록·위치 블록·문서 길이·필드 길이)와 `invariants.fields`(필드 블록 항목 수, 필드별 tf ≥ 1·tf = 1 쌍 수, 필드별 Σ len)가 있다. `first-line` 이면 `field_block_encodings` 가 지금 부호화(tf 1 표지)와 mask 비트 + tf 부호화의 크기를 견준다. `--compare-single` 은 같은 분석기의 판 1 색인과 단어마다 문서 블록·위치 블록 바이트와 문서 길이·id 를 견준다(I-3, 다르면 실패). 노트 쪽 출력은 집계뿐이다.
-  - 판 2 색인에서 낸 BM25(+) run 은 tag·바이트가 판 1 run 과 같다(I-4). `core-search` 의 기본 run 이름에만 `-on_<layout>` 을 붙여 판 1 run 을 덮지 않는다.
+- `--layout <single|first-line|note>`(`core-index`·`core-search`·`core-oracle-check`·`notes-core-index`·`notes-core-search`)는 색인의 필드 규칙이다([hapax-core 필드](../hapax-core/README.md#필드)). 기본 `single` 은 single 색인이고 파일 이름·출력이 그 전과 같다. `first-line`·`note` 는 필드 색인 `core-<팔>-<layout>.idx` 라 single 색인과 섞이지 않는다. 지금 코드가 쓰는 색인은 모두 형식 판 3(블록 표 포함)이고, 판 3 전에 만든 판 1·2 색인도 그대로 읽어 같은 결과를 낸다. 검색 명령은 색인 헤더의 layout·layout fingerprint 를 확인한다.
+  - `core-index`·`notes-core-index` 출력에는 구역 크기(`build.bytes`: 사전·포스팅 머리·블록 표·문서 블록·필드 블록·위치 블록·문서 길이·필드 길이), `invariants.blocks`(블록 크기 B, 표가 있는 단어·블록·포스팅 수, 표 바이트)와 `invariants.fields`(필드 블록 항목 수, 필드별 tf ≥ 1·tf = 1 쌍 수, 필드별 Σ len)가 있다. `first-line` 이면 `field_block_encodings` 가 지금 부호화(tf 1 표지)와 mask 비트 + tf 부호화의 크기를 견준다. `--compare-single` 은 같은 분석기의 single 색인과 단어마다 문서 블록·위치 블록 바이트와 문서 길이·id 를 견준다(I-3, 다르면 실패). 노트 쪽 출력은 집계뿐이다.
+  - 필드 색인에서 낸 BM25(+) run 은 tag·바이트가 single run 과 같다(I-4). `core-search` 의 기본 run 이름에만 `-on_<layout>` 을 붙여 single run 을 덮지 않는다.
 - `--field-b`·`--field-w`(쉼표 목록, 필드 번호 순 — `first-line` 은 title,body, `note` 는 title,heading,body)를 주면 BM25F 다(`--delta` 면 BM25F+, `--b` 는 주지 않는다). variant 는 `core-<팔>-bm25f_<layout>-k1_<k1>-b_<b…>-w_<w…>[-delta_<δ>]`, 출력·조건 파일에 `scorer`(`bm25f`·`bm25f+`)·`field_b`·`field_w`·`layout`(·`delta`)이 든다. `core-oracle-check` 는 `--k1`·`--field-b`·`--field-w` 를 같은 수만큼 짝지어 여러 θ 를 한 번에 본다. w_f 는 1e-6 이상 1e6 이하(0·NaN·inf 는 거부), b_f 는 0 이상 1 이하다.
 
 ## 캐시
@@ -98,7 +98,7 @@ hapax-bench field-stats --arm m-mixed --arm m --layout first-line [--every 10] [
 │   ├── index-ws/                   # index 가 만든 색인
 │   ├── index-m/
 │   ├── core-<팔>.idx               # core-index 가 만든 hapax 엔진 색인(파일 하나, ws·m·g·m-mixed)
-│   ├── core-<팔>-<layout>.idx      # core-index --layout first-line·note 가 만든 판 2 필드 색인
+│   ├── core-<팔>-<layout>.idx      # core-index --layout first-line·note 가 만든 필드 색인
 │   └── core-<팔>-notitle.idx       # core-index --text no-title 이 만든 A1 색인(본문만)
 └── runs/miracl-ko-<split>-<arm>.run
 ```
@@ -118,7 +118,7 @@ hapax-bench notes-search   --corpus corpus.json --arm m --topics topics.tsv --ou
 hapax-bench notes-analyze  --arm m-mixed --topics topics.tsv --out m-mixed.tokens.tsv   # 질의 토큰 열(qid 탭 토큰 공백 구분, ws·m·g·m-mixed)
 hapax-bench notes-core-index  --corpus corpus.json --arm g          # hapax 엔진 팔(ws·m·g·m-mixed)
 hapax-bench notes-core-search --corpus corpus.json --arm g --k1 0.9 --b 0.4 [--delta 1] --topics topics.tsv --out g.run
-hapax-bench notes-core-index  --corpus corpus.json --arm m-mixed --layout note [--compare-single]   # 판 2 필드 색인
+hapax-bench notes-core-index  --corpus corpus.json --arm m-mixed --layout note [--compare-single]   # 필드 색인
 hapax-bench notes-core-search --corpus corpus.json --arm m-mixed --layout note --k1 0.9 --field-b 0.4,0.4,0.4 --field-w 1,1,1 \
                               --topics topics.tsv --out f.run
 hapax-bench notes-fuse --corpus corpus.json --run g.run --run m.run [--allow-ragged] --out rrf-g-m.run   # RRF run

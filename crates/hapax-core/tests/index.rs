@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use hapax_core::analysis::{Analyzer, Arm, hex};
-use hapax_core::index::{self, HEADER_LEN, Index};
+use hapax_core::index::{self, DEFAULT_BLOCK_LOG2, HEADER_LEN, Index};
 use hapax_core::oracle::Oracle;
 use hapax_core::search::{Bm25, Hit, Searcher};
 use proptest::prelude::*;
@@ -86,7 +86,10 @@ fn invariants_hold_and_header_matches_input() {
             bytes.total
         );
         assert_eq!(
-            bytes.postings_heads + bytes.doc_blocks + bytes.position_blocks,
+            bytes.postings_heads
+                + bytes.block_tables.unwrap()
+                + bytes.doc_blocks
+                + bytes.position_blocks,
             bytes.postings
         );
     }
@@ -399,31 +402,63 @@ fn pinned_corpus() -> Vec<(String, String)> {
     docs
 }
 
-/// 작은 고정 말뭉치의 색인 바이트 sha256 을 두 arm 모두 묶는다(스레드 수와 무관하다). 문서 블록·위치·사전·헤더의
-/// 부호화가 바뀌면 이 값이 바뀐다. 그때는 `FORMAT_VERSION` 을 올리고 값을 고친다. 병합은 이전 색인의 바이트를 그대로
-/// 옮기므로, 판을 그대로 두면 이전 판이 쓴 색인과의 병합이 두 부호화를 섞는다(`src/index/merge.rs` 머리 주석).
-/// 분석이 바뀌어도 값이 바뀌지만, 그쪽은 `analysis_fingerprint_is_pinned` 가 먼저 알린다.
+/// 작은 고정 말뭉치의 색인 바이트 sha256 을 묶는다(스레드 수와 무관하다). 문서 블록·위치·사전·헤더·블록 표의 부호화가
+/// 바뀌면 이 값이 바뀐다. 그때는 `FORMAT_VERSION` 을 올리고 값을 고친다. 병합은 이전 색인의 바이트를 그대로 옮기므로,
+/// 판을 그대로 두면 이전 판이 쓴 색인과의 병합이 두 부호화를 섞는다(`src/index/merge.rs` 머리 주석). 분석이 바뀌어도
+/// 값이 바뀌지만, 그쪽은 `analysis_fingerprint_is_pinned` 가 먼저 알린다.
+///
+/// 판 3(W5 PR 1)에서 판 3 값을 새로 박았다. 헤더가 256 B 판 3 꼴이 되었고, df > B 인 단어 항목 머리에 블록 표가
+/// 붙었다(이 말뭉치는 df ≤ 90 이라 기본 B 128 에서는 표가 없고, B 4 줄이 표를 덮는다). 문서 블록·위치·사전 부호화는
+/// 그대로다: 같은 색인을 판 1 로 내린 바이트(`to_legacy_bytes`)의 sha256 은 판 3 전의 이 시험 값 그대로다.
 #[test]
 fn index_bytes_are_pinned() {
     let docs = pinned_corpus();
-    for (analyzer, expected) in [
+    // (분석기, log2 B, 판 3 sha256, 판 1 로 내린 바이트의 sha256 = 판 3 전 값)
+    let cases = [
         (
             ws(),
+            DEFAULT_BLOCK_LOG2,
+            "95df2c118c2d0608cc1cc55e3a72e43e1fc233975cc157bf390d8d0d72bf3961",
             "9004d18b2063035f387f08c08700277455b8e17fdd80c2f39c8102ca6352e1e7",
         ),
         (
             m(),
+            DEFAULT_BLOCK_LOG2,
+            "42a2ece12bb0ffca2472d20a1a89cf751802013981127f7eeab61899c1d57218",
             "19020d994a838995a4d326a10febeb382aae0d6ba97a44e317073a14a6ffd45c",
         ),
-    ] {
+        (
+            ws(),
+            2,
+            "8879cbfe584c33a40fa99f17e36dd59bd0e7bfa4341b66f0e1be53431ef7c7f9",
+            "9004d18b2063035f387f08c08700277455b8e17fdd80c2f39c8102ca6352e1e7",
+        ),
+    ];
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for (analyzer, log2, expected, legacy) in cases {
         for threads in [1, 3] {
-            let bytes = index::build_bytes(analyzer, &docs, threads).unwrap();
-            assert_eq!(
+            let mut builder = index::Builder::new(analyzer, threads)
+                .unwrap()
+                .with_block_log2(log2)
+                .unwrap();
+            builder.add(&docs).unwrap();
+            let bytes = builder.to_bytes().unwrap().0;
+            let index = Index::from_bytes(bytes.clone()).unwrap();
+            let down = index.to_legacy_bytes().unwrap();
+            let arm = analyzer.arm();
+            got.push(format!(
+                "{arm:?} log2 B {log2} 스레드 {threads}: {} {}",
                 hex(&Sha256::digest(&bytes)),
-                expected,
-                "{:?} 스레드 {threads}: 부호화를 바꿨으면 FORMAT_VERSION 을 올리고 이 값을 고쳐라",
-                analyzer.arm()
-            );
+                hex(&Sha256::digest(&down))
+            ));
+            want.push(format!(
+                "{arm:?} log2 B {log2} 스레드 {threads}: {expected} {legacy}"
+            ));
         }
     }
+    assert_eq!(
+        got, want,
+        "부호화를 바꿨으면 FORMAT_VERSION 을 올리고 이 값을 고쳐라"
+    );
 }
