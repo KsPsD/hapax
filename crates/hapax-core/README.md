@@ -167,9 +167,28 @@ id           외부 id 를 이어 붙인 것
   내린 바이트의 값(판 3 전 값)도 묶는다. 부호화를 바꾸면 `FORMAT_VERSION` 을 올린다.
 
 - G·M-mixed 는 arm 번호만 더했고 형식 판은 그대로다. 그 전 바이너리는 번호를 몰라 이 색인을 열지 않는다(`Arm::from_code` 가 거부한다). ws·M 색인 바이트는 바뀌지 않았다.
-- BM25·BM25+ 는 문서 블록만 읽고, BM25F 는 문서 블록과 필드 블록(F ≥ 2)을 읽는다. 블록 표(검색은 아직 쓰지 않는다)와 위치 블록은 길이로 건너뛴다.
+- BM25·BM25+ 는 문서 블록만 읽고, BM25F 는 문서 블록과 필드 블록(F ≥ 2)을 읽는다. 위치 블록은 길이로 건너뛴다. 블록 표는 전수 검색이 건너뛰고, 가지치기 검색(`Strategy::MaxScore`·`Auto`)이 단어 상한과 찾아가기에 쓴다(아래 "가지치기").
 - 열 때(`Index::open`) 확인하는 것은 체크섬·헤더, 구역 경계, 문서 길이·id 오프셋 구역의 크기, id 오프셋, Σ dl 이다. 사전(fst)과 포스팅은 열 때 보지 않는다. `Index::check_invariants` 가 전체를 디코딩해 docid 엄격 증가, tf ≥ 1, 위치 엄격 증가, Σ tf = dl, df ≤ N, 항목들이 포스팅 구역을 빈틈없이 덮는지, 위의 블록 표 검사를 본다.
-- **신뢰 범위**: 체크섬은 우발 손상(잘린 쓰기, 디스크 오류)을 잡는 용도다. 인증이 아니라서, 바이트를 바꾸고 체크섬을 다시 계산한 파일은 열린다. **남이 준 색인 파일은 신뢰하지 않는다.** 그런 파일은 검색 중에 fst 안에서 panic 할 수 있다(fst 0.4 `Fst::new` 는 구조를 다 검증하지 않는다). 포스팅이 깨졌으면 검색이 오류를 내거나 틀린 결과를 낸다. 필드 길이를 바꾼 파일은 BM25F 몫이 유한하지 않을 수 있는데(필드 길이 0 인데 그 필드에 단어가 있고 b_f = 1 이면 NaN), BM25F 검색은 그런 몫을 오류로 바꾼다. `check_invariants` 는 이 위조를 Σ_t tf_f ≠ len_f 로 잡는다.
+- **신뢰 범위**: 체크섬은 우발 손상(잘린 쓰기, 디스크 오류)을 잡는 용도다. 인증이 아니라서, 바이트를 바꾸고 체크섬을 다시 계산한 파일은 열린다. **남이 준 색인 파일은 신뢰하지 않는다.** 그런 파일은 검색 중에 fst 안에서 panic 할 수 있다(fst 0.4 `Fst::new` 는 구조를 다 검증하지 않는다). 포스팅이 깨졌으면 검색이 오류를 내거나 틀린 결과를 낸다. 필드 길이를 바꾼 파일은 BM25F 몫이 유한하지 않을 수 있는데(필드 길이 0 인데 그 필드에 단어가 있고 b_f = 1 이면 NaN), BM25F 검색은 그런 몫을 오류로 바꾼다. `check_invariants` 는 이 위조를 Σ_t tf_f ≠ len_f 로 잡는다. 가지치기 검색은 블록 표를 믿고 쓴다(열 때 검사하지 않는다). 그래서 체크섬을 다시 맞춘 위조 블록 표(max tf 를 줄이거나 min dl·last 를 바꾼 표)에서는 가지치기 결과가 조용히 틀릴 수 있다(전수 검색은 블록 표를 읽지 않아 영향이 없다). 우발 손상은 체크섬이 잡고, 위조는 `check_invariants` 가 블록마다 디코드해 잡는다.
+
+## 가지치기
+
+`Searcher::with_strategy(Strategy::MaxScore)`(또는 `Strategy::Auto { min_postings }`)를 고르면 BM25·BM25+ 를 DAAT MaxScore(Turtle & Flood 1995)로 가지친다. 결과는 전수와 (docid, 순위, 점수 비트)까지 같다. 기본은 `Strategy::Exhaustive`(전수 TAAT)다. CLI·MCP 는 기본값을 쓴다.
+
+```rust
+use hapax_core::search::{Bm25, Searcher, Strategy};
+
+let mut searcher = Searcher::new(&index, Bm25::new(0.9, 0.4)?).with_strategy(Strategy::MaxScore);
+let hits = searcher.search(&terms, 10)?;            // 전수와 같은 hit
+let route = searcher.last_stats().route;            // Route::MaxScore 또는 Route::Exhaustive(까닭)
+```
+
+- **단어 상한**: df > B 면 블록 표의 단어 (max tf, min dl) 꼭짓점, df ≤ B 면 목록을 다 풀어 낸 실제 최댓값(푼 목록이 커서 버퍼다). 상한은 `Searcher::bounds()` 로만 얻는다(`search::bounds`).
+- **알고리즘**: 단어를 상한 오름차순으로 놓고 앞쪽 누적이 θ(힙이 k 개 찬 뒤의 최저 점수) 이하인 단어를 비필수로 돌린다. 후보는 필수 목록의 최소 docid 다. 비필수는 상한 큰 것부터 블록 표로 찾아가고(last ≥ 목표인 블록만 디코드), 찾아가기 전마다 `upper(알려진 몫 + 남은 상한) ≤ θ` 면 후보를 버린다.
+- **비트가 같은 까닭**: 최종 점수는 질의 순서 칸을 0.0 부터 더한 값 하나다(TAAT 와 같은 함수·입력·순서). 비교에는 여유 `1 + 2⁻⁴⁰` 을 건 상한만 쓴다. 그 상한이 f64 최종 점수 이상이라는 것은 `proofs/Hapax/Float.lean` 의 `score_le_upper_f64` 가, `≤ θ` 로 잘라도 top-k 가 같다는 것은 `proofs/Hapax/Ranking.lean` 의 `prune_daat` 가 준다. 정리의 가정을 지키는 자리는 `search::prune` 모듈 문서에 있다.
+- **전수로 가는 경우**(전략과 상관없이, `Fallback`): 판 1·2 색인(블록 표 없음), `with_lengths` 검색기, BM25F·BM25F+, 묶은 질의 단어 > 1,024(`MAX_PRUNE_TERMS`). `Strategy::Auto` 는 Σdf < T 도 전수다(T 는 지연 측정으로 고른다).
+- **기능**: `counters` 는 장비와 무관한 셈(디코드한 포스팅, 계산한 몫, 끝까지 채점한 문서, 찾아가기, 읽은 블록 표 항목)을 `last_stats().counts` 에 센다. 끄면 셈 코드가 없다. `bound-audit` 은 질의마다 전수 점수를 따로 내어 상한 위반(실제 점수 > 판정한 상한)과 비트 불일치를 `last_stats().audit` 에 센다(시험·정확성 행렬 전용).
+- 시험: `tests/prune.rs`(I-10 가지치기 = 전수, I-11 위반 0 은 `--features bound-audit`, 디스패치).
 
 ## 점수
 

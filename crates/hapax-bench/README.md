@@ -26,6 +26,8 @@ hapax-bench core-search --arm m --text no-title --split dev --k1 0.9 --b 0.4   #
 hapax-bench core-search --arm g --split dev --k1 0.9 --b 0.4 --latencies g.lat.tsv   # 질의별 지연도 쓴다
 hapax-bench core-fuse --run g.run --run m.run [--latencies g.lat.tsv --latencies m.lat.tsv] [--allow-ragged] --out rrf.run
 hapax-bench core-query-terms --arm m-mixed --split dev --out terms.tsv   # 질의 분석 결과(qid 탭 단어 …)
+hapax-bench core-prune-check --arm m-mixed --split train --split dev --k 10 --k 20 --k 100 \
+            --scorers registered --strategy maxscore   # 가지치기 top-k = 전수 top-k (docid·순위·점수 비트), 셈·감시
 hapax-bench field-stats --arm m-mixed --arm m --layout first-line [--every 10] [--threads 4]   # 필드 통계(집계)
 ```
 
@@ -74,6 +76,9 @@ hapax-bench field-stats --arm m-mixed --arm m --layout first-line [--every 10] [
   - 분석 시간: 글 전체 분석과 layout 별 줄 단위 분석의 스레드 시간 합과 그 비(`per_line_over_whole`).
   - 분위수는 선형 보간(Hyndman–Fan 7형)이다. `field-stats --every N` 은 N 개에 하나(0번부터)만 본다.
 - `core-oracle-check` 는 말뭉치를 다시 분석해 질의 단어의 tf·df·dl 을 센 oracle 과, 색인 파일을 읽는 엔진의 top-k 를 (docid, 점수 비트)까지 대조한다. df 와 (N, Σ dl) 도 맞춘다. 다르면 첫 어긋남을 보이고 실패한다. `--queries 0` 은 고른 분할의 질의 전부다. `--k1`·`--b` 는 같은 수만큼 짝지어 주거나 둘 다 뺀다(빼면 (1.2, 0.75)). 하나만 주면 오류다. `--delta` 를 주면 모든 (k1, b) 를 그 δ 의 BM25+ 로 대조하고, 출력의 점검마다 `scorer`·`delta` 를 적는다.
+- `--strategy <exhaustive|maxscore|auto>`(`core-search`·`core-oracle-check`, 기본 `exhaustive`)는 엔진의 검색 전략이다([hapax-core 가지치기](../hapax-core/README.md#가지치기)). 결과는 전략과 상관없이 (docid, 점수 비트)까지 같다. `auto` 는 질의의 Σdf 가 `--auto-min-postings <T>`(기본 0)보다 작으면 전수다. `exhaustive` 가 아니면 출력·조건 파일에 `strategy`(·`auto_min_postings`)를, 출력에 질의별 길의 수 `routes`(`maxscore`·`exhaustive-<까닭>`)를 적고, `core-search` 의 기본 run 이름에 `-s_<전략>` 을 붙인다(run 바이트·tag 는 그대로).
+- `core-prune-check` 는 같은 색인에서 전수 검색기와 `--strategy` 검색기를 질의마다 돌려 top-k 를 (docid, 순위, 점수 비트)로 견준다. `--k` 는 여러 번 준다. `--scorers registered` 는 등록한 다섯(BM25 (0.9, 0.4)·(1.2, 0.75)·(0.6, 0.3), BM25+ (0.9, 0.4, δ 1)·(1.2, 0.4, δ 1)), `default` 는 BM25 (0.9, 0.4) 하나다. 조합(채점 × k)마다 질의 수·불일치 수와 첫 불일치 예·길의 수를 내고, 불일치나 위반이 하나라도 있으면 JSON 을 낸 뒤 실패한다.
+  - 셈(`counts`: 디코드/Σdf·지난 포스팅/Σdf(`scanned`, 블록을 목표 자리까지만 풀었다면 디코드했을 수)·몫/Σdf 의 질의 합의 비와 질의별 비 p50·p95, 끝까지 채점한 문서 등의 질의 평균)은 hapax-core 의 `counters` 기능을, 상한 감시(`audit`·`violations`)는 `bound-audit` 기능을 켠 빌드에서만 나온다(`--features hapax-core/counters,hapax-core/bound-audit`). 지연은 재지 않는다. 지연을 재는 빌드에서는 두 기능을 끈다.
 - `--delta <δ>`(`core-search`·`core-oracle-check`·`notes-core-search`)는 BM25+ 의 δ 다([hapax-core 점수](../hapax-core/README.md#점수)). 유한한 0 이상(상한 1e6)이어야 하고, 음수·NaN·inf 는 거부한다. 빼면 BM25 그대로다.
   - 주면 run 이름·tag 의 variant 에 `-delta_<δ>` 를 붙인다(`core-m-k1_0.9-b_0.4-delta_1`, `--tantivy-lengths` 면 그 뒤에 `-tlen`). 출력 JSON 에 `scorer`(`bm25+`)·`delta` 를 더한다.
   - 빼면 run 이름·바이트·조건 파일·출력 JSON 이 `--delta` 가 생기기 전과 같다.

@@ -1,4 +1,6 @@
-//! TAAT BM25·BM25+·BM25F·BM25F+ 검색: 질의 단어마다 포스팅 전체를 누적기에 더하고(전수, 가지치기 없음), 상위 k 개를 힙으로 고른다.
+//! BM25·BM25+·BM25F·BM25F+ 검색. 기본은 TAAT 전수다: 질의 단어마다 포스팅 전체를 누적기에 더하고, 상위 k 개를 힙으로
+//! 고른다. [`Strategy::MaxScore`]·[`Strategy::Auto`] 를 고르면 BM25·BM25+ 를 DAAT MaxScore 로 가지친다([`prune`]).
+//! 가지쳐도 결과는 전수와 (docid, 순위, 점수 비트)까지 같다.
 //!
 //! # 점수
 //!
@@ -41,9 +43,27 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
 use crate::fields::{Layout, MAX_FIELDS};
-use crate::index::Index;
+use crate::index::{Index, TermPostings};
+
+/// 셈 하나를 더한다(`counters` 기능을 켰을 때만). 끄면 아무 코드도 남지 않는다 — 기본 빌드의 비용이 0 이다.
+/// `$n` 은 꺼졌을 때 계산하지 않으므로 셈에만 쓰는 값을 따로 만들지 않는다.
+macro_rules! count {
+    ($counts:expr, $field:ident, $n:expr) => {{
+        #[cfg(feature = "counters")]
+        {
+            $counts.$field += ($n) as u64;
+        }
+        #[cfg(not(feature = "counters"))]
+        {
+            let _ = &$counts;
+        }
+    }};
+}
 
 pub mod bounds;
+pub mod prune;
+
+pub use prune::{Audit, BOUND_AUDIT, COUNTERS, Counts, Fallback, Route, SearchStats, Strategy};
 
 /// BM25 매개변수와 점수 계산. 엔진과 oracle 이 이 함수들을 같이 써서 연산 순서가 같다.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -537,8 +557,16 @@ pub struct Searcher<'i> {
     /// norms 를 색인의 dl 그대로 계산했는가. [`Searcher::try_new`] 경로만 `true` 다. `with_lengths` 로 만들면(길이
     /// 함수가 항등이어도) `false` 이고 [`Searcher::bounds`] 가 `None` 이다.
     exact_lengths: bool,
+    /// 검색 전략. 기본은 [`Strategy::Exhaustive`].
+    strategy: Strategy,
+    /// 마지막 검색의 길·셈([`Searcher::last_stats`])
+    stats: SearchStats,
     acc: Vec<f64>,
     touched: Vec<u32>,
+    /// 질의 단어(사전에 있는 것, 질의 순서)의 (횟수, 포스팅). 질의 사이에 다시 쓴다.
+    lists: Vec<(u32, TermPostings<'i>)>,
+    /// 가지치기 순회의 버퍼(커서·칸·힙). 질의 사이에 다시 쓴다.
+    scratch: prune::Scratch<'i>,
 }
 
 impl<'i> Searcher<'i> {
@@ -610,9 +638,37 @@ impl<'i> Searcher<'i> {
             norms,
             fields,
             exact_lengths: false,
+            strategy: Strategy::Exhaustive,
+            stats: SearchStats::default(),
             acc: vec![0.0; n as usize],
             touched: Vec::new(),
+            lists: Vec::new(),
+            scratch: prune::Scratch::default(),
         })
+    }
+
+    /// 검색 전략을 바꾼다. 기본은 [`Strategy::Exhaustive`](가지치기 없음)다. 어느 전략이든 결과는 (docid, 순위, 점수
+    /// 비트)까지 같다 — 전략은 속도만 바꾼다. 가지칠 수 없는 검색기·색인·질의는 전략과 상관없이 전수로 답한다
+    /// ([`Fallback`]).
+    pub fn with_strategy(mut self, strategy: Strategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    /// [`Searcher::with_strategy`] 의 `&mut` 판.
+    pub fn set_strategy(&mut self, strategy: Strategy) {
+        self.strategy = strategy;
+    }
+
+    pub fn strategy(&self) -> Strategy {
+        self.strategy
+    }
+
+    /// 마지막 [`Searcher::search`] 가 실제로 돈 길([`Route`])과 셈. 셈([`SearchStats::counts`])은 `counters` 기능,
+    /// 상한 감시([`SearchStats::audit`])는 `bound-audit` 기능을 켰을 때만 채운다(끄면 0). 검색이 오류로 끝났으면 셈은
+    /// 중간값이다.
+    pub fn last_stats(&self) -> SearchStats {
+        self.stats
     }
 
     pub fn scorer(&self) -> Scorer {
@@ -634,9 +690,89 @@ impl<'i> Searcher<'i> {
         bounds::Bounds::new(self.scorer, self.index.avgdl(), &self.norms)
     }
 
-    /// 분석한 질의 단어 열로 상위 `k` 개를 낸다.
+    /// 분석한 질의 단어 열로 상위 `k` 개를 낸다. 전략([`Searcher::with_strategy`])과 상관없이 결과는 같다.
     pub fn search(&mut self, terms: &[String], k: usize) -> Result<Vec<Hit>> {
-        let result = self.accumulate(terms);
+        let mut lists = std::mem::take(&mut self.lists);
+        let result = self.lookup(terms, &mut lists).and_then(|grouped| {
+            let route = self.route(grouped, &lists);
+            self.stats = SearchStats::new(route);
+            count!(self.stats.counts, terms, lists.len());
+            count!(
+                self.stats.counts,
+                postings,
+                lists.iter().map(|(_, p)| u64::from(p.df)).sum::<u64>()
+            );
+            match route {
+                Route::MaxScore => self.maxscore(&lists, k),
+                Route::Exhaustive(_) => self.exhaustive(&lists, k),
+            }
+        });
+        lists.clear();
+        self.lists = lists;
+        result
+    }
+
+    /// 질의 단어를 묶어(처음 나온 순서) 사전에 있는 단어의 (횟수, 포스팅)을 `lists` 에 채운다. 묶은 단어 수(사전에
+    /// 없는 단어 포함)를 낸다.
+    fn lookup(&self, terms: &[String], lists: &mut Vec<(u32, TermPostings<'i>)>) -> Result<usize> {
+        let index: &'i Index = self.index;
+        let grouped = group_terms(terms);
+        for query in &grouped {
+            if let Some(postings) = index.term(query.term)? {
+                lists.push((query.count, postings));
+            }
+        }
+        Ok(grouped.len())
+    }
+
+    /// 이 질의를 어느 길로 답할지 정한다(설계 1.5 의 자동 규칙). 가지칠 수 없으면 전략과 상관없이 전수다.
+    fn route(&self, grouped: usize, lists: &[(u32, TermPostings<'_>)]) -> Route {
+        let min_postings = match self.strategy {
+            Strategy::Exhaustive => return Route::Exhaustive(Fallback::Requested),
+            Strategy::MaxScore => None,
+            Strategy::Auto { min_postings } => Some(min_postings),
+        };
+        if self.index.block_size().is_none() {
+            return Route::Exhaustive(Fallback::Format);
+        }
+        if !self.exact_lengths {
+            return Route::Exhaustive(Fallback::Lengths);
+        }
+        if self.bounds().is_none() {
+            return Route::Exhaustive(Fallback::Scorer);
+        }
+        if !bounds::within_margin(grouped) {
+            return Route::Exhaustive(Fallback::Terms);
+        }
+        if let Some(min) = min_postings {
+            let postings: u64 = lists.iter().map(|(_, p)| u64::from(p.df)).sum();
+            if postings < min {
+                return Route::Exhaustive(Fallback::Postings);
+            }
+        }
+        Route::MaxScore
+    }
+
+    /// 전수 TAAT 로 상위 `k` 개를 낸다.
+    fn exhaustive(&mut self, lists: &[(u32, TermPostings<'i>)], k: usize) -> Result<Vec<Hit>> {
+        let result = self.accumulate(lists);
+        count!(
+            self.stats.counts,
+            decoded,
+            lists.iter().map(|(_, p)| u64::from(p.df)).sum::<u64>()
+        );
+        count!(
+            self.stats.counts,
+            scanned,
+            lists.iter().map(|(_, p)| u64::from(p.df)).sum::<u64>()
+        );
+        count!(
+            self.stats.counts,
+            scored,
+            lists.iter().map(|(_, p)| u64::from(p.df)).sum::<u64>()
+        );
+        count!(self.stats.counts, candidates, self.touched.len());
+        count!(self.stats.counts, evaluated, self.touched.len());
         // 맞은 문서보다 많이 고를 수는 없다.
         let k = k.min(self.touched.len());
         let hits = match result {
@@ -664,13 +800,10 @@ impl<'i> Searcher<'i> {
     /// (w_f ≥ [`Bm25F::MIN_WEIGHT`])여서 x > 0, q > 0 이다. 그래서 한 번 닿은 문서의 누적값은 0 보다 크고, 0.0 인
     /// 칸은 아직 닿지 않은 문서다. 몫이 0 이나 음수일 수 있는 채점(δ < 0, 필드 가중치 0)을 들이면 이 판정을 바꿔야
     /// 한다.
-    fn accumulate(&mut self, terms: &[String]) -> Result<()> {
+    fn accumulate(&mut self, lists: &[(u32, TermPostings<'i>)]) -> Result<()> {
         let n = self.index.num_docs();
-        for query in group_terms(terms) {
-            let Some(postings) = self.index.term(query.term)? else {
-                continue;
-            };
-            let weight = Bm25::weight(query.count, n, postings.df);
+        for &(count, postings) in lists {
+            let weight = Bm25::weight(count, n, postings.df);
             let mut docs = postings.docs();
             match self.scorer {
                 Scorer::Bm25F(params) => {
