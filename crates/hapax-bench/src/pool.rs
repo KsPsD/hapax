@@ -719,6 +719,43 @@ mod tests {
         assert_eq!((stats.pairs, stats.extra_added), (4, 1));
     }
 
+    /// `hapax-eval unjudged` 의 출력이 `--extra` 로 읽히고, 그 `--topics` 해석이 이쪽과 같다.
+    #[test]
+    fn unjudged_output_is_read_as_extra_and_topics_agree() {
+        use hapax_eval::unjudged;
+        let dir = std::env::temp_dir().join(format!("hapax-pool-unjudged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let topics_text = "# 머리\nq1\t첫 질의\n\nq2\t둘째\n";
+        let topics_path = dir.join("topics.tsv");
+        fs::write(&topics_path, topics_text).unwrap();
+        let topics = unjudged::read_topics(topics_text).unwrap();
+        let ours: Vec<String> = read_unique_pairs(&topics_path)
+            .unwrap()
+            .into_iter()
+            .map(|(qid, _)| qid)
+            .collect();
+        assert_eq!(topics, ours);
+
+        let a = run("q1 Q0 a 1 2 t\nq1 Q0 b 2 1 t\nq2 Q0 c 1 1 t\n");
+        let judged = HashMap::from([(("q1".to_owned(), "b".to_owned()), 0)]);
+        let found = unjudged::unjudged(&judged, &[("a".to_owned(), &a)], &topics, 2).unwrap();
+        let mut bytes = Vec::new();
+        hapax_eval::merge::write_pairs(&mut bytes, &found.list).unwrap();
+        let extra_path = dir.join("unjudged.tsv");
+        fs::write(&extra_path, &bytes).unwrap();
+        let read = read_pairs(&extra_path).unwrap();
+        assert_eq!(read, found.list);
+        // `--depth 0 --extra` 의 풀은 그 쌍만 든다.
+        let (built, stats) = build(&[a], &topics, 0, &read, 7);
+        assert_eq!((stats.pairs, stats.extra_added), (2, 2));
+        assert_eq!(
+            (built["q1"].as_slice(), built["q2"].as_slice()),
+            (&["a".to_owned()][..], &["c".to_owned()][..])
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn queries_without_documents_get_no_packet() {
         let dir = std::env::temp_dir().join(format!("hapax-pool-write-{}", std::process::id()));
