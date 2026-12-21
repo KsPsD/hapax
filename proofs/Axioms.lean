@@ -35,3 +35,19 @@ import Hapax
 #print axioms Hapax.prune_strict
 #print axioms Hapax.prune_daat
 #print axioms Hapax.prune_nonstrict_unsafe
+-- f64 반올림 · 가지치기 상한
+#print axioms Hapax.STree.fl_le
+#print axioms Hapax.STree.fl_ge
+#print axioms Hapax.STree.length_leaves
+#print axioms Hapax.Rnd.flSum_le
+#print axioms Hapax.Rnd.flSum_ge
+#print axioms Hapax.q_corner_le
+#print axioms Hapax.Rnd.flTerm_le_corner
+#print axioms Hapax.Rnd.flTermPlus_le_corner
+#print axioms Hapax.flNorm_mono
+#print axioms Hapax.sum_dom
+#print axioms Hapax.score_le_upper
+#print axioms Hapax.rho_pow_le_margin
+#print axioms Hapax.margin_suffices
+#print axioms Hapax.score_le_upper_f64
+#print axioms Hapax.Rnd.exact
