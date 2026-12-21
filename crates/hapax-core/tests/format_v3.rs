@@ -527,6 +527,25 @@ fn patch_postings(raw: &[u8], pattern: &[u8], at: usize, value: u8) -> Vec<u8> {
     raw
 }
 
+/// 포스팅 구역에서 `from` 을 하나만 찾아 길이가 같은 `to` 로 바꾸고 체크섬을 다시 맞춘다.
+fn replace_entry(raw: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut raw = raw.to_vec();
+    for (at, &value) in to.iter().enumerate() {
+        if from[at] != value {
+            raw = patch_postings(&raw, &from_with(from, to, at), at, value);
+        }
+    }
+    raw
+}
+
+/// `from` 에서 `at` 앞까지를 `to` 로 바꾼 열(앞 바이트를 이미 바꾼 항목을 다시 찾기 위한 것).
+fn from_with(from: &[u8], to: &[u8], at: usize) -> Vec<u8> {
+    let mut pattern = to[..at].to_vec();
+    pattern.extend_from_slice(&from[at..]);
+    pattern
+}
+
 /// 체크섬을 다시 맞춘 조작 블록 표는 열리지만(열 때는 포스팅을 보지 않는다) `check_invariants` 가 거부한다. 검색은
 /// 블록 표를 읽지 않으므로 그대로 돈다.
 #[test]
@@ -567,6 +586,39 @@ fn forged_block_tables_are_rejected() {
         let index = Index::from_bytes(bad).expect("체크섬이 맞아 열린다");
         let error = format!("{:#}", index.check_invariants().unwrap_err());
         assert!(error.contains(needle), "바이트 {at} → {value}: {error}");
+        let hits = Searcher::new(&index, Bm25::new(0.9, 0.4).unwrap())
+            .search(&["a".to_owned()], 10)
+            .unwrap();
+        assert_eq!(hits.len(), 4);
+    }
+    // 상한을 낮추는 쪽(가지치기를 틀리게 만드는 쪽)의 위조. 길이가 같은 항목으로 통째로 바꾼다.
+    let dangerous: [(&[u8; 13], &str); 4] = [
+        // 경계를 한 포스팅 앞으로: 블록 0 = {d0}, 블록 1 = {d2, d3, d4}
+        (
+            &[4, 10, 3, 1, 0, 2, 2, 2, 4, 4, 3, 1, 6],
+            "블록 0: 포스팅이 1 개",
+        ),
+        // 경계를 한 포스팅 뒤로: 블록 0 = {d0, d2, d3}, 블록 1 = {d4}
+        (
+            &[4, 10, 3, 1, 3, 4, 2, 1, 1, 2, 3, 4, 6],
+            "블록 0: 포스팅이 3 개",
+        ),
+        // max tf 과소: 블록 1 과 단어의 max tf 3 → 2(단어 검사로는 맞물려 보인다)
+        (
+            &[4, 10, 2, 1, 2, 3, 2, 2, 2, 3, 2, 1, 6],
+            "(3, 1) 가 표의 (2, 1)",
+        ),
+        // min dl 과대: 블록 0 의 min dl 2 → 3(단어 min dl 1 은 그대로라 단어 검사로는 맞는다)
+        (
+            &[4, 10, 3, 1, 2, 3, 2, 3, 2, 3, 3, 1, 6],
+            "(2, 2) 가 표의 (2, 3)",
+        ),
+    ];
+    for (forged_entry, needle) in dangerous {
+        let bad = replace_entry(&raw, &entry, forged_entry);
+        let index = Index::from_bytes(bad).expect("체크섬이 맞아 열린다");
+        let error = format!("{:#}", index.check_invariants().unwrap_err());
+        assert!(error.contains(needle), "{forged_entry:?}: {error}");
         let hits = Searcher::new(&index, Bm25::new(0.9, 0.4).unwrap())
             .search(&["a".to_owned()], 10)
             .unwrap();
