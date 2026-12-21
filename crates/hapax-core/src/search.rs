@@ -30,6 +30,9 @@
 //! 시작해 질의 단어(처음 나온 순서)마다 그 단어의 몫을 차례로 더한 값이다. [`crate::oracle`] 이 같은 [`Scorer`]·같은
 //! 순서로 계산하므로 두 구현의 점수는 비트 단위로 같아야 한다. `ln` 은 플랫폼 libm 을 쓴다 — 다른 플랫폼에서는
 //! 끝자리가 다를 수 있다.
+//!
+//! 곱셈·덧셈을 `mul_add`(FMA)로 합치지 않는다. 합치면 점수 비트가 바뀌고, 가지치기 상한([`bounds`])의 오차 모형
+//! (`proofs/Hapax/Float.lean`)이 깨진다.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -39,6 +42,8 @@ use serde::Serialize;
 
 use crate::fields::{Layout, MAX_FIELDS};
 use crate::index::Index;
+
+pub mod bounds;
 
 /// BM25 매개변수와 점수 계산. 엔진과 oracle 이 이 함수들을 같이 써서 연산 순서가 같다.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -74,6 +79,9 @@ impl Bm25 {
     }
 
     /// 문서 길이 정규화 `k1 · ((1 − b) + b · (dl / avgdl))`.
+    ///
+    /// `(1 − b) + b · x` 를 `mul_add` 로 바꾸지 않는다(clippy `suboptimal_flops` 가 권해도). 비트가 바뀌고 가지치기
+    /// 상한의 오차 모형이 깨진다([`bounds`]).
     #[inline]
     pub fn norm(&self, dl: u32, avgdl: f64) -> f64 {
         self.k1 * ((1.0 - self.b) + self.b * (f64::from(dl) / avgdl))
