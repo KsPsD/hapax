@@ -534,6 +534,9 @@ pub struct Searcher<'i> {
     norms: Vec<f64>,
     /// BM25F 의 필드 수(BM25 계열이면 0)
     fields: usize,
+    /// norms 를 색인의 dl 그대로 계산했는가. [`Searcher::try_new`] 경로만 `true` 다. `with_lengths` 로 만들면(길이
+    /// 함수가 항등이어도) `false` 이고 [`Searcher::bounds`] 가 `None` 이다.
+    exact_lengths: bool,
     acc: Vec<f64>,
     touched: Vec<u32>,
 }
@@ -547,12 +550,15 @@ impl<'i> Searcher<'i> {
 
     /// [`Searcher::new`] 와 같되, BM25F 의 layout 이 색인의 layout 과 다르면 오류다.
     pub fn try_new(index: &'i Index, scorer: impl Into<Scorer>) -> Result<Self> {
-        Self::try_with_lengths(index, scorer, |dl| dl)
+        let mut searcher = Self::try_with_lengths(index, scorer, |dl| dl)?;
+        searcher.exact_lengths = true;
+        Ok(searcher)
     }
 
     /// 실험용: 채점에 쓰는 문서 길이를 `length(dl)` 로 바꾼다(avgdl 은 그대로 정확한 Σ dl / N). 예를 들어
     /// tantivy 의 1바이트 길이 양자화를 재현해 그 몫만 떼어 잰다. oracle 과 같은 점수는 [`Searcher::new`] 만 낸다.
-    /// BM25F 면 필드 길이마다 `length` 를 건다(avglen_f 는 그대로). layout 이 다르면 panic 한다.
+    /// BM25F 면 필드 길이마다 `length` 를 건다(avglen_f 는 그대로). layout 이 다르면 panic 한다. 가지치기 상한은
+    /// 없다([`Searcher::bounds`] 가 `None`).
     pub fn with_lengths(
         index: &'i Index,
         scorer: impl Into<Scorer>,
@@ -603,6 +609,7 @@ impl<'i> Searcher<'i> {
             scorer,
             norms,
             fields,
+            exact_lengths: false,
             acc: vec![0.0; n as usize],
             touched: Vec::new(),
         })
@@ -610,6 +617,21 @@ impl<'i> Searcher<'i> {
 
     pub fn scorer(&self) -> Scorer {
         self.scorer
+    }
+
+    /// 가지치기 상한([`bounds::Bounds`]). 상한을 얻는 길은 이것 하나다. 이 검색기의 채점, 색인의 avgdl(norms 를
+    /// 계산한 그 값), 문서마다 미리 계산한 norms 를 그대로 쓴다. 그래서 상한의 재료가 최종 점수의 재료와 어긋날 수
+    /// 없다(Lean `flTerm_le_corner` 의 `M ≤ n` 은 두 norm 이 같은 함수·같은 avgdl·같은 길이에서 나와야 선다).
+    ///
+    /// 다음이면 `None` 이다. 가지치기 없이 전수로 답한다.
+    /// - `with_lengths` 로 만들었다: norm 이 바꾼 길이의 것이라 블록의 min dl 로 낸 꼭짓점이 상한이 아니다.
+    /// - BM25F·BM25F+: 필드 블록을 찾아가는 상한이 없다.
+    /// - 채점 매개변수나 avgdl 이 범위 밖이다(빈 색인·길이 0 문서뿐인 색인의 avgdl 0 등. [`bounds::Bounds`]).
+    pub fn bounds(&self) -> Option<bounds::Bounds<'_>> {
+        if !self.exact_lengths {
+            return None;
+        }
+        bounds::Bounds::new(self.scorer, self.index.avgdl(), &self.norms)
     }
 
     /// 분석한 질의 단어 열로 상위 `k` 개를 낸다.

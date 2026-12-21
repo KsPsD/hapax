@@ -15,8 +15,14 @@ import Mathlib
 - (A1) 음 아닌 결과에서 `|r x − x| ≤ u·x`. f64 에서는 정상 범위에서만 맞다. 그 범위는 (A4) 가 준다.
 - (A2) `r` 은 단조다.
 - (A3) 코드가 쓴 순서대로 연산마다 `r` 을 한 번 씌운다. 곱셈과 덧셈을 FMA 로 합치지 않는다.
-- (A4) 상한 사슬에 서브노멀·넘침이 없다. 서브노멀이 생길 수 있는 곳은 norm 계산(b 가 서브노멀) 안뿐이고,
-  그곳에는 (A2) 만 쓴다(`flNorm_mono`).
+- (A4) 상한 사슬(단어 몫·합·`upper`)의 값에 서브노멀·넘침이 없다. 서브노멀이 생길 수 있는 곳은 norm 계산
+  안뿐이다: b 가 서브노멀이면 `b * (dl / avgdl)`, k1 이 서브노멀이면 norm 자체. norm 에는 (A2) 만 쓴다 —
+  `flNorm_mono` 는 아무 단조 함수 `r` 에 대해 서므로 실제 f64 반올림(서브노멀 포함)에 그대로 쓴다. norm 값은
+  몫 사슬에 주어진 실수 n·M 으로 들어간다.
+
+모형과 코드를 잇는 것: 정상 범위에서는 f64 반올림이고 그 밖에서는 항등인 함수는 단조이고 `Rnd 2⁻⁵³` 다.
+(A4) 아래에서 사슬의 값은 모두 정상 범위라 그 값들에서 f64 반올림과 같다. 그래서 그 함수를 `R` 로 넣은 정리가
+f64 코드가 낸 값에 대한 명제가 된다.
 
 묶음
 1. 모형과 기본 부등식, ρ = (1 + u)/(1 − u).
@@ -308,9 +314,6 @@ def flTerm (w a tf n : ℝ) : ℝ := R.r (w * R.r (R.r (tf * a) / R.r (tf + n)))
 `search.rs` 의 `Bm25Plus::term_score`. -/
 def flTermPlus (w a δ tf n : ℝ) : ℝ := R.r (w * R.r (R.r (R.r (tf * a) / R.r (tf + n)) + δ))
 
-/-- 길이 정규화(연산 순서 그대로): `fl(k1 · fl(fl(1 − b) + fl(b · fl(dl / avgdl))))`. `search.rs` 의 `Bm25::norm`. -/
-def flNorm (k1 b avgdl dl : ℝ) : ℝ := R.r (k1 * R.r (R.r (1 - b) + R.r (b * R.r (dl / avgdl))))
-
 theorem flTerm_eq (w a tf n : ℝ) : R.flTerm w a tf n = R.r (w * R.flQ a tf n) := rfl
 
 theorem flTermPlus_eq (w a δ tf n : ℝ) :
@@ -385,7 +388,7 @@ theorem flTerm_ge (hu0 : 0 ≤ u) (hu1 : u < 1) {w a tf n : ℝ} (hw : 0 ≤ w) 
 
 /-- BM25 꼭짓점 상한(f64): 블록 안 문서의 몫은 꼭짓점 (T, M) 으로 같은 함수로 계산한 값의 ρ⁴ 배 이하다.
 코드의 `bounds::Bounds::corner` 가 `term_score(w, T, norm(M_dl))` 를 낸다. M 이 블록 안 모든 문서의 norm
-이하라는 것은 `flNorm_mono` 가 준다. -/
+이하라는 것은 `flNorm_mono`(실제 f64 반올림으로)가 준다. -/
 theorem flTerm_le_corner (hu0 : 0 ≤ u) (hu1 : u < 1) {w a tf n T M : ℝ} (hw : 0 ≤ w)
     (ha : 0 ≤ a) (htf : 0 < tf) (hT : tf ≤ T) (hM : 0 ≤ M) (hn : M ≤ n) :
     R.flTerm w a tf n ≤ rho u ^ 4 * R.flTerm w a T M := by
@@ -472,22 +475,29 @@ theorem flTermPlus_le_corner (hu0 : 0 ≤ u) (hu1 : u < 1) {w a δ tf n T M : �
         field_simp
     _ ≤ rho u ^ 5 * R.flTermPlus w a δ T M := mul_le_mul_of_nonneg_left h2 hρ
 
-/-- norm 은 dl 에 단조다(0 ≤ k1, 0 ≤ b, 0 ≤ avgdl). 단조성 (A2) 만 쓰므로 b 가 서브노멀이어도 맞는다. 그래서
-블록의 min dl 로 계산한 `M = flNorm(min dl)` 이 블록 안 모든 문서의 `n_d = flNorm(dl_d)` 이하다. -/
-theorem flNorm_mono {k1 b avgdl : ℝ} (hk1 : 0 ≤ k1) (hb : 0 ≤ b) (havg : 0 ≤ avgdl) :
-    Monotone (R.flNorm k1 b avgdl) := by
+end Rnd
+
+/-- 길이 정규화(연산 순서 그대로): `r(k1 · r(r(1 − b) + r(b · r(dl / avgdl))))`. `search.rs` 의 `Bm25::norm`.
+반올림 `r` 은 아무 함수로 받는다 — `Rnd` 가 아니어도 된다(`flNorm_mono`). -/
+def flNorm (r : ℝ → ℝ) (k1 b avgdl dl : ℝ) : ℝ :=
+  r (k1 * r (r (1 - b) + r (b * r (dl / avgdl))))
+
+/-- norm 은 dl 에 단조다(0 ≤ k1, 0 ≤ b, 0 ≤ avgdl). 반올림 `r` 에 요구하는 것은 단조성 (A2) 하나뿐이다
+(상대 오차 (A1) 은 쓰지 않는다). 그래서 실제 f64 반올림(서브노멀·0 으로 내림 포함)에 그대로 쓴다: b 나 k1 이
+서브노멀이어도 맞는다. 블록의 min dl 로 계산한 `M = flNorm r k1 b avgdl (min dl)` 이 블록 안 모든 문서의
+`n_d = flNorm r k1 b avgdl dl_d` 이하다. -/
+theorem flNorm_mono (r : ℝ → ℝ) (hr : Monotone r) {k1 b avgdl : ℝ} (hk1 : 0 ≤ k1) (hb : 0 ≤ b)
+    (havg : 0 ≤ avgdl) : Monotone (flNorm r k1 b avgdl) := by
   intro x y hxy
   unfold flNorm
-  apply R.mono
+  apply hr
   apply mul_le_mul_of_nonneg_left _ hk1
-  apply R.mono
+  apply hr
   apply add_le_add le_rfl
-  apply R.mono
+  apply hr
   apply mul_le_mul_of_nonneg_left _ hb
-  apply R.mono
+  apply hr
   exact div_le_div_of_nonneg_right hxy havg
-
-end Rnd
 
 /-! ## 4. 문서 점수 ≤ 여유 상한 -/
 

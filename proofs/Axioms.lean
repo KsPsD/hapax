@@ -44,7 +44,7 @@ import Hapax
 #print axioms Hapax.q_corner_le
 #print axioms Hapax.Rnd.flTerm_le_corner
 #print axioms Hapax.Rnd.flTermPlus_le_corner
-#print axioms Hapax.Rnd.flNorm_mono
+#print axioms Hapax.flNorm_mono
 #print axioms Hapax.sum_dom
 #print axioms Hapax.score_le_upper
 #print axioms Hapax.rho_pow_le_margin
