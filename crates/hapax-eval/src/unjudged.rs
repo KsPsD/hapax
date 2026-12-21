@@ -576,6 +576,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.as_deref(), Some("notes:s1"));
+        // 색인 헤더 checksum(`index_checksum`, W5): 팔마다 달라도, 칸이 없는 옛 조건 파일과 섞여도 받는다 — run 끼리
+        // 견주지 않는다(팔마다 색인이 다른 것이 정상이다).
+        let with_checksum = |cond: &Value, checksum: &str| {
+            let mut cond = cond.clone();
+            cond["index_checksum"] = serde_json::json!(checksum.repeat(64));
+            cond
+        };
+        let (a_new, b_new) = (with_checksum(&a, "1"), with_checksum(&b, "2"));
+        for (first, second) in [(&a_new, &b_new), (&a_new, &b)] {
+            let ok = check_conditions(
+                &[
+                    source("a.run", "aa", Some(first)),
+                    source("b.run", "bb", Some(second)),
+                ],
+                &t,
+            )
+            .unwrap();
+            assert_eq!(ok.as_deref(), Some("notes:s1"));
+        }
         // 조건 파일이 하나도 없으면 사본을 모른다.
         assert_eq!(
             check_conditions(&[source("c.run", "cc", None)], &t).unwrap(),

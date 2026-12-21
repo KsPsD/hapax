@@ -421,7 +421,7 @@ fn notes_corpus_bytes(fingerprint: &str, text: Text) -> Result<[u8; 32]> {
 }
 
 /// 사본 sha256(16진수 64자)을 색인 헤더의 말뭉치 fingerprint 32바이트로.
-fn snapshot_bytes(fingerprint: &str) -> Result<[u8; 32]> {
+pub(crate) fn snapshot_bytes(fingerprint: &str) -> Result<[u8; 32]> {
     ensure!(
         fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
         "사본 fingerprint {fingerprint:?} 가 sha256 16진수가 아니다"
@@ -615,6 +615,7 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
         "run_sha256": run_sha256,
         "topics_sha256": topics_sha256,
         "queries": topics.len(),
+        (crate::engine::INDEX_CHECKSUM): crate::engine::index_checksum(&index),
     });
     crate::engine::add_layout(&mut cond, args.layout);
     crate::engine::add_text(&mut cond, args.text);
@@ -638,8 +639,8 @@ pub fn notes_core_search(base: &Path, args: &NotesSearchArgs<'_>) -> Result<Valu
     Ok(report)
 }
 
-/// `notes-core-search` 가 조건 파일의 `engine` 에 적는 값.
-const ENGINE: &str = "hapax-core";
+/// hapax 엔진 run 의 조건 파일(`notes-core-search`, MIRACL `core-search`)이 `engine` 에 적는 값.
+pub(crate) const ENGINE: &str = "hapax-core";
 
 /// hapax 엔진 run 의 tag 열: `hapax-<variant>`.
 fn engine_tag(variant: &str) -> String {
@@ -703,7 +704,9 @@ pub struct NotesFuseArgs<'a> {
 ///   질의 파일을 견준다 — 결과가 없는 질의는 run 에 줄이 없어서 같은 질의 파일로 만든 팔끼리도 줄 집합이 다를 수 있다.
 /// - 같은 조건(variant)을 두 번 넣지 않는다.
 ///
-/// 합친 run 의 조건 파일은 합친 run 의 sha256·질의 정보와 구성 run 의 파일 이름·sha256·조건·질의 정보를 담는다.
+/// 합친 run 의 조건 파일은 합친 run 의 sha256·질의 정보와 구성 run 의 파일 이름·sha256·조건·질의 정보, 구성 run 의
+/// 조건 파일에 있으면 그 색인 헤더 checksum(`components[].index_checksum`)을 담는다. 합친 run 은 색인이 여럿이라
+/// 맨 위에는 `index_checksum` 을 두지 않는다.
 pub fn notes_fuse(base: &Path, args: &NotesFuseArgs<'_>) -> Result<Value> {
     ensure!(args.runs.len() >= 2, "합칠 run 이 둘 이상이어야 한다");
     ensure!(args.k >= 1, "k 는 1 이상이어야 한다");
@@ -762,14 +765,20 @@ pub fn notes_fuse(base: &Path, args: &NotesFuseArgs<'_>) -> Result<Value> {
             "{} 의 조건 파일에 topics_sha256·queries 가 없다",
             path.display()
         );
-        components.push(json!({
+        let mut component = json!({
             "file": path.file_name().map(|n| n.to_string_lossy().into_owned()),
             "sha256": sha256,
             "condition": condition,
             "k": k,
             "topics_sha256": topic.0,
             "queries": topic.1,
-        }));
+        });
+        // 구성 run 의 색인 헤더 checksum 을 그 조건 파일에서 옮긴다. 그 칸이 없는 옛 조건 파일(W5 전)이면 이 칸도
+        // 없다 — 합치기는 막지 않는다(색인은 팔마다 달라 run 끼리 견줄 값이 아니다).
+        if let Some(checksum) = cond.get(crate::engine::INDEX_CHECKSUM) {
+            component[crate::engine::INDEX_CHECKSUM] = checksum.clone();
+        }
+        components.push(component);
         topic_sets.push(topic);
         variants.push(variant);
         runs.push(Run::parse(bytes.as_slice()).with_context(|| path.display().to_string())?);
@@ -1035,6 +1044,10 @@ mod tests {
             assert_eq!(cond["run_sha256"], report["run_sha256"]);
             assert_eq!(cond["topics_sha256"], sha256_file(&topics).unwrap());
             assert_eq!(cond["queries"], 3);
+            // run 을 낸 색인의 헤더 checksum(Index::open 이 확인한 값).
+            let index = Index::open(&notes_index_path(&base, arm, Layout::Single)).unwrap();
+            assert_eq!(cond["index_checksum"], hex(&index.header().checksum));
+            assert_eq!(cond["index_checksum"].as_str().unwrap().len(), 64);
             let run = Run::from_path(&out).unwrap();
             assert_eq!(run.ranking("q1")[0], notes::docid("재무/제표.md"));
             assert_eq!(run.ranking("q2")[0], notes::docid("꽃.md"));
@@ -1065,6 +1078,17 @@ mod tests {
             sha256_file(&outs[0]).unwrap()
         );
         assert_eq!(cond["components"][0]["k"], 100);
+        // 구성 run 마다 그 조건 파일의 색인 checksum 을 옮긴다. 팔마다 색인이 다르다. 맨 위에는 없다.
+        for (component, out) in cond["components"].as_array().unwrap().iter().zip(&outs) {
+            let own = read_condition(out).unwrap()["index_checksum"].clone();
+            assert!(own.is_string());
+            assert_eq!(component["index_checksum"], own);
+        }
+        assert_ne!(
+            cond["components"][0]["index_checksum"],
+            cond["components"][1]["index_checksum"]
+        );
+        assert!(cond.get("index_checksum").is_none());
         assert_eq!(cond["run_sha256"], sha256_file(&fused).unwrap());
         assert_eq!(cond["topics_sha256"], sha256_file(&topics).unwrap());
         assert_eq!(
@@ -1108,6 +1132,18 @@ mod tests {
         changed.extend_from_slice(b"q9 Q0 nx 1 1 hapax-core-g-k1_0.9-b_0.4\n");
         let runs = copy_with("changed", &changed, &|_| {});
         assert!(error_of(&runs, 100).contains("바뀌었다"));
+        // 색인 checksum 칸이 없는 옛 조건 파일(W5 전)의 run 도 합친다. 그 구성 run 의 칸만 빠진다.
+        let pre_w5 = copy_with("pre-w5", &g_bytes, &|cond| {
+            cond.as_object_mut().unwrap().remove("index_checksum");
+        });
+        let fused_pre_w5 = tmp.join("runs/rrf-pre-w5.run");
+        fuse(&pre_w5, 100, false, &fused_pre_w5).unwrap();
+        let cond = read_condition(&fused_pre_w5).unwrap();
+        assert!(cond["components"][0].get("index_checksum").is_none());
+        assert_eq!(
+            cond["components"][1]["index_checksum"],
+            read_condition(&outs[1]).unwrap()["index_checksum"]
+        );
         // 바이트: run_sha256 이 없는 옛 조건 파일.
         let runs = copy_with("old", &g_bytes, &|cond| {
             cond.as_object_mut().unwrap().remove("run_sha256");
@@ -1187,6 +1223,10 @@ mod tests {
         assert_eq!(records[2]["sha256"], sha256_file(&fused).unwrap());
         // 구성 run 이 같은 호출에 없으면 대조하지 않는다.
         pool_records(&[outs[1].clone(), fused.clone()]).unwrap();
+        // 색인 checksum 칸이 있는 조건 파일과 없는 옛 조건 파일을 같이 받는다(run 끼리 그 칸을 견주지 않는다).
+        let mut with_old = pre_w5.clone();
+        with_old.extend([fused_pre_w5.clone(), fused.clone()]);
+        assert_eq!(pool_records(&with_old).unwrap().len(), 4);
         // 질의 파일: 질의 수·qid 는 같고 글만 고친 질의 파일로 만든 run 은 받지 않는다(notes-fuse 는 이미 멈춘다).
         let edited = tmp.join("topics-edited.tsv");
         fs::write(
@@ -1385,6 +1425,7 @@ mod tests {
                 "b",
                 "condition",
                 "engine",
+                "index_checksum",
                 "k",
                 "k1",
                 "queries",

@@ -400,6 +400,26 @@ fn run_conditions_are_checked() {
         "{}",
         text(&ok.stderr)
     );
+    // 위 조건 파일은 색인 헤더 checksum 칸이 없는 옛 꼴(W5 전)이다. 그 칸이 있는 조건 파일도 받는다: 한쪽에만 있어도,
+    // 팔마다 달라도 견주지 않고 목록도 같다.
+    let listed = fs::read(&out).unwrap();
+    let add_checksum = |run: &str, digit: &str| {
+        let path = format!("{run}.cond.json");
+        let mut body: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        body["index_checksum"] = serde_json::json!(digit.repeat(64));
+        fs::write(&path, body.to_string()).unwrap();
+    };
+    add_checksum(&a, "1");
+    let mixed = go();
+    assert!(mixed.status.success(), "{}", text(&mixed.stderr));
+    add_checksum(&b, "2");
+    let both = go();
+    assert!(both.status.success(), "{}", text(&both.stderr));
+    assert_eq!(fs::read(&out).unwrap(), listed);
+    let report: serde_json::Value = serde_json::from_slice(&both.stdout).unwrap();
+    assert_eq!(report["conditions_checked"], true);
+    assert_eq!(report["corpus"], "notes:s1");
 
     // 질의 파일 sha 가 다르다(글만 고친 질의 파일). 앞서 성공한 목록은 지운다.
     cond(&b, "notes:s1", &"0".repeat(64), &sha256(&b));

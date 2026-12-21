@@ -869,7 +869,8 @@ fn ensure_private(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `notes-search` 가 run 옆에 쓰는 조건 파일(`<run>.cond.json`).
+/// run 옆에 쓰는 조건 파일(`<run>.cond.json`). 쓰는 명령은 `notes-search`(tantivy 기준선)·`notes-core-search`·
+/// `notes-fuse`·`core-search`(MIRACL)다.
 fn run_condition_path(run: &Path) -> PathBuf {
     let mut name = run.as_os_str().to_owned();
     name.push(".cond.json");
@@ -1294,6 +1295,9 @@ fn main() -> Result<()> {
             )?;
             write_run(&out, &format!("tantivy-{}", arm.name()), &results)?;
             // run 이 어느 사본·분석에서 나왔는지 옆에 적는다. pool 이 이걸로 사본과 짝을 확인한다.
+            // `index_checksum` 은 넣지 않는다: hapax-core 색인 파일이 아니라 tantivy 색인 폴더라 헤더 checksum 이 없다.
+            // 이 색인의 짝은 `condition`(variant·분석·사본) 그 자체다 — `baseline::search` 가 색인 폴더의 meta 와
+            // 견주고 다르면 멈춘다.
             fs::write(
                 run_condition_path(&out),
                 serde_json::to_string_pretty(

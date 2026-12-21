@@ -47,12 +47,13 @@ hapax-eval unjudged --qrels dev.qrels [--qrels more.qrels] --run a.run [--run b.
   - 질의 파일이 UTF-8 BOM 으로 시작하면 "BOM" 이라고 알리고 멈춘다. `pool --topics` 는 BOM 을 벗기지 않으므로, 여기서만 벗기면 두 도구의 첫 qid 가 갈린다.
   - `#` 으로 시작하는 qid 가 run 에 있으면 멈춘다. `pool --extra` 가 그 줄을 주석으로 버린다.
   - 질의 파일의 질의가 어떤 run 에 없으면 멈추지 않고 그 run 의 `missing_queries` 로 세어 stderr 에 알린다(그 run 은 `eval` 에서도 그 질의가 0점이다).
-- **run 출처.** run 마다 옆의 조건 파일 `<run>.cond.json`(`hapax-bench notes-core-search`·`notes-fuse`·`notes-search` 가 쓴다)을 `hapax-bench pool` 이 `--run` 에 하는 대조(`arms::pool_run_records`)와 같은 뜻으로 견준다. `pool --depth 0 --extra` 는 이 run 들을 보지 않으므로 여기서 견준다.
+- **run 출처.** run 마다 옆의 조건 파일 `<run>.cond.json`(`hapax-bench notes-core-search`·`notes-fuse`·`notes-search`·`core-search` 가 쓴다)을 `hapax-bench pool` 이 `--run` 에 하는 대조(`arms::pool_run_records`)와 같은 뜻으로 견준다. `pool --depth 0 --extra` 는 이 run 들을 보지 않으므로 여기서 견준다.
   - `topics_sha256` 이 문자열이면 `--topics` 바이트의 sha256 과 같아야 한다. RRF run 은 `components[].topics_sha256`(문자열인 것)마다도 견준다. 질의 글만 고친 질의 파일은 qid 가 같아 qid 검사로는 잡히지 않는다.
   - `run_sha256` 이 있으면 run 바이트의 sha256 과 같아야 한다(조건 파일을 쓴 뒤 run 이 바뀌지 않았다).
   - `condition.corpus` 는 있어야 하고 조건 파일이 있는 모든 run 에서 같아야 한다. `pool` 은 지금 사본과 견주지만 여기서는 사본을 모르므로 run 끼리 견주고, 그 값을 JSON `corpus` 에 싣는다.
   - RRF run 의 구성 run 과 같은 파일 이름이나 같은 조건의 run 을 같이 줬으면, 그 가운데 하나는 구성 run 의 sha256 과 같아야 한다.
-  - 조건 파일이 없으면 멈춘다(`pool` 과 같다). run 을 복사하거나 이름을 바꿀 때 조건 파일이 따라오지 않으면 대조가 조용히 꺼지기 때문이다. 조건 파일이 원래 없는 run(MIRACL·옛 run)에만 `--allow-missing-conditions` 를 준다. 그때는 stderr 에 알리고 그 run 의 JSON `condition` 을 null 로 남긴다. JSON `conditions_checked` 는 모든 run 의 조건 파일을 대조했을 때만 true 다.
+  - 색인 헤더 checksum(`index_checksum`, `components[].index_checksum`)은 견주지 않는다. 팔마다 색인이 다른 것이 정상이고, 그 칸이 없는 옛 조건 파일(W5 전)과 섞여도 받는다.
+  - 조건 파일이 없으면 멈춘다(`pool` 과 같다). run 을 복사하거나 이름을 바꿀 때 조건 파일이 따라오지 않으면 대조가 조용히 꺼지기 때문이다. 조건 파일이 원래 없는 run(MIRACL tantivy 기준선·`core-fuse`, W5 전 MIRACL `core-search`·옛 run)에만 `--allow-missing-conditions` 를 준다. 그때는 stderr 에 알리고 그 run 의 JSON `condition` 을 null 로 남긴다. JSON `conditions_checked` 는 모든 run 의 조건 파일을 대조했을 때만 true 다.
   - `--corpus <값>` 을 주면 조건 파일이 있는 모든 run 의 `condition.corpus` 가 `notes:<값>` 이어야 한다. 값은 판정 묶음의 `pool.json` `snapshot` 과 같은 값을 준다. `hapax-bench` 는 `pool.json` 의 `snapshot` 에 노트 사본 지문만 쓰고 조건 파일의 `condition.corpus` 에는 `notes:<지문>` 을 쓰므로, 여기서 `notes:` 를 붙인다(붙여서 주면 멈춘다). `--corpus` 없이는 run 끼리만 견주므로 모든 run 이 같은 옛 사본이면 통과한다. `--allow-missing-conditions` 로 넘어간 run 은 `--corpus` 로도 대조하지 못한다.
 - **`--out`.** 입력(`--qrels`·`--run`·`--topics`·조건 파일)과 같은 파일이면(canonicalize) 멈추고 아무것도 지우지 않는다. 검사를 다 마친 뒤 임시 파일(`<out>.tmp-<pid>`)에 써서 `--out` 으로 옮긴다. 그 밖의 이유로 멈추면 옛 `--out` 을 지우고 지웠다고 stderr 에 알린다(옛 목록이 `pool --extra` 로 넘어가지 않게). 목록을 옮기는 것이 마지막 단계라(JSON 은 그 전에 글로 만든다) 지우는 파일은 늘 이 실행 전의 것이다. 옮긴 뒤 표준 출력 쓰기가 실패하면 목록을 그대로 두고 오류만 낸다. 인자 자체가 틀려 clap 이 멈출 때는 건드리지 않는다.
 - **그 밖에 멈추는 경우.** `--depth 0`, 줄이 없는 run(그 팔의 쌍이 조용히 빠진다), 이름이 겹치는 run. 판정 없는 쌍이 0개인 것은 오류가 아니다(빈 파일을 쓴다).

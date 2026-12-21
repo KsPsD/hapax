@@ -955,7 +955,8 @@ done
 
 - 조정 출력의 `inputs` 칸은 입력 지문이다. M F 의 예: train 질의 sha256 `552c5fe3c6d71fa3`, qrels sha256 `7719e296a61f599a`, `Qrels::fingerprint` `a6386c2c48bc72cc`, 색인 `core-m-first-line.idx` 체크섬 `265258ae2f9cc54e`. 이 칸을 더한 판으로 M F 를 다시 돌려 다른 칸(격자 값·고른 θ)이 위 결과와 같은 것을 확인했다.
 - 결정성: `core-stage-tune` 은 격자 점을 스레드로 나눠 돌린다. M-mixed F 를 `--threads 1`, M-mixed P 를 `--threads 7` 로 다시 돌려 4 스레드와 격자 값·고른 θ 가 모두 같았다(`secs` 만 다르다).
-- 색인(sha256 체크섬 앞 16자리): A1 M `505bcc06e6f37346`(187,275,913 B), A1 M-mixed `f4b0f4f7d21c60e5`(210,516,574 B). A1 입력 열 `6030d6a809954f81`, 말뭉치 fingerprint(`no-title`) `2dffbba924ae6def`.
+- 색인(sha256 체크섬 앞 16자리): A0·A0t·Pfix·P 는 `core-m` `1aa9db0658155c95`(194,349,439 B)·`core-m-mixed` `7ea97f8b0894e27d`(218,383,074 B), F1·F·FP 는 `core-m-first-line` `265258ae2f9cc54e`(206,286,973 B)·`core-m-mixed-first-line` `9b106df73d50e6b6`(231,027,326 B), A1 M `505bcc06e6f37346`(187,275,913 B), A1 M-mixed `f4b0f4f7d21c60e5`(210,516,574 B). A1 입력 열 `6030d6a809954f81`, 말뭉치 fingerprint(`no-title`) `2dffbba924ae6def`.
+  - `core-m`·`core-m-mixed` 는 W2·W3 결과 문서의 체크섬 그대로다. W5 에서 이 색인들로 A0(M·M-mixed)·F1(M·M-mixed)·F(M-mixed)·A1(M·M-mixed) dev run 을 다시 내 아래 fingerprint 와 바이트가 같은 것을 확인했다. W5 부터 `core-search` 는 run 옆 조건 파일(`<run>.cond.json`)에 이 체크섬(`index_checksum`)을 적는다.
 - dev run fingerprint(sha256 앞 16자리, `--k 100`):
 
   | 분석기 | A0 | A1 | Pfix | P | F1 | F | FP |

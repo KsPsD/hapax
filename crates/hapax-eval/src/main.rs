@@ -158,7 +158,7 @@ enum Command {
         /// 있으면 멈춘다(잠금 질의가 섞인 run 을 막는다)
         #[arg(long)]
         topics: PathBuf,
-        /// 조건 파일(`<run>.cond.json`)이 없는 run 도 받는다(MIRACL·옛 run). 없으면 멈춘다. 받으면 stderr 에 알리고
+        /// 조건 파일(`<run>.cond.json`)이 없는 run 도 받는다(MIRACL tantivy 기준선·`core-fuse`·옛 run). 없으면 멈춘다. 받으면 stderr 에 알리고
         /// JSON `conditions_checked` 가 false 다
         #[arg(long)]
         allow_missing_conditions: bool,
@@ -573,7 +573,7 @@ fn run_unjudged(
             ensure!(
                 options.allow_missing_conditions,
                 "[{name}] 조건 파일 {} 가 없다 — 사본·질의 파일·run 바이트를 견줄 수 없다. run 을 복사했으면 조건 파일도 \
-                 같이 옮겨라. 조건 파일이 없는 run(MIRACL·옛 run)이면 --allow-missing-conditions 를 준다",
+                 같이 옮겨라. 조건 파일이 없는 run(MIRACL tantivy 기준선·core-fuse·옛 run)이면 --allow-missing-conditions 를 준다",
                 cond_path.display()
             );
             eprintln!(
