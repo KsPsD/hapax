@@ -13,6 +13,8 @@
 //! hapax-bench core-index --arm m                                   # → $CACHE/miracl-ko/core-m.idx
 //! hapax-bench core-search --arm m --split dev --k1 0.9 --b 0.4      # TREC run
 //! hapax-bench core-oracle-check --arm m --split train --split dev   # 엔진 top-100 = oracle top-100
+//! hapax-bench core-prune-check --arm m --split train --split dev --k 10 --k 100 \
+//!   --scorers registered --strategy maxscore                         # 가지치기 top-k = 전수 top-k(점수 비트까지)
 //! hapax-bench core-tune --arm g                                     # train 격자로 (k1, b) 고르기
 //! hapax-bench core-fuse --run g.run --run m.run --out rrf.run         # RRF(팔별 top-100, k 60)
 //! ```
@@ -72,6 +74,7 @@ mod judge;
 mod miracl;
 mod notes;
 mod pool;
+mod prune_check;
 mod query;
 mod seeds;
 #[cfg(test)]
@@ -201,6 +204,13 @@ enum Command {
         /// 질의별 지연(ms, 데운 뒤 둘째 바퀴)을 이 파일에 쓴다(qid 탭 ms). `core-fuse --latencies` 가 읽는다
         #[arg(long)]
         latencies: Option<PathBuf>,
+        /// 검색 전략. 결과(run 바이트)는 전략과 상관없이 같다. `exhaustive`(기본)가 아니면 기본 run 파일 이름에
+        /// `-s_<전략>` 을 붙이고 조건 파일·출력에 `strategy` 를 적는다
+        #[arg(long, value_enum, default_value_t = prune_check::StrategyArg::Exhaustive)]
+        strategy: prune_check::StrategyArg,
+        /// `--strategy auto` 의 문턱 T: 질의의 Σdf 가 이보다 작으면 전수로 답한다
+        #[arg(long, default_value_t = 0)]
+        auto_min_postings: u64,
     },
     /// 엔진 top-k 와 oracle(토큰 열에서 바로 센 전수 채점) top-k 가 (docid, 점수 비트)까지 같은지 본다.
     /// 다르면 첫 어긋남을 보이고 실패한다
@@ -239,6 +249,40 @@ enum Command {
         /// 분석·oracle 채점 스레드 수
         #[arg(long, default_value_t = 4)]
         threads: usize,
+        /// 엔진의 검색 전략(oracle 은 늘 전수)
+        #[arg(long, value_enum, default_value_t = prune_check::StrategyArg::Exhaustive)]
+        strategy: prune_check::StrategyArg,
+        /// `--strategy auto` 의 문턱 T
+        #[arg(long, default_value_t = 0)]
+        auto_min_postings: u64,
+    },
+    /// 같은 색인에서 전수 top-k 와 가지치기 전략 top-k 가 질의마다 (docid, 순위, 점수 비트)까지 같은지 본다.
+    /// 조합(채점 × k)마다 불일치·길·상한 감시 위반(`hapax-core/bound-audit` 빌드)·셈(`hapax-core/counters` 빌드)을
+    /// JSON 으로 내고, 불일치나 위반이 하나라도 있으면 실패한다
+    CorePruneCheck {
+        #[arg(long, value_enum)]
+        arm: arms::EngineArm,
+        /// 필드 규칙(기본 `single`)
+        #[arg(long, value_enum, default_value_t = Layout::Single)]
+        layout: Layout,
+        /// 질의 분할(여러 번 주면 차례로 잇는다)
+        #[arg(long = "split", value_enum, default_values_t = [Split::Train])]
+        splits: Vec<Split>,
+        /// 질의당 결과 수(여러 번 준다, 1 이상)
+        #[arg(long = "k", required = true)]
+        ks: Vec<usize>,
+        /// 채점 묶음: `registered` 는 등록한 다섯, `default` 는 BM25 (0.9, 0.4)
+        #[arg(long, value_enum, default_value_t = prune_check::ScorerSet::Registered)]
+        scorers: prune_check::ScorerSet,
+        /// 견줄 전략(전수와 견준다)
+        #[arg(long, value_enum, default_value_t = prune_check::StrategyArg::Maxscore)]
+        strategy: prune_check::StrategyArg,
+        /// `--strategy auto` 의 문턱 T
+        #[arg(long, default_value_t = 0)]
+        auto_min_postings: u64,
+        /// 앞에서부터 이만큼의 질의(0 이면 전부)
+        #[arg(long, default_value_t = 0)]
+        queries: usize,
     },
     /// 글을 팔의 분석기로 돌려 색인 단어를 한 줄에 하나씩 보인다(디버깅용)
     Analyze {
@@ -1091,6 +1135,8 @@ fn main() -> Result<()> {
             out,
             tantivy_lengths,
             latencies,
+            strategy,
+            auto_min_postings,
         } => {
             let args = engine::SearchArgs {
                 arm: arm.arm(),
@@ -1106,6 +1152,7 @@ fn main() -> Result<()> {
                 out,
                 tantivy_lengths,
                 latencies,
+                strategy: strategy.strategy(auto_min_postings),
             };
             let stats = engine::core_search(&cache, &data, &args)?;
             println!("{}", serde_json::to_string(&stats)?);
@@ -1122,6 +1169,8 @@ fn main() -> Result<()> {
             field_w,
             delta,
             threads,
+            strategy,
+            auto_min_postings,
         } => {
             let fields = engine::field_params(&k1, &field_b, &field_w)?;
             ensure!(
@@ -1143,9 +1192,36 @@ fn main() -> Result<()> {
                 params,
                 delta,
                 threads,
+                strategy: strategy.strategy(auto_min_postings),
             };
             let report = engine::core_oracle_check(&data, &args)?;
             println!("{}", serde_json::to_string(&report)?);
+        }
+        Command::CorePruneCheck {
+            arm,
+            layout,
+            splits,
+            ks,
+            scorers,
+            strategy,
+            auto_min_postings,
+            queries,
+        } => {
+            let args = prune_check::PruneArgs {
+                arm: arm.arm(),
+                layout,
+                splits,
+                ks,
+                scorers,
+                strategy: strategy.strategy(auto_min_postings),
+                queries,
+            };
+            let (report, ok) = prune_check::core_prune_check(&data, &args)?;
+            println!("{}", serde_json::to_string(&report)?);
+            ensure!(
+                ok,
+                "가지치기 결과가 전수와 다르거나 상한 감시 위반이 있다(위 JSON 의 mismatches·violations)"
+            );
         }
         Command::Analyze {
             arm,

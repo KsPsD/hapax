@@ -1,7 +1,7 @@
 [package]
 name = "hapax-core"
 version = "0.1.0"
-description = "hapax 검색 엔진 핵심: 노트 말뭉치 읽기, 분석(ws·M), VByte, 단일 파일 역색인(fst 사전), TAAT BM25, oracle"
+description = "hapax 검색 엔진 핵심: 노트 말뭉치 읽기, 분석(ws·M), VByte, 단일 파일 역색인(fst 사전), TAAT BM25·MaxScore 가지치기, oracle"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -11,6 +11,12 @@ publish = false
 [features]
 # `Arm` 에 clap::ValueEnum 을 붙인다(명령행 도구용).
 clap = ["dep:clap"]
+# 가지치기 셈(디코드한 포스팅·계산한 몫·끝까지 채점한 문서·찾아가기·읽은 블록 표 항목)을 센다. 끄면 셈 코드가
+# 컴파일되지 않는다(지연 측정 빌드에서는 끈다).
+counters = []
+# 상한 감시: 가지치기 검색마다 전수 TAAT 점수를 따로 내어 상한 위반(실제 점수 > 판정한 상한)을 센다. 시험·정확성
+# 행렬 전용(느리다).
+bound-audit = []
 
 [dependencies]
 anyhow.workspace = true

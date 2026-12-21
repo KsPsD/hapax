@@ -13,13 +13,14 @@ use hapax_core::analysis::{Analyzer, Arm, hex};
 use hapax_core::fields::{FieldTokens, Layout};
 use hapax_core::index::{self, Index};
 use hapax_core::oracle::Oracle;
-use hapax_core::search::{Bm25, Bm25F, Bm25Plus, Hit, Scorer, Searcher, group_terms};
+use hapax_core::search::{Bm25, Bm25F, Bm25Plus, Hit, Scorer, Searcher, Strategy, group_terms};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::ab_mcp::sha256_file;
 use crate::baseline::{Condition, Hits};
 use crate::miracl::{self, Split};
+use crate::prune_check::{add_strategy, route_counts};
 
 /// MIRACL 입력 열(매니페스트 순서의 (docid, `제목\n본문`))의 sha256. 매니페스트와 문서 구성 규칙이 정하면 정해지는
 /// 값이라 [`miracl::corpus_fingerprint`] 와 짝으로 고정한다. `core-search` 는 말뭉치를 다시 읽지 않고 이 값으로
@@ -402,6 +403,8 @@ pub struct SearchArgs {
     pub tantivy_lengths: bool,
     /// 질의별 지연(ms, 둘째 바퀴)을 쓸 파일(qid 탭 ms). RRF 지연을 구성 팔의 합으로 낼 때 쓴다
     pub latencies: Option<PathBuf>,
+    /// 검색 전략(결과는 같다)
+    pub strategy: Strategy,
 }
 
 /// `core-search`: 질의를 돌려 TREC run 을 쓴다. 지연은 단일 스레드에서 질의 분석 + 검색 + 외부 id 회수를
@@ -432,7 +435,8 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
         Searcher::with_lengths(&index, scorer, tantivy_length)
     } else {
         Searcher::try_new(&index, scorer)?
-    };
+    }
+    .with_strategy(args.strategy);
     let topics_sha256 = sha256_file(&miracl::topics_path(data, args.split))?;
     let topics = miracl::read_topics(data, args.split)?;
 
@@ -441,6 +445,7 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
     let mut postings = Vec::with_capacity(topics.len());
     let mut total_terms = 0usize;
     let mut empty_queries = 0usize;
+    let mut routes = Vec::with_capacity(topics.len());
     for round in 0..2 {
         for (qid, query) in &topics {
             let start = Instant::now();
@@ -452,6 +457,7 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
                 .collect::<Result<Hits>>()?;
             let elapsed = start.elapsed().as_secs_f64() * 1e3;
             if round == 1 {
+                routes.push(searcher.last_stats().route);
                 // 채점한 포스팅 수(질의 단어 df 의 합, 중복 단어는 한 번) — 잰 시간 밖에서 센다.
                 let mut scored = 0u64;
                 for query in group_terms(&terms) {
@@ -488,9 +494,14 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
         (Layout::Single, _) | (_, Some(_)) => String::new(),
         (layout, None) => format!("-on_{}", layout.name()),
     };
+    // 전략은 run 바이트를 바꾸지 않는다(tag 그대로). 기본 파일 이름에만 붙여 전수 run 을 덮지 않게 한다.
+    let on_strategy = match args.strategy {
+        Strategy::Exhaustive => String::new(),
+        strategy => format!("-s_{}", strategy.name()),
+    };
     let out = args.out.clone().unwrap_or_else(|| {
         cache.join("runs").join(format!(
-            "miracl-ko-{}-{variant}{on_layout}.run",
+            "miracl-ko-{}-{variant}{on_layout}{on_strategy}.run",
             args.split.name()
         ))
     });
@@ -542,6 +553,10 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
     add_layout(&mut stats, args.layout);
     add_text(&mut stats, args.text);
     add_scorer(&mut stats, scorer);
+    add_strategy(&mut stats, args.strategy);
+    if args.strategy != Strategy::Exhaustive {
+        stats["routes"] = json!(route_counts(routes));
+    }
     Ok(stats)
 }
 
@@ -591,6 +606,7 @@ fn miracl_condition(run: &MiraclRun<'_>, run_sha256: &str, topics_sha256: &str) 
     add_layout(&mut cond, args.layout);
     add_text(&mut cond, args.text);
     add_scorer(&mut cond, run.scorer);
+    add_strategy(&mut cond, args.strategy);
     Ok(cond)
 }
 
@@ -640,6 +656,8 @@ pub struct OracleArgs {
     /// BM25+ 의 δ(없으면 BM25). 모든 (k1, b) 에 같이 쓴다
     pub delta: Option<f64>,
     pub threads: usize,
+    /// 엔진의 검색 전략(oracle 은 늘 전수)
+    pub strategy: Strategy,
 }
 
 /// `core-oracle-check`: 엔진 top-k 와 oracle top-k 가 (docid, 점수 비트)까지 같은지 본다. 다르면 첫 어긋남을
@@ -736,10 +754,15 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
     let mut checks = Vec::new();
     for &scorer in &scorers {
         let start = Instant::now();
-        let mut searcher = Searcher::try_new(&index, scorer)?;
+        let mut searcher = Searcher::try_new(&index, scorer)?.with_strategy(args.strategy);
+        let mut routes = Vec::with_capacity(queries.len());
         let engine: Vec<Vec<Hit>> = queries
             .iter()
-            .map(|(_, terms)| searcher.search(terms, args.k))
+            .map(|(_, terms)| {
+                let hits = searcher.search(terms, args.k);
+                routes.push(searcher.last_stats().route);
+                hits
+            })
             .collect::<Result<_>>()?;
         let engine_secs = start.elapsed().as_secs_f64();
         let start = Instant::now();
@@ -786,6 +809,9 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
             map.extend(extra);
         }
         add_scorer(&mut check, scorer);
+        if args.strategy != Strategy::Exhaustive {
+            check["routes"] = json!(route_counts(routes));
+        }
         checks.push(check);
         eprintln!(
             "({}) 질의 {}개 모두 같다 — hit {hits}개(docid·점수 비트)",
@@ -804,6 +830,7 @@ pub fn core_oracle_check(data: &Path, args: &OracleArgs) -> Result<Value> {
         "checks": checks,
     });
     add_layout(&mut report, args.layout);
+    add_strategy(&mut report, args.strategy);
     Ok(report)
 }
 
@@ -1028,6 +1055,7 @@ mod tests {
                 params,
                 delta,
                 threads: 1,
+                strategy: Strategy::Exhaustive,
             };
             format!("{:#}", core_oracle_check(&nowhere, &args).unwrap_err())
         };
@@ -1050,6 +1078,7 @@ mod tests {
             out: None,
             tantivy_lengths: false,
             latencies: None,
+            strategy: Strategy::Exhaustive,
         };
         let error = format!("{:#}", core_search(&nowhere, &nowhere, &args).unwrap_err());
         assert!(error.contains("0 이상"), "{error}");
@@ -1131,6 +1160,7 @@ mod tests {
             params: vec![(1.2, 0.75)],
             delta: None,
             threads: 1,
+            strategy: Strategy::Exhaustive,
         };
         let error = format!("{:#}", core_oracle_check(&nowhere, &args).unwrap_err());
         assert!(error.contains("title 의 w 0"), "{error}");
@@ -1205,6 +1235,7 @@ mod tests {
                 out: Some(out.clone()),
                 tantivy_lengths: tlen,
                 latencies: None,
+                strategy: Strategy::Exhaustive,
             };
             let stats = core_search(&tmp, &data, &args).unwrap();
             let cond: Value =
@@ -1331,6 +1362,7 @@ mod tests {
             out: Some(out.clone()),
             tantivy_lengths: false,
             latencies: None,
+            strategy: Strategy::Exhaustive,
         };
         core_search(&tmp, &data, &args).unwrap();
         let cond: Value =
