@@ -153,15 +153,27 @@ fn header_codes_and_unknown_codes() {
     assert!(index::ensure_header(header, Arm::Ws, &ws.fingerprint().unwrap()).is_err());
 }
 
-/// 작은 고정 말뭉치의 G·M-mixed 색인 바이트(ws·M 은 `index.rs` 의 `index_bytes_are_pinned`).
+/// 작은 고정 말뭉치의 G·M-mixed 색인 바이트(ws·M 은 `index.rs` 의 `index_bytes_are_pinned`). 판 3(W5 PR 1)에서 판 3
+/// 값으로 바꿨다(256 B 판 3 헤더 — 이 말뭉치는 df ≤ B 라 블록 표는 없다). 판 1 로 내린 바이트(`to_legacy_bytes`)의 값은
+/// 판 3 전 이 시험의 값 그대로다(색인 부호화는 바뀌지 않았다).
 #[test]
 fn index_bytes_are_pinned() {
-    for (analyzer, expected) in [(g(), "ed04fc673dfa4558"), (mixed(), "d85444782e8010d9")] {
+    for (analyzer, expected, legacy) in [
+        (g(), "bb1cf4f8e00b732a", "ed04fc673dfa4558"),
+        (mixed(), "cc869b6ef08e7bbf", "d85444782e8010d9"),
+    ] {
         for threads in [1, 3] {
             let bytes = index::build_bytes(analyzer, &CORPUS, threads).unwrap();
+            let down = Index::from_bytes(bytes.clone())
+                .unwrap()
+                .to_legacy_bytes()
+                .unwrap();
             assert_eq!(
-                &hex(&Sha256::digest(&bytes))[..16],
-                expected,
+                (
+                    &hex(&Sha256::digest(&bytes))[..16],
+                    &hex(&Sha256::digest(&down))[..16]
+                ),
+                (expected, legacy),
                 "{:?} 스레드 {threads}",
                 analyzer.arm()
             );

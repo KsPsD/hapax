@@ -385,8 +385,8 @@ pub fn core_query_terms(data: &Path, arm: Arm, split: Split, out: &Path) -> Resu
 
 // ── 노트 사본 ──────────────────────────────────────────────────────────────────────────────────────
 
-/// 노트 사본의 hapax 엔진 색인 경로: `$CACHE/notes/<이름>/core-<팔>.idx`(판 1), 필드 색인은
-/// `core-<팔>-<layout>.idx`(판 2).
+/// 노트 사본의 hapax 엔진 색인 경로: `$CACHE/notes/<이름>/core-<팔>.idx`(single), 필드 색인은
+/// `core-<팔>-<layout>.idx`.
 pub fn notes_index_path(base: &Path, arm: Arm, layout: Layout) -> PathBuf {
     notes_index_path_with(base, arm, layout, Text::Full)
 }
@@ -434,8 +434,8 @@ pub(crate) fn snapshot_bytes(fingerprint: &str) -> Result<[u8; 32]> {
 }
 
 /// `notes-core-index`: 얼린 노트 사본을 hapax 엔진으로 색인한다. 헤더의 말뭉치 fingerprint 는 사본 파일의 sha256 이다.
-/// `layout` 이 `single` 이 아니면 판 2(필드 색인)다. 출력은 집계(크기·시간·불변조건)뿐이다. `compare_single` 이면 같은
-/// 분석기의 판 1 색인과 문서 블록·위치 블록을 견준다(I-3).
+/// `layout` 이 `single` 이 아니면 필드 색인이다. 출력은 집계(크기·시간·불변조건)뿐이다. `compare_single` 이면 같은
+/// 분석기의 single 색인과 문서 블록·위치 블록을 견준다(I-3).
 ///
 /// `text` 가 `no-title` 이면 A1 색인이다: 문서 글에서 첫 줄(파일 이름 줄)을 [`notes::file_text`] 로 떼고
 /// `core-<팔>-notitle.idx` 에 쓴다. 헤더의 말뭉치 fingerprint 는 [`notes_corpus_bytes`] 다.
@@ -449,7 +449,7 @@ pub fn notes_core_index(
 ) -> Result<Value> {
     ensure!(
         !(compare_single && layout == Layout::Single),
-        "--compare-single 은 판 2 필드 색인(--layout first-line·note)에만 쓴다 — single 은 판 1 이라 자기 자신과 견주게 된다"
+        "--compare-single 은 필드 색인(--layout first-line·note)에만 쓴다 — single 은 자기 자신과 견주게 된다"
     );
     text.check_layout(layout)?;
     let snapshot = notes::read_snapshot(base)?;
@@ -493,7 +493,7 @@ pub fn notes_core_index(
             index::ensure_header(single.header(), arm, &analyzer.fingerprint()?)?;
             ensure!(
                 single.header().corpus == index.header().corpus,
-                "판 1 색인이 다른 사본에서 나왔다 — notes-core-index 를 다시 돌려라"
+                "single 색인이 다른 사본에서 나왔다 — notes-core-index 를 다시 돌려라"
             );
             out["i3"] = crate::engine::compare_blocks(&single, &index)?;
         }
@@ -534,7 +534,7 @@ fn engine_condition(
 
 pub struct NotesSearchArgs<'a> {
     pub arm: Arm,
-    /// 색인의 layout(`single` 이면 판 1 색인)
+    /// 색인의 layout
     pub layout: Layout,
     /// 색인 글 규칙(`no-title` 이면 A1 색인)
     pub text: Text,
@@ -1665,7 +1665,7 @@ mod tests {
         .unwrap();
         let error = format!("{:#}", search(Text::Full, &a0_run).unwrap_err());
         assert!(error.contains("색인 글 규칙"), "{error}");
-        // A1 은 판 1 에만.
+        // A1 은 single 에만.
         let error = format!(
             "{:#}",
             notes_core_index(&base, Arm::Ws, Layout::Note, Text::NoTitle, 1, false).unwrap_err()

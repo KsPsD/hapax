@@ -18,7 +18,7 @@
 ```sh
 hapax search <질의> --corpus <이름> [--json] [-k 20] [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never] [--explain]
 hapax index  --corpus <이름> [--arm ws|m|m-mixed] [--threads N] [--full] [--json]   # 무조건 다시 색인: 모든 파일을 읽어 내용이 바뀐 문서만 분석(--full: 모두 분석)
-hapax status --corpus <이름> [--json]                              # arm 마다 색인 유무·문서 수·낡은 정도·색인 시각·쓸 수 없는 까닭
+hapax status --corpus <이름> [--json]                              # arm 마다 색인 유무·문서 수·색인 형식 판·낡은 정도·색인 시각·쓸 수 없는 까닭
 hapax mcp    --corpus <이름> [--arm ws|m|m-mixed] [--k1 0.9 --b 0.4] [--refresh auto|never] [--max-k 10]   # stdio MCP 서버
 ```
 
@@ -173,7 +173,7 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
 
 | 파일 | 내용 |
 |---|---|
-| `index-<arm>.idx` | `hapax-core` 색인(arm 마다 따로) |
+| `index-<arm>.idx` | `hapax-core` 색인(arm 마다 따로). 지금 코드는 형식 판 3 을 쓰고, 판 3 전 코드가 쓴 판 1 도 읽는다 |
 | `manifest-<arm>.json` | manifest 형식 판, 걸어 본 모든 `.md` 후보(제외된 것 포함)의 (상대 경로, 크기, mtime ns), 색인된 문서마다 원본 파일 바이트의 sha256·색인한 글(비밀 줄을 뺀 글)의 sha256·뺀 줄 수, 설정 파일 sha256, 분석 fingerprint, 읽기 규칙 판 둘, 색인 헤더 체크섬, 만든 시각 |
 | `.lock` | 재색인 잠금 |
 
@@ -184,6 +184,7 @@ CLI 는 core 의 줄 판정(`looks_secret`: 열쇠 낱말 + 숫자·영문자가
 - 재색인은 `.lock` 에 배타 잠금(`File::lock`)을 잡고 한다. 동시에 부른 다른 프로세스는 잠금을 기다린 뒤 다시 확인하므로, 이미 고쳐졌으면 또 만들지 않는다.
 - 색인 헤더의 말뭉치 fingerprint 는 CLI 가 정한다: 문서마다 `u64 id 길이 ‖ id ‖ sha256(색인한 글)` 을 이은 것의 sha256 이다. 병합할 때 옮기는 문서의 글을 다시 읽지 않고도 같은 값을 내려는 것이다(전체 재색인도 같은 정의를 쓴다).
 - manifest 형식 판이 지금 코드와 다른 manifest(이전 판이 쓴 것)는 쓸 수 없는 것으로 본다. 업그레이드 직후의 동작은 아래 "신선도"의 7 이다.
+- 색인 형식 판 1 캐시(판 3 전 코드가 쓴 것)는 그대로 쓴다. 열기는 파일을 다시 쓰지 않는다: `--refresh never` 와 바뀐 파일이 없는 `auto` 질의는 판 1 로 답하고, 답은 판 3 과 같다(docid·점수 비트). 다음 병합 쓰기(파일이 바뀐 `auto` 질의, `hapax index`)가 판 3 으로 쓰고, 그 바이트는 `hapax index --full` 과 같다. 블록 표(판 3)는 아직 검색에 쓰지 않으므로 판 1 로 남아 있어도 손해가 없다. `hapax status` 가 arm 마다 형식 판을 보인다(`index_format`).
 - 읽는 쪽은 manifest·색인을 읽는 동안 공유 잠금을 쥔다. 그래서 두 rename 사이의 어긋난 짝을 읽지 않는다.
 
 ## 신선도

@@ -19,17 +19,26 @@
 //! 이전 색인이 깨졌는지는 셋으로 본다. 통째로 옮긴 위치 블록이 정확히 Σ tf 개의 값인지, 이전 사전의 항목 오프셋이
 //! 순서대로인지, 끝에 문서마다 Σ tf = dl 인지다. 어긋나면 오류다(CLI 는 전체 재색인으로 넘어간다).
 //!
-//! **판 2(필드 색인)**: 필드 블록은 단어마다 늘 디코딩해 새 docid 로 다시 부호화한다(이전 필드 블록과 새 문서의 필드
+//! **필드 색인(F ≥ 2)**: 필드 블록은 단어마다 늘 디코딩해 새 docid 로 다시 부호화한다(이전 필드 블록과 새 문서의 필드
 //! 블록을 docid 순서로 합친다). 필드 길이는 이전 표에서 옮긴다. 끝에 문서·필드마다 Σ tf_f = 필드 길이인지 본다.
-//! 이전 색인과 layout·판·layout fingerprint 가 다르면 [`super::Builder::with_base`] 가 거부한다.
+//! 이전 색인과 layout·layout fingerprint 가 다르면 [`super::Builder::with_base`] 가 거부한다.
 //!
-//! **문서 블록·필드 블록·위치의 부호화를 바꾸면 그 판([`super::FORMAT_VERSION`], 판 2 는
-//! [`super::FORMAT_VERSION_FIELDS`])을 올린다.** 병합은 이전 색인의 위치 바이트를
-//! 디코딩하지 않고 그대로 옮기고, 문서 블록도 이전 색인이 이 판의 규칙으로 쓰였다고 보고 읽는다. 판을 그대로 두고
-//! 부호화만 바꾸면 이전 판이 쓴 색인과 병합한 결과에 옛 부호화가 섞인다. 체크섬은 새로 계산하므로 맞고, 값 개수가
-//! 맞으면 위 검사도 통과할 수 있다. 판을 올리면 이전 색인을 열지 못해(`Header::parse`) CLI 가 전체 재색인한다.
-//! 부호화가 바뀌었는지는 `tests/index.rs` 의 `index_bytes_are_pinned`(작은 고정 말뭉치의 색인 sha256, 두 arm)와
-//! `tests/fields_index.rs` 의 `field_index_bytes_are_pinned`(판 2, layout 둘)가 잡는다.
+//! **블록 표(판 3)**: 바탕에서 읽지 않는다. 단어마다 최종 문서 블록과 최종 문서 길이로 다시 계산한다
+//! ([`super::encode_block_table`], 전체 빌드와 같은 함수). 그래서 바탕이 판 1·2(블록 표가 없다)여도, 바탕의 B 가
+//! 빌더의 B 와 달라도 결과는 같은 최종 열의 전체 빌드와 바이트가 같다. 블록 표는 최종 포스팅과 최종 dl 만의 함수다.
+//!
+//! **문서 블록·필드 블록·위치의 부호화를 바꾸면 형식 판([`super::FORMAT_VERSION`])을 올린다.** 병합은 이전 색인의
+//! 위치 바이트를 디코딩하지 않고 그대로 옮기고, 문서 블록도 이전 색인이 같은 규칙으로 쓰였다고 보고 읽는다. 판을
+//! 그대로 두고 부호화만 바꾸면 이전 판이 쓴 색인과 병합한 결과에 옛 부호화가 섞인다. 체크섬은 새로 계산하므로 맞고,
+//! 값 개수가 맞으면 위 검사도 통과할 수 있다. 판을 올리면 이전 색인을 열지 못해(`Header::parse`) CLI 가 전체
+//! 재색인한다. 부호화가 바뀌었는지는 `tests/index.rs` 의 `index_bytes_are_pinned`(작은 고정 말뭉치의 색인 sha256, 두
+//! arm)와 `tests/fields_index.rs` 의 `field_index_bytes_are_pinned`(필드 색인, layout 둘)가 잡는다.
+//!
+//! **판 3 은 이 규칙의 예외가 아니다.** 판 3 은 판 1·2 의 문서·필드·위치 부호화를 그대로 두고 항목 머리에 블록 표를
+//! **덧붙였다**(판을 올린 까닭이 부호화가 아니라 덧붙인 표다). 그래서 판 1·2 바탕을 판 3 병합의 바탕으로 받는다
+//! ([`super::Builder::with_base`]): 옮기는 바이트(문서 블록을 읽는 규칙, 위치 바이트, 필드 블록을 읽는 규칙)가 세 판에서
+//! 같다. 이것은 `tests/format_v3.rs` 가 판 1·2 고정 픽스처(바뀌기 전 코드가 쓴 바이트)로 확인한다. 다음에 부호화를
+//! 바꾸는 판은 판 1·2·3 바탕을 모두 거부해야 한다.
 
 use std::cmp::Ordering;
 
@@ -38,7 +47,7 @@ use fst::Streamer;
 
 use super::{
     Base, DROPPED, Dictionary, DocReader, FieldReader, OutsideTfs, PostingBytes, TermAcc,
-    TermPostings, encode_field_entry,
+    TermPostings, encode_block_table, encode_entry_head, encode_field_entry,
 };
 use crate::vbyte;
 
@@ -342,13 +351,15 @@ fn merge_fields(
     Ok(())
 }
 
-/// 이전 색인 `base` 와 새 단어들(`terms`, 사전 순서, 새 docid 로 누적된 것)을 합쳐 사전과 포스팅 구역을 만든다.
-/// `doc_lens` 는 최종 열의 문서 길이다(이전 문서는 이전 색인에서 옮긴 값).
+/// 이전 색인 `base` 와 새 단어들(`terms`, 사전 순서, 새 docid 로 누적된 것)을 합쳐 사전과 포스팅 구역(판 3)을 만든다.
+/// `doc_lens` 는 최종 열의 문서 길이다(이전 문서는 이전 색인에서 옮긴 값). df > `block` 인 단어의 블록 표는 최종 문서
+/// 블록과 `doc_lens` 로 새로 계산한다.
 pub(super) fn merge(
     base: &Base<'_>,
     terms: Vec<(String, TermAcc)>,
     doc_lens: &[u32],
     field_lens: &[Vec<u32>],
+    block: u32,
 ) -> Result<(Dictionary, Vec<u8>)> {
     let index = base.index;
     let outside = index.num_fields() - 1;
@@ -370,6 +381,7 @@ pub(super) fn merge(
     let mut term_count = 0u32;
     let mut postings = 0u64;
     let (mut doc_block, mut position_block) = (Vec::new(), Vec::new());
+    let mut table = Vec::new();
     let mut carried = Vec::new();
     let section_len = index.postings.len() as u64;
 
@@ -461,17 +473,14 @@ pub(super) fn merge(
             fst_builder
                 .insert(term, bytes.postings)
                 .map_err(|e| anyhow!("fst 사전: {e}"))?;
-            bytes.add(
-                df,
-                doc_block.len(),
-                (outside > 0).then_some(field_block.len()),
-                positions.len(),
-            );
-            vbyte::encode(df, &mut out);
-            vbyte::encode(doc_block.len() as u32, &mut out);
-            if outside > 0 {
-                vbyte::encode(field_block.len() as u32, &mut out);
+            table.clear();
+            if df > block {
+                encode_block_table(&doc_block, df, doc_lens, block, &mut table)
+                    .with_context(|| format!("단어 {:?}", String::from_utf8_lossy(term)))?;
             }
+            let field_len = (outside > 0).then_some(field_block.len());
+            bytes.add(df, table.len(), doc_block.len(), field_len, positions.len());
+            encode_entry_head(df, &table, doc_block.len(), field_len, &mut out);
             out.extend_from_slice(&doc_block);
             out.extend_from_slice(&field_block);
             out.extend_from_slice(positions);

@@ -278,7 +278,10 @@ fn run() -> Result<()> {
                     };
                     let detail = match (s.docs, s.index_bytes, &s.created_at) {
                         (Some(docs), Some(bytes), Some(at)) if s.index => {
-                            format!(" — 문서 {docs} · 색인 {bytes} B · {at}")
+                            let format = s
+                                .index_format
+                                .map_or_else(String::new, |v| format!(" · 형식 판 {v}"));
+                            format!(" — 문서 {docs} · 색인 {bytes} B{format} · {at}")
                         }
                         _ => String::new(),
                     };

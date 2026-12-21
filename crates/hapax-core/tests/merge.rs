@@ -1,11 +1,12 @@
 //! 병합 빌드의 불변조건 I1(설계안 I-5): 이전 색인 + 바뀐 문서만 분석해 병합한 바이트 = 같은 최종 문서 열을 전체 빌드한
-//! 바이트. layout `single`(판 1)·`first-line`·`note`(판 2) 모두.
+//! 바이트. layout `single`·`first-line`·`note` 모두, 블록 표의 B 는 기본(128)과 작은 값(1·2·4)으로. 바탕이 옛 판(판 1·2,
+//! `Index::to_legacy_bytes` 로 내린 것)이어도 결과는 같은 판 3 바이트다.
 
 use std::sync::OnceLock;
 
 use hapax_core::analysis::{Analyzer, Arm};
 use hapax_core::fields::Layout;
-use hapax_core::index::{self, BATCH_BYTES, Builder, Doc, Index};
+use hapax_core::index::{self, BATCH_BYTES, Builder, DEFAULT_BLOCK_LOG2, Doc, Index};
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -40,9 +41,22 @@ fn full_with(
     threads: usize,
     fp: [u8; 32],
 ) -> Vec<u8> {
+    full_blocks(arm, layout, DEFAULT_BLOCK_LOG2, docs, threads, fp)
+}
+
+fn full_blocks(
+    arm: Arm,
+    layout: Layout,
+    log2: u8,
+    docs: &[(String, String)],
+    threads: usize,
+    fp: [u8; 32],
+) -> Vec<u8> {
     let mut builder = Builder::new(analyzer(arm), threads)
         .unwrap()
         .with_layout(layout)
+        .unwrap()
+        .with_block_log2(log2)
         .unwrap()
         .with_corpus_fingerprint(fp);
     builder.add(docs).unwrap();
@@ -70,10 +84,34 @@ fn merged_with(
     batch: usize,
     fp: [u8; 32],
 ) -> anyhow::Result<Vec<u8>> {
+    merged_blocks(
+        arm,
+        layout,
+        DEFAULT_BLOCK_LOG2,
+        base,
+        plan,
+        threads,
+        batch,
+        fp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merged_blocks(
+    arm: Arm,
+    layout: Layout,
+    log2: u8,
+    base: &[u8],
+    plan: &[Doc<&str, &str>],
+    threads: usize,
+    batch: usize,
+    fp: [u8; 32],
+) -> anyhow::Result<Vec<u8>> {
     let base = Index::from_bytes(base.to_vec())?;
     let mut builder = Builder::new(analyzer(arm), threads)?
         .with_batch_bytes(batch)
         .with_layout(layout)?
+        .with_block_log2(log2)?
         .with_base(&base, fp)?;
     builder.add_docs(plan)?;
     Ok(builder.to_bytes()?.0)
@@ -182,10 +220,13 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// 편집 열을 단계마다 적용하고, 단계마다 병합 바이트 == 전체 빌드 바이트를 본다. 다음 단계는 병합 결과 위에 쌓는다.
+/// 편집 열을 단계마다 적용하고, 단계마다 병합 바이트 == 전체 빌드 바이트를 본다(B = 2^`log2`). 다음 단계는 병합 결과
+/// 위에 쌓는다. 단계마다 바탕을 옛 판(판 1·2)으로 내려 병합한 것도 같은 바이트인지 본다. 바탕의 B 는 첫 단계만
+/// 기본값이라(그 뒤는 병합 결과) 바탕과 빌더의 B 가 다른 병합도 덮는다.
 fn check_steps(
     arm: Arm,
     layout: Layout,
+    log2: u8,
     texts: Vec<String>,
     steps: &[Vec<Op>],
     threads: usize,
@@ -199,13 +240,24 @@ fn check_steps(
             state.apply(op);
         }
         let fp = fingerprint(step + 1);
-        let expected = full_with(arm, layout, &state.docs, threads, fp);
-        let got = merged_with(arm, layout, &base, &state.plan(), threads, batch, fp).unwrap();
+        let expected = full_blocks(arm, layout, log2, &state.docs, threads, fp);
+        let plan = state.plan();
+        let got = merged_blocks(arm, layout, log2, &base, &plan, threads, batch, fp).unwrap();
         prop_assert!(
             got == expected,
-            "{arm:?} {layout:?} 스레드 {threads} 배치 {batch} 단계 {step}: 병합 {} B ≠ 전체 {} B",
+            "{arm:?} {layout:?} log2 B {log2} 스레드 {threads} 배치 {batch} 단계 {step}: 병합 {} B ≠ 전체 {} B",
             got.len(),
             expected.len()
+        );
+        let legacy = Index::from_bytes(base.clone())
+            .unwrap()
+            .to_legacy_bytes()
+            .unwrap();
+        let from_legacy =
+            merged_blocks(arm, layout, log2, &legacy, &plan, threads, batch, fp).unwrap();
+        prop_assert!(
+            from_legacy == expected,
+            "{arm:?} {layout:?} log2 B {log2} 단계 {step}: 옛 판 바탕의 병합 ≠ 전체"
         );
         Index::from_bytes(got.clone())
             .unwrap()
@@ -225,11 +277,12 @@ proptest! {
         texts in prop::collection::vec(text_strategy(), 0..14),
         steps in prop::collection::vec(prop::collection::vec(op_strategy(), 1..6), 1..5),
         batch in prop::sample::select(vec![1usize, 24, BATCH_BYTES]),
+        log2 in prop::sample::select(vec![0u8, 1, 2, DEFAULT_BLOCK_LOG2]),
     ) {
         for arm in Arm::ALL {
             for layout in Layout::ALL {
                 for threads in [1, 3] {
-                    check_steps(arm, layout, texts.clone(), &steps, threads, batch)?;
+                    check_steps(arm, layout, log2, texts.clone(), &steps, threads, batch)?;
                 }
             }
         }
@@ -494,12 +547,12 @@ fn long_text(far: usize, extra: &str) -> String {
 /// 무관하고 M 은 분석이 느려서다).
 #[test]
 fn wide_gaps_and_large_positions() {
-    for (arm, threads, layout) in [
-        (Arm::Ws, 1, Layout::Single),
-        (Arm::Ws, 3, Layout::Single),
-        (Arm::M, 3, Layout::Single),
-        (Arm::Ws, 1, Layout::FirstLine),
-        (Arm::Ws, 3, Layout::Note),
+    for (arm, threads, layout, log2) in [
+        (Arm::Ws, 1, Layout::Single, DEFAULT_BLOCK_LOG2),
+        (Arm::Ws, 3, Layout::Single, 1),
+        (Arm::M, 3, Layout::Single, DEFAULT_BLOCK_LOG2),
+        (Arm::Ws, 1, Layout::FirstLine, 2),
+        (Arm::Ws, 3, Layout::Note, DEFAULT_BLOCK_LOG2),
     ] {
         let mut r = Lcg(0x5EED ^ threads as u64);
         let mut texts: Vec<String> = (0..330).map(|i| sparse_text(i, &mut r)).collect();
@@ -535,12 +588,21 @@ fn wide_gaps_and_large_positions() {
                 state.apply(&Op::Modify(at, long_text(17_000, "고친 긴글")));
             }
             let fp = fingerprint(round + 1);
-            let expected = full_with(arm, layout, &state.docs, threads, fp);
-            let got =
-                merged_with(arm, layout, &base, &state.plan(), threads, BATCH_BYTES, fp).unwrap();
+            let expected = full_blocks(arm, layout, log2, &state.docs, threads, fp);
+            let got = merged_blocks(
+                arm,
+                layout,
+                log2,
+                &base,
+                &state.plan(),
+                threads,
+                BATCH_BYTES,
+                fp,
+            )
+            .unwrap();
             assert!(
                 got == expected,
-                "{arm:?} {layout:?} 스레드 {threads} 라운드 {round}: 병합 {} B ≠ 전체 {} B",
+                "{arm:?} {layout:?} log2 B {log2} 스레드 {threads} 라운드 {round}: 병합 {} B ≠ 전체 {} B",
                 got.len(),
                 expected.len()
             );

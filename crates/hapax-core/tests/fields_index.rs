@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use hapax_core::analysis::{Analyzer, Arm, hex};
 use hapax_core::fields::Layout;
-use hapax_core::index::{self, Builder, Doc, FORMAT_VERSION_FIELDS, Index};
+use hapax_core::index::{self, Builder, Doc, FORMAT_VERSION, Index};
 use hapax_core::oracle::Oracle;
 use hapax_core::search::{Bm25, Bm25F, Bm25Plus, Hit, Scorer, Searcher};
 use proptest::prelude::*;
@@ -154,49 +154,63 @@ fn pinned_corpus() -> Vec<(String, String)> {
     docs
 }
 
-/// 판 2 색인 바이트의 sha256(고정 말뭉치 × layout 둘 × 분석기 둘, 스레드 수와 무관). 헤더·사전·문서 블록·필드 블록·
-/// 위치·필드 길이의 부호화가 바뀌면 이 값이 바뀐다. 그때는 `FORMAT_VERSION_FIELDS` 를 올리고 값을 고친다. layout
+/// 필드 색인 바이트의 sha256(고정 말뭉치 × layout 둘 × 분석기 둘, 스레드 수와 무관). 헤더·사전·문서 블록·필드 블록·
+/// 위치·필드 길이·블록 표의 부호화가 바뀌면 이 값이 바뀐다. 그때는 `FORMAT_VERSION` 을 올리고 값을 고친다. layout
 /// 규칙이 바뀌어도 바뀌지만 그쪽은 `fingerprints_are_pinned` 가 먼저 알린다.
+///
+/// 판 3(W5 PR 1)에서 판 3 값을 새로 박았다(판 3 헤더, df > B 인 단어의 블록 표 — 이 말뭉치는 df ≤ 90 이라 기본 B 에서는
+/// 표가 없다). 필드 블록·문서 블록·위치 부호화는 그대로다: 같은 색인을 판 2 로 내린 바이트(`to_legacy_bytes`)의 sha256 은
+/// 판 3 전의 이 시험 값 그대로다.
 #[test]
 fn field_index_bytes_are_pinned() {
     let docs = pinned_corpus();
+    // (분석기, layout, 판 3 sha256, 판 2 로 내린 바이트의 sha256 = 판 3 전 값)
     let cases = [
         (
             Arm::Ws,
             Layout::FirstLine,
+            "c3a2ce815cd53699c829de8837bb70d3e22b426017556777737592e4d14aa549",
             "0241d2158c4b6ab58fc46db4455959f03e572be1a51a225b361ba2dc078c5a80",
         ),
         (
             Arm::Ws,
             Layout::Note,
+            "f310fd5c2c8935bb0bfa32384d69d9238ad8923ee24f4eb573a43bbac6b33867",
             "023ea6985356ca7588b823df7a416b43a0777059e93d96a6a12ce7117534d502",
         ),
         (
             Arm::M,
             Layout::FirstLine,
+            "bfcba48b8562631d2e73fb5ae4d26c0b5189fe5186a4c4d735ead640bce95a22",
             "bdc213a50d7da8ecd6d3b444eef3a6df6779aa6d14c07ed5979c9a362f2acadf",
         ),
         (
             Arm::M,
             Layout::Note,
+            "d6ef405ea06b4169500bf46108c487e76d9236ae6cfb0b5861f85c7a03b651fa",
             "50ff128fee491ffb4483cfc6097ab4974a009e49732e85067c4f9bdf6888dd34",
         ),
     ];
     let mut got = Vec::new();
     let mut want = Vec::new();
-    for (arm, layout, expected) in cases {
+    for (arm, layout, expected, legacy) in cases {
         for threads in [1, 3] {
             let raw = build(analyzer(arm), layout, &docs, threads);
             let index = open(raw.clone());
-            assert_eq!(index.header().version, FORMAT_VERSION_FIELDS);
+            assert_eq!(index.header().version, FORMAT_VERSION);
             index.check_invariants().unwrap();
-            got.push(format!("{arm:?} {layout:?} {}", hex(&Sha256::digest(&raw))));
-            want.push(format!("{arm:?} {layout:?} {expected}"));
+            let down = index.to_legacy_bytes().unwrap();
+            got.push(format!(
+                "{arm:?} {layout:?} {} {}",
+                hex(&Sha256::digest(&raw)),
+                hex(&Sha256::digest(&down))
+            ));
+            want.push(format!("{arm:?} {layout:?} {expected} {legacy}"));
         }
     }
     assert_eq!(
         got, want,
-        "부호화를 바꿨으면 FORMAT_VERSION_FIELDS 를 올리고 이 값을 고쳐라"
+        "부호화를 바꿨으면 FORMAT_VERSION 을 올리고 이 값을 고쳐라"
     );
 }
 
@@ -790,29 +804,33 @@ fn open_error(raw: Vec<u8>) -> String {
 
 #[test]
 fn malformed_headers_are_rejected() {
+    // 지금 코드가 쓰는 색인은 둘 다 판 3 이다(note 는 F 3, single 은 F 1). 판 3 헤더만의 칸은 `tests/format_v3.rs`.
     let v2 = build(ws(), Layout::Note, &NOTES, 1);
     let v1 = index::build_bytes(ws(), &NOTES, 1).unwrap();
     assert!(Index::from_bytes(v2.clone()).is_ok());
-    // 판 2 파일을 판 1 로 읽기: 판 번호만 1 로 바꾸면 F·layout 칸이 판 1 의 예약 바이트라 거부한다.
+    // 필드 색인을 판 1 로 읽기: 판 번호만 1 로 바꾸면 F·layout·B 칸이 판 1 의 예약 바이트라 거부한다.
     let error = open_error(forged(&v2, 40, &1u32.to_le_bytes()));
     assert!(error.contains("예약 바이트"), "{error}");
-    // 반대로 판 1 파일을 판 2 로: 필드 수 0.
+    // 필드 하나 색인을 판 2 로: 판 2 에는 F = 1 이 없다.
     let error = open_error(forged(&v1, 40, &2u32.to_le_bytes()));
-    assert!(error.contains("필드 수 0"), "{error}");
+    assert!(error.contains("필드 수 1 가 2..=4 밖"), "{error}");
     // 모르는 판.
-    let error = open_error(forged(&v2, 40, &3u32.to_le_bytes()));
-    assert!(error.contains("형식 판 3"), "{error}");
+    let error = open_error(forged(&v2, 40, &4u32.to_le_bytes()));
+    assert!(error.contains("형식 판 4"), "{error}");
     // F 범위 밖.
-    for f in [0u8, 1, 5, 255] {
+    for f in [0u8, 5, 255] {
         let error = open_error(forged(&v2, 45, &[f]));
         assert!(error.contains(&format!("필드 수 {f}")), "{f}: {error}");
     }
+    // F 1 은 single(layout 코드 0)에만 쓴다.
+    let error = open_error(forged(&v2, 45, &[1]));
+    assert!(error.contains("layout 코드가 2"), "{error}");
     // F 가 layout 의 필드 수와 다르다(note 는 3).
     for f in [2u8, 4] {
         let error = open_error(forged(&v2, 45, &[f]));
         assert!(error.contains("layout note 의 필드 수 3"), "{f}: {error}");
     }
-    // layout 코드 0·범위 밖.
+    // layout 코드 0(single 은 F 1 에만)·범위 밖.
     for code in [0u8, 3, 255] {
         let error = open_error(forged(&v2, 46, &[code]));
         assert!(
@@ -823,9 +841,12 @@ fn malformed_headers_are_rejected() {
     // first-line(코드 1, 필드 둘)인데 F 3.
     let error = open_error(forged(&v2, 46, &[1]));
     assert!(error.contains("layout first-line 의 필드 수 2"), "{error}");
-    // 예약 바이트 47.
-    let error = open_error(forged(&v2, 47, &[1]));
-    assert!(error.contains("예약 바이트"), "{error}");
+    // 47 은 판 3 의 log2 B 다. 범위 밖이면 열지 않는다. 범위 안의 다른 값으로 바꾸면 열리지만(열 때는 포스팅을 보지
+    // 않는다) 블록 표가 있어야 할 단어의 머리를 잘못 읽어 `check_invariants` 가 거부한다.
+    let error = open_error(forged(&v2, 47, &[17]));
+    assert!(error.contains("log2 B 17"), "{error}");
+    let index = open(forged(&v2, 47, &[0]));
+    assert!(index.check_invariants().is_err());
     // 잘린 파일.
     assert!(Index::from_bytes(v2[..v2.len() - 1].to_vec()).is_err());
     // 본문 밖 필드 길이의 합이 dl 을 넘는다(n0 의 title 길이를 키운다).
@@ -833,7 +854,7 @@ fn malformed_headers_are_rejected() {
     let (start, _) = index.header().fields.as_ref().unwrap().lens;
     let error = open_error(forged(&v2, start as usize, &1000u32.to_le_bytes()));
     assert!(error.contains("본문 밖 필드 길이의 합"), "{error}");
-    // 읽기 헤더도 판 2 를 안다.
+    // 읽기 헤더도 필드 색인(판 3)을 안다.
     let dir = std::env::temp_dir().join(format!("hapax-fields-header-{}", std::process::id()));
     let path = dir.join("x.idx");
     let mut builder = Builder::new(ws(), 1)
