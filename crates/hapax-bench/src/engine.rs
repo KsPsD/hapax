@@ -15,9 +15,9 @@ use hapax_core::oracle::Oracle;
 use hapax_core::search::{Bm25, Bm25F, Bm25Plus, Hit, Scorer, Searcher, group_terms};
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use sha2::Digest as _;
 
-use crate::baseline::Hits;
+use crate::ab_mcp::sha256_file;
+use crate::baseline::{Condition, Hits};
 use crate::miracl::{self, Split};
 
 /// MIRACL 입력 열(매니페스트 순서의 (docid, `제목\n본문`))의 sha256. 매니페스트와 문서 구성 규칙이 정하면 정해지는
@@ -86,6 +86,18 @@ pub(crate) fn add_text(object: &mut Value, text: Text) {
 
 /// 한 번에 분석하는 문서 수(oracle).
 const BATCH: usize = 16_384;
+
+/// run 조건 파일(`<run>.cond.json`)에서 그 run 을 낸 색인의 헤더 checksum 칸 이름(`core-tune` 출력의 `inputs` 와 같은
+/// 이름). hapax 엔진 색인으로 낸 run(`core-search`·`notes-core-search`)만 이 칸이 있다. 이 칸을 쓰기 전(W5 전)의
+/// 조건 파일에는 없으므로 읽는 쪽은 없어도 받는다. 팔마다 색인이 다른 것이 정상이라 run 끼리 같아야 한다고 보지 않는다.
+pub(crate) const INDEX_CHECKSUM: &str = "index_checksum";
+
+/// 색인 헤더의 checksum(64자 hex, `sha256(파일[0..8] ‖ 파일[40..])`). 파일을 다시 해시하지 않고 헤더 칸을 쓴다 —
+/// [`Index::open`]([`Index::from_bytes`])이 열 때 이 칸을 파일 바이트에서 다시 계산한 값과 견주고, 다르면 열지
+/// 않으므로 연 색인의 이 값은 이미 확인된 것이다.
+pub(crate) fn index_checksum(index: &Index) -> String {
+    hex(&index.header().checksum)
+}
 
 /// 색인 경로. `single`(판 1)은 `core-<arm>.idx` 그대로이고, 필드 색인(판 2)은 `core-<arm>-<layout>.idx` 라 판 1 과
 /// 섞이지 않는다.
@@ -420,6 +432,7 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
     } else {
         Searcher::try_new(&index, scorer)?
     };
+    let topics_sha256 = sha256_file(&miracl::topics_path(data, args.split))?;
     let topics = miracl::read_topics(data, args.split)?;
 
     let mut results: Vec<(String, Hits)> = Vec::with_capacity(topics.len());
@@ -481,7 +494,23 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
         ))
     });
     crate::write_run(&out, &format!("hapax-{variant}"), &results)?;
-    let run_sha256 = format!("{:x}", sha2::Sha256::digest(std::fs::read(&out)?));
+    let run_sha256 = sha256_file(&out)?;
+    let cond = miracl_condition(
+        &MiraclRun {
+            args,
+            scorer,
+            variant: &variant,
+            analysis: &analyzer.fingerprint()?,
+            index: &index,
+            queries: topics.len(),
+        },
+        &run_sha256,
+        &topics_sha256,
+    )?;
+    std::fs::write(
+        crate::run_condition_path(&out),
+        serde_json::to_string_pretty(&cond)?,
+    )?;
     eprintln!(
         "run {} — 평가: hapax-eval eval --qrels {} --run {}",
         out.display(),
@@ -513,6 +542,55 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
     add_text(&mut stats, args.text);
     add_scorer(&mut stats, scorer);
     Ok(stats)
+}
+
+/// `core-search` 한 번의 조건([`miracl_condition`] 의 입력).
+struct MiraclRun<'a> {
+    args: &'a SearchArgs,
+    scorer: Scorer,
+    /// run 의 variant(tag 는 `hapax-<variant>`)
+    variant: &'a str,
+    /// 분석 fingerprint
+    analysis: &'a [u8; 32],
+    index: &'a Index,
+    queries: usize,
+}
+
+/// `core-search` 가 run 옆에 쓰는 조건 파일(`<run>.cond.json`). 이름·꼴은 노트 `notes-core-search` 와 같다:
+/// `condition`(variant·분석 fingerprint·말뭉치), `k`, `engine`, `arm`, `k1`·`b`, `run_sha256`, `topics_sha256`·
+/// `queries`, `index_checksum`, 그리고 기본값이 아닐 때만 `layout`·`text`·`scorer`(·`delta`·`field_b`·`field_w`).
+/// MIRACL 이라 `split` 이 더 있고, `--tantivy-lengths` 면 `tantivy_lengths: true` 가 든다.
+///
+/// `condition.corpus` 는 MIRACL 말뭉치 지문([`miracl::corpus_fingerprint`] — tantivy 기준선 색인의 `corpus` 와 같은
+/// 값)이고 색인 글 규칙(`--text`)과 상관없이 같다. 노트 조건 파일이 A0·A1 모두 같은 사본(`notes:<sha256>`)을 적는 것과
+/// 같은 뜻이다(같은 문서 모음, variant·`text` 로 갈린다). 색인 자체는 `index_checksum` 이 가리킨다.
+fn miracl_condition(run: &MiraclRun<'_>, run_sha256: &str, topics_sha256: &str) -> Result<Value> {
+    let args = run.args;
+    let condition = Condition {
+        variant: run.variant.to_owned(),
+        analyzer: hex(run.analysis),
+        corpus: miracl::corpus_fingerprint()?,
+    };
+    let mut cond = json!({
+        "condition": condition,
+        "k": args.k,
+        "engine": crate::arms::ENGINE,
+        "arm": args.arm.name(),
+        "split": args.split.name(),
+        "k1": args.k1,
+        "b": args.b,
+        "run_sha256": run_sha256,
+        "topics_sha256": topics_sha256,
+        "queries": run.queries,
+        INDEX_CHECKSUM: index_checksum(run.index),
+    });
+    if args.tantivy_lengths {
+        cond["tantivy_lengths"] = json!(true);
+    }
+    add_layout(&mut cond, args.layout);
+    add_text(&mut cond, args.text);
+    add_scorer(&mut cond, run.scorer);
+    Ok(cond)
 }
 
 /// 색인 layout 이 `single` 이 아니면 JSON 객체에 `layout` 을 더한다(판 1 색인의 출력은 그 전과 같다).
@@ -1067,6 +1145,232 @@ mod tests {
                 .unwrap_err()
         );
         assert!(error.contains("--compare-single"), "{error}");
+    }
+
+    /// MIRACL `core-search` 가 run 옆에 쓰는 조건 파일. 합성 말뭉치를 색인하되 헤더의 말뭉치 fingerprint 만 MIRACL
+    /// 입력 열 고정값으로 준다(`core-search` 는 말뭉치를 다시 읽지 않고 그 값만 본다). `index_checksum` 이 연 색인의
+    /// 헤더 값과 같고, 칸의 꼴이 노트 `notes-core-search` 와 같으며, 팔마다 다른 색인 checksum 을 `unjudged` 의 조건
+    /// 대조가 그대로 받는지 본다.
+    #[test]
+    fn core_search_writes_a_condition_file_with_the_index_checksum() {
+        use std::fs;
+        let tmp = std::env::temp_dir().join(format!("hapax-engine-cond-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let data = tmp.join("miracl-ko");
+        fs::create_dir_all(data.join("topics")).unwrap();
+        let topics_path = miracl::topics_path(&data, Split::Dev);
+        fs::write(&topics_path, "q1\t무궁화 꽃\nq2\t검색 엔진\nq3\t없는말\n").unwrap();
+        let topics_sha256 = sha256_file(&topics_path).unwrap();
+        let analyzer = Analyzer::new(Arm::Ws).unwrap();
+        let docs = [
+            ("d1#0", "무궁화\n무궁화 꽃이 피었습니다"),
+            ("d2#0", "검색\n검색 엔진은 bm25 로 찾는다"),
+            ("d3#0", "꽃\n꽃 이름과 꽃 색"),
+        ];
+        let build = |layout: Layout, text: Text| {
+            let pinned = match text {
+                Text::Full => MIRACL_INPUT.1,
+                Text::NoTitle => MIRACL_INPUT_NO_TITLE.1,
+            };
+            let mut builder = index::Builder::new(&analyzer, 1)
+                .unwrap()
+                .with_layout(layout)
+                .unwrap()
+                .with_corpus_fingerprint(crate::arms::snapshot_bytes(pinned).unwrap());
+            builder.add(&docs).unwrap();
+            let path = index_path_with(&data, Arm::Ws, layout, text);
+            builder.write(&path).unwrap();
+            hex(&Index::open(&path).unwrap().header().checksum)
+        };
+        let a0_checksum = build(Layout::Single, Text::Full);
+        let a1_checksum = build(Layout::Single, Text::NoTitle);
+        let f_checksum = build(Layout::FirstLine, Text::Full);
+        assert_eq!(a0_checksum.len(), 64);
+        assert!(a0_checksum != a1_checksum && a0_checksum != f_checksum);
+
+        let search = |name: &str, layout, text, b, fields: (Vec<f64>, Vec<f64>), delta, tlen| {
+            let out = tmp.join(format!("runs/{name}.run"));
+            let args = SearchArgs {
+                arm: Arm::Ws,
+                layout,
+                text,
+                split: Split::Dev,
+                k1: 0.9,
+                b,
+                field_b: fields.0,
+                field_w: fields.1,
+                delta,
+                k: 10,
+                out: Some(out.clone()),
+                tantivy_lengths: tlen,
+                latencies: None,
+            };
+            let stats = core_search(&tmp, &data, &args).unwrap();
+            let cond: Value =
+                serde_json::from_str(&fs::read_to_string(crate::run_condition_path(&out)).unwrap())
+                    .unwrap();
+            assert_eq!(cond["run_sha256"], sha256_file(&out).unwrap());
+            assert_eq!(cond["run_sha256"], stats["run_sha256"]);
+            // tag 열은 hapax-<condition.variant>(노트 run 과 같은 짝).
+            let run = fs::read_to_string(&out).unwrap();
+            let tag = run
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(5)
+                .unwrap();
+            assert_eq!(
+                tag,
+                format!("hapax-{}", cond["condition"]["variant"].as_str().unwrap())
+            );
+            (out, cond)
+        };
+        let none = || (Vec::new(), Vec::new());
+
+        // A0(BM25, 판 1): 기본값 칸(layout·text·scorer·tantivy_lengths)은 없다.
+        let (a0, cond) = search(
+            "a0",
+            Layout::Single,
+            Text::Full,
+            Some(0.4),
+            none(),
+            None,
+            false,
+        );
+        let corpus = miracl::corpus_fingerprint().unwrap();
+        assert_eq!(
+            cond,
+            json!({
+                "condition": {
+                    "variant": "core-ws-k1_0.9-b_0.4",
+                    "analyzer": hex(&analyzer.fingerprint().unwrap()),
+                    "corpus": corpus,
+                },
+                "k": 10,
+                "engine": "hapax-core",
+                "arm": "ws",
+                "split": "dev",
+                "k1": 0.9,
+                "b": 0.4,
+                "run_sha256": sha256_file(&a0).unwrap(),
+                "topics_sha256": topics_sha256,
+                "queries": 3,
+                "index_checksum": a0_checksum,
+            })
+        );
+
+        // A1: 색인이 달라 checksum 이 다르고, 사본(condition.corpus)은 A0 와 같다(variant·text 로 갈린다).
+        let (a1, cond) = search(
+            "a1",
+            Layout::Single,
+            Text::NoTitle,
+            Some(0.4),
+            none(),
+            None,
+            false,
+        );
+        assert_eq!(cond["index_checksum"], a1_checksum);
+        assert_eq!(cond["text"], "no-title");
+        assert_eq!(cond["condition"]["corpus"], corpus);
+        assert_eq!(cond["condition"]["variant"], "core-ws-notitle-k1_0.9-b_0.4");
+
+        // BM25F+ (판 2): 필드 색인의 checksum, 채점 칸은 노트 조건 파일과 같은 꼴(b 대신 field_b·field_w).
+        let fields = (vec![0.5, 0.4], vec![2.0, 1.0]);
+        let (_, cond) = search(
+            "fp",
+            Layout::FirstLine,
+            Text::Full,
+            None,
+            fields,
+            Some(1.0),
+            false,
+        );
+        assert_eq!(cond["index_checksum"], f_checksum);
+        assert_eq!(
+            (&cond["layout"], &cond["scorer"], &cond["delta"]),
+            (&json!("first-line"), &json!("bm25f+"), &json!(1.0))
+        );
+        assert_eq!(
+            (&cond["field_b"], &cond["field_w"]),
+            (&json!([0.5, 0.4]), &json!([2.0, 1.0]))
+        );
+        assert!(cond.get("b").is_none());
+
+        // --tantivy-lengths 는 variant(-tlen)와 칸으로 남는다.
+        let (_, cond) = search(
+            "tlen",
+            Layout::Single,
+            Text::Full,
+            Some(0.4),
+            none(),
+            None,
+            true,
+        );
+        assert_eq!(cond["tantivy_lengths"], true);
+        assert_eq!(cond["condition"]["variant"], "core-ws-k1_0.9-b_0.4-tlen");
+        assert_eq!(cond["index_checksum"], a0_checksum);
+
+        // train split 과 판 2 색인에서 낸 BM25(field 인자 없음). topics_sha256 은 그 split 의 질의 파일이고, variant 는
+        // A0 와 같으며 layout·index_checksum 만 다르다.
+        let train_topics = miracl::topics_path(&data, Split::Train);
+        fs::write(&train_topics, "q9\t꽃 색\n").unwrap();
+        let out = tmp.join("runs/train-bm25-on-first-line.run");
+        let args = SearchArgs {
+            arm: Arm::Ws,
+            layout: Layout::FirstLine,
+            text: Text::Full,
+            split: Split::Train,
+            k1: 0.9,
+            b: Some(0.4),
+            field_b: Vec::new(),
+            field_w: Vec::new(),
+            delta: None,
+            k: 10,
+            out: Some(out.clone()),
+            tantivy_lengths: false,
+            latencies: None,
+        };
+        core_search(&tmp, &data, &args).unwrap();
+        let cond: Value =
+            serde_json::from_str(&fs::read_to_string(crate::run_condition_path(&out)).unwrap())
+                .unwrap();
+        assert_eq!(cond["split"], "train");
+        assert_eq!(cond["topics_sha256"], sha256_file(&train_topics).unwrap());
+        assert_ne!(cond["topics_sha256"], json!(topics_sha256));
+        assert_eq!(cond["layout"], "first-line");
+        assert_eq!(cond["index_checksum"], f_checksum);
+        assert_eq!(cond["condition"]["variant"], "core-ws-k1_0.9-b_0.4");
+        assert!(cond.get("scorer").is_none());
+
+        // 읽는 쪽: `hapax-eval unjudged` 의 조건 대조는 팔마다 다른 index_checksum 을 그대로 받는다(그 칸을 견주지
+        // 않는다). 칸이 없는 옛 조건 파일과 섞여도 받는다.
+        let read = |run: &Path| -> Value {
+            serde_json::from_str(&fs::read_to_string(crate::run_condition_path(run)).unwrap())
+                .unwrap()
+        };
+        let (a0_cond, a1_cond) = (read(&a0), read(&a1));
+        let mut old = a0_cond.clone();
+        old.as_object_mut().unwrap().remove(INDEX_CHECKSUM);
+        let (a0_sha, a1_sha) = (sha256_file(&a0).unwrap(), sha256_file(&a1).unwrap());
+        use hapax_eval::unjudged::{RunSource, check_conditions};
+        let source = |name, sha256, condition| RunSource {
+            name,
+            file: Some(name),
+            sha256,
+            condition: Some(condition),
+        };
+        let checked = check_conditions(
+            &[
+                source("a0.run", &a0_sha, &a0_cond),
+                source("a1.run", &a1_sha, &a1_cond),
+                source("old.run", &a0_sha, &old),
+            ],
+            &topics_sha256,
+        )
+        .unwrap();
+        assert_eq!(checked.as_deref(), Some(corpus.as_str()));
+        fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
