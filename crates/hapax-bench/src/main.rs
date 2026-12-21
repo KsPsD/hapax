@@ -158,8 +158,8 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         threads: usize,
     },
-    /// hapax 엔진(TAAT 전수 BM25, `--delta` 면 BM25+)으로 질의를 돌려 TREC run 을 쓴다. 지연은 단일 스레드,
-    /// 한 바퀴 데운 뒤 잰다
+    /// hapax 엔진(TAAT 전수 BM25, `--delta` 면 BM25+)으로 질의를 돌려 TREC run 과 `<run>.cond.json`(조건과 색인
+    /// 헤더 checksum)을 쓴다. 지연은 단일 스레드, 한 바퀴 데운 뒤 잰다
     CoreSearch {
         #[arg(long, value_enum)]
         arm: arms::EngineArm,

@@ -944,6 +944,7 @@ for arm in m m-mixed; do
   s F    --layout first-line --k1 0.9 --field-b 0.75,0.4 --field-w 1,1
   s FP   --layout first-line --k1 0.9 --field-b 0.75,0.4 --field-w 1,1 --delta 1
   cp $D/dev-$arm-A0.run $D/dev-$arm-A0t.run                              # A0t = A0
+  cp $D/dev-$arm-A0.run.cond.json $D/dev-$arm-A0t.run.cond.json          # 조건 파일도(W5 부터 core-search 가 쓴다)
   $B/hapax-eval eval --qrels $Q $(for a in A0 A1 Pfix P F1 F FP; do echo --run $D/dev-$arm-$a.run; done) \
     -m ndcg@10 -m recall@20 -m recall@100 -m mrr@10 -m judged@10
   $B/hapax-eval compare --qrels $Q --base $D/dev-$arm-A0.run \

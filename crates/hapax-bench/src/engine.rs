@@ -15,8 +15,8 @@ use hapax_core::oracle::Oracle;
 use hapax_core::search::{Bm25, Bm25F, Bm25Plus, Hit, Scorer, Searcher, group_terms};
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use sha2::Digest as _;
 
+use crate::ab_mcp::sha256_file;
 use crate::baseline::{Condition, Hits};
 use crate::miracl::{self, Split};
 
@@ -542,12 +542,6 @@ pub fn core_search(cache: &Path, data: &Path, args: &SearchArgs) -> Result<Value
     add_text(&mut stats, args.text);
     add_scorer(&mut stats, scorer);
     Ok(stats)
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("{} 를 읽지 못했다", path.display()))?;
-    Ok(format!("{:x}", sha2::Sha256::digest(bytes)))
 }
 
 /// `core-search` 한 번의 조건([`miracl_condition`] 의 입력).
@@ -1316,6 +1310,38 @@ mod tests {
         assert_eq!(cond["tantivy_lengths"], true);
         assert_eq!(cond["condition"]["variant"], "core-ws-k1_0.9-b_0.4-tlen");
         assert_eq!(cond["index_checksum"], a0_checksum);
+
+        // train split 과 판 2 색인에서 낸 BM25(field 인자 없음). topics_sha256 은 그 split 의 질의 파일이고, variant 는
+        // A0 와 같으며 layout·index_checksum 만 다르다.
+        let train_topics = miracl::topics_path(&data, Split::Train);
+        fs::write(&train_topics, "q9\t꽃 색\n").unwrap();
+        let out = tmp.join("runs/train-bm25-on-first-line.run");
+        let args = SearchArgs {
+            arm: Arm::Ws,
+            layout: Layout::FirstLine,
+            text: Text::Full,
+            split: Split::Train,
+            k1: 0.9,
+            b: Some(0.4),
+            field_b: Vec::new(),
+            field_w: Vec::new(),
+            delta: None,
+            k: 10,
+            out: Some(out.clone()),
+            tantivy_lengths: false,
+            latencies: None,
+        };
+        core_search(&tmp, &data, &args).unwrap();
+        let cond: Value =
+            serde_json::from_str(&fs::read_to_string(crate::run_condition_path(&out)).unwrap())
+                .unwrap();
+        assert_eq!(cond["split"], "train");
+        assert_eq!(cond["topics_sha256"], sha256_file(&train_topics).unwrap());
+        assert_ne!(cond["topics_sha256"], json!(topics_sha256));
+        assert_eq!(cond["layout"], "first-line");
+        assert_eq!(cond["index_checksum"], f_checksum);
+        assert_eq!(cond["condition"]["variant"], "core-ws-k1_0.9-b_0.4");
+        assert!(cond.get("scorer").is_none());
 
         // 읽는 쪽: `hapax-eval unjudged` 의 조건 대조는 팔마다 다른 index_checksum 을 그대로 받는다(그 칸을 견주지
         // 않는다). 칸이 없는 옛 조건 파일과 섞여도 받는다.
